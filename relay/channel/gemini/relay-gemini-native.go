@@ -39,6 +39,14 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
 	}
 
+	if IsImageGenerationModel(info) {
+		images := collectGeminiInlineImages(&geminiResponse)
+		if len(images) == 0 {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_native_image_empty_or_blocked")
+			return nil, NewImageModerationRejectError()
+		}
+	}
+
 	// 计算使用量（基于 UsageMetadata）
 	usage := buildUsageFromGeminiMetadata(geminiResponse.UsageMetadata, info.GetEstimatePromptTokens())
 

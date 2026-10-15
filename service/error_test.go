@@ -159,3 +159,51 @@ func withDebugEnabled(t *testing.T, enabled bool) {
 		common.DebugEnabled = oldDebug
 	})
 }
+
+func TestRelayErrorHandlerNormalizesAuditRejectionTo451(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		statusCode int
+		body       string
+	}{
+		{
+			name:       "status 451 with upstream message",
+			statusCode: 451,
+			body:       `{"error":{"message":"content policy violation","type":"content_refused"}}`,
+		},
+		{
+			name:       "status 500 with empty candidate parts",
+			statusCode: 500,
+			body:       `{"error":{"message":"upstream returned empty candidate parts (finish_reason: \"\")"}}`,
+		},
+		{
+			name:       "status 400 with PROHIBITED_CONTENT",
+			statusCode: 400,
+			body:       `{"error":{"message":"PROHIBITED_CONTENT: violated safety policy"}}`,
+		},
+		{
+			name:       "status 200 with 已被上游内容审核拒绝",
+			statusCode: 451,
+			body:       `提示词或参考图此前已被上游内容审核拒绝,请修改内容后重试。`,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp := &http.Response{
+				StatusCode: tc.statusCode,
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}
+			newApiErr := RelayErrorHandler(context.Background(), resp, false)
+			require.NotNil(t, newApiErr)
+			require.Equal(t, 451, newApiErr.StatusCode)
+			require.Equal(t, types.ErrorCode("content_refused"), newApiErr.ToOpenAIError().Code)
+			require.Contains(t, newApiErr.Error(), "提示词或参考图此前已被上游内容审核拒绝,请修改内容后重试。")
+			require.True(t, types.IsSkipRetryError(newApiErr))
+		})
+	}
+}

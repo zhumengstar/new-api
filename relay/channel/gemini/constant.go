@@ -1,5 +1,48 @@
 package gemini
 
+import (
+	"errors"
+	"strings"
+
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/types"
+)
+
+const (
+	ImageModerationRejectMessage = "提示词或参考图此前已被上游内容审核拒绝,请修改内容后重试。"
+	ImageModerationErrorCode     = "content_refused"
+)
+
+func IsImageGenerationModel(info *relaycommon.RelayInfo) bool {
+	if info == nil {
+		return false
+	}
+	if info.RelayMode == relayconstant.RelayModeImagesGenerations || info.RelayMode == relayconstant.RelayModeImagesEdits {
+		return true
+	}
+	matchName := func(name string) bool {
+		lower := strings.ToLower(name)
+		return strings.Contains(lower, "image") ||
+			strings.Contains(lower, "imagen") ||
+			strings.Contains(lower, "banana") ||
+			strings.Contains(lower, "drawing") ||
+			strings.Contains(lower, "flux") ||
+			strings.Contains(lower, "sd3") ||
+			strings.Contains(lower, "midjourney")
+	}
+	return matchName(info.OriginModelName) || matchName(info.UpstreamModelName)
+}
+
+func NewImageModerationRejectError() *types.NewAPIError {
+	return types.NewOpenAIError(
+		errors.New(ImageModerationRejectMessage),
+		ImageModerationErrorCode,
+		451,
+		types.ErrOptionWithSkipRetry(),
+	)
+}
+
 var ModelList = []string{
 	// stable version
 	"gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash",

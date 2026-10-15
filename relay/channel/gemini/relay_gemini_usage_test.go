@@ -331,3 +331,116 @@ func TestGeminiTextGenerationHandlerUsesEstimatedPromptTokensWhenUsagePromptMiss
 	require.Equal(t, 100, usage.CompletionTokens)
 	require.Equal(t, 110, usage.TotalTokens)
 }
+
+func TestGeminiChatHandlerImageModerationEmptyCandidatesReturns451(t *testing.T) {
+	t.Parallel()
+
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatOpenAI,
+		OriginModelName: "gemini-3.1-flash-image-preview",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gemini-3.1-flash-image-preview",
+		},
+	}
+
+	payload := dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{},
+	}
+
+	body, err := common.Marshal(payload)
+	require.NoError(t, err)
+
+	resp := &http.Response{
+		Body: io.NopCloser(bytes.NewReader(body)),
+	}
+
+	usage, newAPIError := GeminiChatHandler(c, info, resp)
+	require.Nil(t, usage)
+	require.NotNil(t, newAPIError)
+	require.Equal(t, 451, newAPIError.StatusCode)
+	require.Equal(t, types.ErrorCode("content_refused"), newAPIError.ToOpenAIError().Code)
+	require.Contains(t, newAPIError.Error(), "提示词或参考图此前已被上游内容审核拒绝,请修改内容后重试。")
+}
+
+func TestGeminiChatHandlerImageModerationNoImageReturns451(t *testing.T) {
+	t.Parallel()
+
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatOpenAI,
+		OriginModelName: "gemini-3.1-flash-image-preview-c",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gemini-3.1-flash-image",
+		},
+	}
+
+	finishReason := "PROHIBITED_CONTENT"
+	payload := dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{
+			{
+				FinishReason: &finishReason,
+				Content: dto.GeminiChatContent{
+					Role: "model",
+					Parts: []dto.GeminiPart{
+						{Text: "抱歉，由于触发了 Google 内容安全审查策略 (PROHIBITED_CONTENT)，模型未生成回答"},
+					},
+				},
+			},
+		},
+	}
+
+	body, err := common.Marshal(payload)
+	require.NoError(t, err)
+
+	resp := &http.Response{
+		Body: io.NopCloser(bytes.NewReader(body)),
+	}
+
+	usage, newAPIError := GeminiChatHandler(c, info, resp)
+	require.Nil(t, usage)
+	require.NotNil(t, newAPIError)
+	require.Equal(t, 451, newAPIError.StatusCode)
+	require.Equal(t, types.ErrorCode("content_refused"), newAPIError.ToOpenAIError().Code)
+	require.Contains(t, newAPIError.Error(), "提示词或参考图此前已被上游内容审核拒绝,请修改内容后重试。")
+}
+
+func TestGeminiTextGenerationHandlerImageModerationNoImageReturns451(t *testing.T) {
+	t.Parallel()
+
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3.1-flash-image-preview-c:generateContent", nil)
+
+	info := &relaycommon.RelayInfo{
+		RelayFormat:     types.RelayFormatGemini,
+		OriginModelName: "gemini-3.1-flash-image-preview-c",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gemini-3.1-flash-image",
+		},
+	}
+
+	payload := dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{},
+	}
+
+	body, err := common.Marshal(payload)
+	require.NoError(t, err)
+
+	resp := &http.Response{
+		Body: io.NopCloser(bytes.NewReader(body)),
+	}
+
+	usage, newAPIError := GeminiTextGenerationHandler(c, info, resp)
+	require.Nil(t, usage)
+	require.NotNil(t, newAPIError)
+	require.Equal(t, 451, newAPIError.StatusCode)
+	require.Equal(t, types.ErrorCode("content_refused"), newAPIError.ToOpenAIError().Code)
+	require.Contains(t, newAPIError.Error(), "提示词或参考图此前已被上游内容审核拒绝,请修改内容后重试。")
+}
