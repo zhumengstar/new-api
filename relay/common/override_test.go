@@ -2649,7 +2649,7 @@ func TestEnsureToolIDs(t *testing.T) {
 	assert.NotContains(t, string(toolRepaired), "returnDirect")
 	assert.NotContains(t, string(toolRepaired), "return_direct")
 
-	// 验证 EnsureClaudeToolIDs 处理 Gemini contents 协议时，严禁在 Part 顶层注入 id
+	// 验证 EnsureClaudeToolIDs 处理 Gemini contents 协议时，严禁在 Part 顶层注入 id，且自动同步调用与响应的 id 及缺失的 name
 	geminiJSON := `{
 		"contents": [
 			{
@@ -2659,6 +2659,11 @@ func TestEnsureToolIDs(t *testing.T) {
 						"id": "polluting_part_id",
 						"functionCall": {
 							"name": "calc"
+						}
+					},
+					{
+						"functionCall": {
+							"name": "lookup_user"
 						}
 					}
 				]
@@ -2671,6 +2676,11 @@ func TestEnsureToolIDs(t *testing.T) {
 							"name": "calc",
 							"response": {"result": 42}
 						}
+					},
+					{
+						"functionResponse": {
+							"response": {"user": "alice"}
+						}
 					}
 				]
 			}
@@ -2680,8 +2690,9 @@ func TestEnsureToolIDs(t *testing.T) {
 	require.NoError(t, err)
 	geminiStr := string(geminiRepaired)
 	assert.Contains(t, geminiStr, `"name":"calc"`)
+	assert.Contains(t, geminiStr, `"name":"lookup_user"`)
 	assert.Contains(t, geminiStr, `"toolu_`)
-	// 验证 Part 顶层没有残留 id，而是正确归位到了 functionCall / functionResponse 内
+	// 验证 Part 顶层没有残留 id，而是正确归位到了 functionCall / functionResponse 内，且第二组缺失 name 的 functionResponse 已自动回填 "lookup_user"
 	var geminiMap map[string]any
 	require.NoError(t, json.Unmarshal(geminiRepaired, &geminiMap))
 	gContents := geminiMap["contents"].([]any)
@@ -2693,6 +2704,12 @@ func TestEnsureToolIDs(t *testing.T) {
 			assert.Nil(t, pm["id"], "Turn %d Part %d must NOT have top-level id", i, j)
 		}
 	}
+	userParts := gContents[len(gContents)-1].(map[string]any)["parts"].([]any)
+	fr0 := userParts[0].(map[string]any)["functionResponse"].(map[string]any)
+	fr1 := userParts[1].(map[string]any)["functionResponse"].(map[string]any)
+	assert.Equal(t, "polluting_part_id", fr0["id"])
+	assert.Equal(t, "lookup_user", fr1["name"])
+	assert.True(t, strings.HasPrefix(fmt.Sprintf("%v", fr1["id"]), "toolu_"))
 }
 
 func TestEnsureGeminiSchemaCleanliness(t *testing.T) {

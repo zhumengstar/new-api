@@ -2360,6 +2360,9 @@ func repairToolIDsInNode(node any) (any, bool) {
 	modified := false
 	switch val := node.(type) {
 	case []any:
+		if reconcileGeminiFunctionCallsAndResponses(val, nil, true) {
+			modified = true
+		}
 		for i, item := range val {
 			repaired, m := repairToolIDsInNode(item)
 			if m {
@@ -2475,7 +2478,7 @@ func repairToolIDsInNode(node any) (any, bool) {
 	}
 }
 
-// IsToolUseIDError 识别上游返回的缺少 tool_use.id / tool_result.tool_use_id / functionCall.id 等报错
+// IsToolUseIDError 识别上游返回的缺少 tool_use.id / tool_result.tool_use_id / functionCall.id / functionResponse.name 等报错
 func IsToolUseIDError(errMsg string) bool {
 	if errMsg == "" {
 		return false
@@ -2484,10 +2487,376 @@ func IsToolUseIDError(errMsg string) bool {
 	return strings.Contains(s, "tool_use.id") ||
 		strings.Contains(s, "tool_use_id") ||
 		strings.Contains(s, "tool_result.tool_use_id") ||
+		strings.Contains(s, "缺少名称且无法唯一关联调用") ||
+		(strings.Contains(s, "function result") && strings.Contains(s, "缺少名称")) ||
 		(strings.Contains(s, "tool_use") && strings.Contains(s, "field required")) ||
 		(strings.Contains(s, "tool_result") && strings.Contains(s, "field required")) ||
 		(strings.Contains(s, "tool_use") && strings.Contains(s, "id: required")) ||
 		(strings.Contains(s, "tool_use") && strings.Contains(s, "missing"))
+}
+
+type geminiFuncCallRef struct {
+	id      string
+	name    string
+	matched bool
+	fcMap   map[string]any
+}
+
+func cleanMetaStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	s := strings.TrimSpace(fmt.Sprintf("%v", v))
+	if s == "" || s == "<nil>" || strings.EqualFold(s, "null") || strings.EqualFold(s, "undefined") {
+		return ""
+	}
+	return s
+}
+
+func extractGeminiDeclaredToolNames(rootMap map[string]any) []string {
+	if rootMap == nil {
+		return nil
+	}
+	rawTools, ok := rootMap["tools"].([]any)
+	if !ok || len(rawTools) == 0 {
+		return nil
+	}
+	var names []string
+	seen := make(map[string]struct{})
+	for _, tItem := range rawTools {
+		tMap, isMap := tItem.(map[string]any)
+		if !isMap || tMap == nil {
+			continue
+		}
+		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+			decls, dOk := tMap[declKey].([]any)
+			if !dOk {
+				continue
+			}
+			for _, dItem := range decls {
+				dMap, dIsMap := dItem.(map[string]any)
+				if !dIsMap || dMap == nil {
+					continue
+				}
+				if name := cleanMetaStr(dMap["name"]); name != "" {
+					if _, exists := seen[name]; !exists {
+						seen[name] = struct{}{}
+						names = append(names, name)
+					}
+				}
+			}
+		}
+	}
+	return names
+}
+
+// reconcileGeminiFunctionCallsAndResponses 跨轮次扫描 Gemini contents，完成：
+// 1. 规范化 snake_case (function_call / function_response / functionResult / function_result) 到标准 camelCase
+// 2. 自动为缺少 name 的 functionResponse 从前序 functionCall（按 id、同轮次序号、最近未匹配调用或声明工具列表）回填函数名，
+//    彻底解决上游 AI Studio / Sub2API 报 "编码 content X: part Y: function result 缺少名称且无法唯一关联调用"
+// 3. 将配对的 functionCall.id 与 functionResponse.id 严格对齐（避免独立随机生成导致 id 失配）
+func reconcileGeminiFunctionCallsAndResponses(contents []any, declaredToolNames []string, ensureIDs bool) bool {
+	if len(contents) == 0 {
+		return false
+	}
+	modified := false
+	allCalls := make([]*geminiFuncCallRef, 0)
+	currentBatchCalls := make([]*geminiFuncCallRef, 0)
+	callsByID := make(map[string]*geminiFuncCallRef)
+	lastTurnHadResponse := false
+
+	for _, item := range contents {
+		cMap, ok := item.(map[string]any)
+		if !ok || cMap == nil {
+			continue
+		}
+		parts, pOk := cMap["parts"].([]any)
+		if !pOk || len(parts) == 0 {
+			continue
+		}
+
+		turnHasCall := false
+		for _, p := range parts {
+			partMap, isMap := p.(map[string]any)
+			if !isMap || partMap == nil {
+				continue
+			}
+			if fcSnake, hasSnake := partMap["function_call"].(map[string]any); hasSnake {
+				if _, hasCamel := partMap["functionCall"].(map[string]any); !hasCamel {
+					partMap["functionCall"] = fcSnake
+				}
+				delete(partMap, "function_call")
+				modified = true
+			}
+			fc, hasFC := partMap["functionCall"].(map[string]any)
+			if !hasFC || fc == nil {
+				continue
+			}
+			if lastTurnHadResponse && !turnHasCall {
+				currentBatchCalls = nil
+				lastTurnHadResponse = false
+			}
+			turnHasCall = true
+
+			fcName := cleanMetaStr(fc["name"])
+			if fcName == "" {
+				for _, altKey := range []string{"function_name", "tool_name"} {
+					if alt := cleanMetaStr(fc[altKey]); alt != "" {
+						fcName = alt
+						delete(fc, altKey)
+						modified = true
+						break
+					}
+				}
+			}
+			if fcName == "" {
+				if len(declaredToolNames) > 0 {
+					fcName = declaredToolNames[0]
+				} else {
+					fcName = "tool_call"
+				}
+				fc["name"] = fcName
+				modified = true
+			}
+
+			fcID := cleanMetaStr(fc["id"])
+			if fcID == "" {
+				if pmID := cleanMetaStr(partMap["id"]); pmID != "" {
+					fcID = pmID
+					fc["id"] = fcID
+					modified = true
+				} else if ensureIDs {
+					fcID = "toolu_" + common.GetUUID()[:24]
+					fc["id"] = fcID
+					modified = true
+				}
+			}
+			if _, hasTopID := partMap["id"]; hasTopID {
+				delete(partMap, "id")
+				modified = true
+			}
+
+			ref := &geminiFuncCallRef{
+				id:    fcID,
+				name:  fcName,
+				fcMap: fc,
+			}
+			allCalls = append(allCalls, ref)
+			currentBatchCalls = append(currentBatchCalls, ref)
+			if fcID != "" {
+				callsByID[fcID] = ref
+			}
+		}
+
+		respOrdinal := 0
+		for _, p := range parts {
+			partMap, isMap := p.(map[string]any)
+			if !isMap || partMap == nil {
+				continue
+			}
+			for _, altPartKey := range []string{"function_response", "functionResult", "function_result"} {
+				if frAlt, hasAlt := partMap[altPartKey].(map[string]any); hasAlt {
+					if _, hasCamel := partMap["functionResponse"].(map[string]any); !hasCamel {
+						partMap["functionResponse"] = frAlt
+					}
+					delete(partMap, altPartKey)
+					modified = true
+				}
+			}
+			fr, hasFR := partMap["functionResponse"].(map[string]any)
+			if !hasFR || fr == nil {
+				continue
+			}
+			lastTurnHadResponse = true
+
+			frID := cleanMetaStr(fr["id"])
+			for _, altIDKey := range []string{"tool_call_id", "call_id", "tool_use_id"} {
+				if altID := cleanMetaStr(fr[altIDKey]); altID != "" {
+					if frID == "" {
+						frID = altID
+						fr["id"] = frID
+					}
+					delete(fr, altIDKey)
+					modified = true
+				}
+			}
+			if pmID := cleanMetaStr(partMap["id"]); pmID != "" {
+				if frID == "" {
+					frID = pmID
+					fr["id"] = frID
+				}
+				delete(partMap, "id")
+				modified = true
+			} else if _, hasTopID := partMap["id"]; hasTopID {
+				delete(partMap, "id")
+				modified = true
+			}
+
+			frName := cleanMetaStr(fr["name"])
+			for _, altNameKey := range []string{"tool_name", "function_name"} {
+				if altName := cleanMetaStr(fr[altNameKey]); altName != "" {
+					if frName == "" {
+						frName = altName
+						fr["name"] = frName
+					}
+					delete(fr, altNameKey)
+					modified = true
+				}
+			}
+
+			// 若 frName 被客户端误填为 call_xxx / toolu_xxx 调用 ID，且能查到对应的 functionCall
+			if frName != "" && (strings.HasPrefix(frName, "toolu_") || strings.HasPrefix(frName, "call_")) {
+				if ref, exists := callsByID[frName]; exists && ref.name != "" {
+					if frID == "" {
+						frID = frName
+						fr["id"] = frID
+					}
+					frName = ref.name
+					fr["name"] = frName
+					modified = true
+				}
+			}
+
+			var matchedCall *geminiFuncCallRef
+			// 1. 优先通过 id 精确匹配
+			if frID != "" {
+				if ref, exists := callsByID[frID]; exists {
+					matchedCall = ref
+				}
+			}
+			// 2. 若未按 id 匹配上，但有函数名 frName，按函数名匹配
+			if matchedCall == nil && frName != "" {
+				for _, ref := range currentBatchCalls {
+					if !ref.matched && ref.name == frName {
+						matchedCall = ref
+						break
+					}
+				}
+				if matchedCall == nil {
+					for _, ref := range currentBatchCalls {
+						if ref.name == frName {
+							matchedCall = ref
+							break
+						}
+					}
+				}
+				if matchedCall == nil {
+					for i := len(allCalls) - 1; i >= 0; i-- {
+						if !allCalls[i].matched && allCalls[i].name == frName {
+							matchedCall = allCalls[i]
+							break
+						}
+					}
+				}
+				if matchedCall == nil {
+					for i := len(allCalls) - 1; i >= 0; i-- {
+						if allCalls[i].name == frName {
+							matchedCall = allCalls[i]
+							break
+						}
+					}
+				}
+			}
+			// 3. 若缺少函数名 (frName == "")，按当前批次位置/未匹配调用/最近调用依次关联
+			if matchedCall == nil && frName == "" {
+				if respOrdinal < len(currentBatchCalls) && !currentBatchCalls[respOrdinal].matched {
+					matchedCall = currentBatchCalls[respOrdinal]
+				}
+				if matchedCall == nil {
+					for _, ref := range currentBatchCalls {
+						if !ref.matched {
+							matchedCall = ref
+							break
+						}
+					}
+				}
+				if matchedCall == nil && respOrdinal < len(currentBatchCalls) {
+					matchedCall = currentBatchCalls[respOrdinal]
+				}
+				if matchedCall == nil && len(currentBatchCalls) > 0 {
+					matchedCall = currentBatchCalls[len(currentBatchCalls)-1]
+				}
+				if matchedCall == nil {
+					for i := len(allCalls) - 1; i >= 0; i-- {
+						if !allCalls[i].matched {
+							matchedCall = allCalls[i]
+							break
+						}
+					}
+				}
+				if matchedCall == nil && len(allCalls) > 0 {
+					matchedCall = allCalls[len(allCalls)-1]
+				}
+			}
+
+			if matchedCall != nil {
+				matchedCall.matched = true
+				if frName == "" && matchedCall.name != "" {
+					frName = matchedCall.name
+					fr["name"] = frName
+					modified = true
+				}
+				if matchedCall.id != "" {
+					if frID != matchedCall.id {
+						frID = matchedCall.id
+						fr["id"] = frID
+						modified = true
+					}
+				} else if frID != "" {
+					matchedCall.id = frID
+					matchedCall.fcMap["id"] = frID
+					callsByID[frID] = matchedCall
+					modified = true
+				} else if ensureIDs {
+					newID := "toolu_" + common.GetUUID()[:24]
+					matchedCall.id = newID
+					matchedCall.fcMap["id"] = newID
+					callsByID[newID] = matchedCall
+					frID = newID
+					fr["id"] = newID
+					modified = true
+				}
+			} else {
+				// 没有任何前序 functionCall（例如客户端截断了历史上下文），兜底填充合法函数名
+				if frName == "" {
+					if respMap, rOk := fr["response"].(map[string]any); rOk {
+						for _, k := range []string{"name", "tool_name", "function_name", "tool", "function"} {
+							if v := cleanMetaStr(respMap[k]); v != "" {
+								frName = v
+								break
+							}
+						}
+					}
+					if frName == "" {
+						if len(declaredToolNames) > 0 {
+							frName = declaredToolNames[0]
+						} else {
+							frName = "tool_result"
+						}
+					}
+					fr["name"] = frName
+					modified = true
+				}
+				if frID == "" && ensureIDs {
+					frID = "toolu_" + common.GetUUID()[:24]
+					fr["id"] = frID
+					modified = true
+				}
+			}
+
+			// 确保 functionResponse.response 必为非空 JSON Object (Struct)
+			if fr["response"] == nil {
+				fr["response"] = map[string]any{"result": ""}
+				modified = true
+			} else if _, isObj := fr["response"].(map[string]any); !isObj {
+				fr["response"] = map[string]any{"result": fr["response"]}
+				modified = true
+			}
+
+			respOrdinal++
+		}
+	}
+	return modified
 }
 
 // RepairToolIDsInRawJSON 深度扫描并修复 JSON 原生请求体中的所有工具调用 ID
@@ -2753,6 +3122,9 @@ func cleanGeminiContentsAndParts(root any) bool {
 						if role == "assistant" {
 							cMap["role"] = "model"
 							modified = true
+						} else if role == "tool" {
+							cMap["role"] = "user"
+							modified = true
 						} else if i == 0 && (role == "" || role == "<nil>") {
 							cMap["role"] = "user"
 							modified = true
@@ -2794,6 +3166,11 @@ func cleanGeminiContentsAndParts(root any) bool {
 					mergedContents = append(mergedContents, cMap)
 				}
 				contents = mergedContents
+
+				// 自动关联并补齐 functionResponse 缺失的 name 与配对 id（解决 "function result 缺少名称且无法唯一关联调用"）
+				if reconcileGeminiFunctionCallsAndResponses(contents, extractGeminiDeclaredToolNames(rootMap), false) {
+					modified = true
+				}
 
 				// 2. 处理 contents 末尾为 role="model"（如酒馆 SillyTavern / RP 客户端的 Assistant Prefill 预填充）：
 				// Google Gemini / Vertex AI / CodeAssist 严格要求多轮对话必须以 user 或 functionResponse 结尾，
