@@ -191,6 +191,21 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			// reset status code 重置状态码
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 
+			// 若上游中转节点将 Google 官方内容安全审查拦截 (PROHIBITED_CONTENT) 包装为非 200 (如 500/503) 返回，
+			// 转为标准 200 安全拦截响应，直接返回友好提示并正常结算输入 Token，避免无意义跨渠道重试。
+			if isUpstreamGoogleProhibitedContentError(newAPIError) {
+				logger.LogInfo(c, fmt.Sprintf("捕获到上游非 200 Google 内容安全审查拦截 (%s)，已转换为标准安全拦截响应并结算输入 Token", newAPIError.Error()))
+				synthResp := buildSyntheticGeminiProhibitedContentResponse(info)
+				usage, openaiErr := adaptor.DoResponse(c, synthResp, info)
+				if openaiErr != nil {
+					service.ResetStatusCode(openaiErr, statusCodeMappingStr)
+					service.SettleInterruptedRequestIfNeeded(c, info, usage, openaiErr)
+					return openaiErr
+				}
+				service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+				return nil
+			}
+
 			// 只要出现 Token 超限报错，则就进行智能裁剪重试请求（通用自愈）！
 			if !c.GetBool("gemini_token_limit_retried") {
 				limit, isExceeded := relaycommon.ParseUniversalContextLimit(newAPIError.Error())
@@ -516,4 +531,35 @@ func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPI
 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	return nil
 }
+
+func isUpstreamGoogleProhibitedContentError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "prohibited_content") ||
+		strings.Contains(msg, "generative ai prohibited use policy") ||
+		strings.Contains(msg, "content policy blocked the response")
+}
+
+func buildSyntheticGeminiProhibitedContentResponse(info *relaycommon.RelayInfo) *http.Response {
+	const jsonPayload = `{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}`
+	header := make(http.Header)
+	if info != nil && info.IsStream {
+		header.Set("Content-Type", "text/event-stream")
+		sseBody := "data: " + jsonPayload + "\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     header,
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}
+	}
+	header.Set("Content-Type", "application/json")
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(jsonPayload)),
+	}
+}
+
 

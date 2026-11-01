@@ -5,6 +5,8 @@ import (
 	"fmt"
 
 	rootcommon "github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
@@ -59,6 +61,21 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		}
 		if info.IsModelMapped {
 			info.UpstreamModelName = currentModel
+		}
+	}
+
+	// 若未配置显式 model_mapping（或当前请求模型不在显式映射中），自动识别模型映射：
+	// 1) 命中 404 自愈已探测出的模型映射；
+	// 2) 复用相同 BaseURL 兄弟渠道已配置的 model_mapping；
+	// 3) 基于当前渠道自身 models 列表识别同族真实模型（如去 -c 后缀、图像模型别名等）。
+	if !info.IsModelMapped && info.OriginModelName != "" {
+		channelID := info.ChannelId
+		if channelID <= 0 && c != nil {
+			channelID = rootcommon.GetContextKeyInt(c, constant.ContextKeyChannelId)
+		}
+		if autoTarget, ok := model.ResolveAutoChannelModelMapping(channelID, info.OriginModelName); ok && autoTarget != "" && autoTarget != info.OriginModelName {
+			info.UpstreamModelName = autoTarget
+			info.IsModelMapped = true
 		}
 	}
 

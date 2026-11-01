@@ -2363,6 +2363,9 @@ func repairToolIDsInNode(node any) (any, bool) {
 		if reconcileGeminiFunctionCallsAndResponses(val, nil, true) {
 			modified = true
 		}
+		if reconcileMessagesToolCallsAndResults(val) {
+			modified = true
+		}
 		for i, item := range val {
 			repaired, m := repairToolIDsInNode(item)
 			if m {
@@ -2548,6 +2551,127 @@ func extractGeminiDeclaredToolNames(rootMap map[string]any) []string {
 		}
 	}
 	return names
+}
+
+// reconcileMessagesToolCallsAndResults 跨轮次扫描 OpenAI/Claude messages 数组，
+// 将上一轮 assistant 的 tool_use.id / tool_calls[].id 与下一轮缺失 ID 的 tool_result.tool_use_id / tool.tool_call_id 按序严格对齐。
+func reconcileMessagesToolCallsAndResults(messages []any) bool {
+	if len(messages) == 0 {
+		return false
+	}
+	cleanID := func(v any) string {
+		if v == nil {
+			return ""
+		}
+		s := strings.TrimSpace(fmt.Sprintf("%v", v))
+		if s == "" || s == "<nil>" || s == "null" {
+			return ""
+		}
+		return s
+	}
+
+	modified := false
+	var pendingIDs []string
+	pendingIdx := 0
+
+	for _, rawMsg := range messages {
+		msgMap, ok := rawMsg.(map[string]any)
+		if !ok || msgMap == nil {
+			continue
+		}
+		role := strings.ToLower(cleanID(msgMap["role"]))
+
+		// 收集本条消息中的 tool_calls (OpenAI) 或 tool_use (Claude)
+		var turnCallIDs []string
+		if rawCalls, ok := msgMap["tool_calls"].([]any); ok {
+			for _, rc := range rawCalls {
+				callMap, isMap := rc.(map[string]any)
+				if !isMap || callMap == nil {
+					continue
+				}
+				id := cleanID(callMap["id"])
+				if id == "" {
+					id = "call_" + common.GetUUID()[:24]
+					callMap["id"] = id
+					modified = true
+				}
+				turnCallIDs = append(turnCallIDs, id)
+			}
+		}
+
+		if contentBlocks, ok := msgMap["content"].([]any); ok {
+			for _, rawBlock := range contentBlocks {
+				bMap, isMap := rawBlock.(map[string]any)
+				if !isMap || bMap == nil {
+					continue
+				}
+				bType := strings.ToLower(cleanID(bMap["type"]))
+				if bType == "tool_use" {
+					id := cleanID(bMap["id"])
+					if id == "" {
+						id = "toolu_" + common.GetUUID()[:24]
+						bMap["id"] = id
+						modified = true
+					}
+					turnCallIDs = append(turnCallIDs, id)
+				} else if tu, ok := bMap["tool_use"].(map[string]any); ok {
+					id := cleanID(tu["id"])
+					if id == "" {
+						id = "toolu_" + common.GetUUID()[:24]
+						tu["id"] = id
+						modified = true
+					}
+					turnCallIDs = append(turnCallIDs, id)
+				}
+			}
+		}
+
+		if len(turnCallIDs) > 0 {
+			pendingIDs = turnCallIDs
+			pendingIdx = 0
+		}
+
+		// 回填缺失的 OpenAI role="tool" 的 tool_call_id
+		if role == "tool" {
+			if cleanID(msgMap["tool_call_id"]) == "" && pendingIdx < len(pendingIDs) {
+				msgMap["tool_call_id"] = pendingIDs[pendingIdx]
+				pendingIdx++
+				modified = true
+			} else if cleanID(msgMap["tool_call_id"]) != "" && pendingIdx < len(pendingIDs) {
+				pendingIdx++
+			}
+		}
+
+		// 回填缺失的 Claude tool_result.tool_use_id
+		if contentBlocks, ok := msgMap["content"].([]any); ok {
+			for _, rawBlock := range contentBlocks {
+				bMap, isMap := rawBlock.(map[string]any)
+				if !isMap || bMap == nil {
+					continue
+				}
+				bType := strings.ToLower(cleanID(bMap["type"]))
+				if bType == "tool_result" {
+					if cleanID(bMap["tool_use_id"]) == "" && pendingIdx < len(pendingIDs) {
+						bMap["tool_use_id"] = pendingIDs[pendingIdx]
+						pendingIdx++
+						modified = true
+					} else if cleanID(bMap["tool_use_id"]) != "" && pendingIdx < len(pendingIDs) {
+						pendingIdx++
+					}
+				} else if tr, ok := bMap["tool_result"].(map[string]any); ok {
+					if cleanID(tr["tool_use_id"]) == "" && pendingIdx < len(pendingIDs) {
+						tr["tool_use_id"] = pendingIDs[pendingIdx]
+						pendingIdx++
+						modified = true
+					} else if cleanID(tr["tool_use_id"]) != "" && pendingIdx < len(pendingIDs) {
+						pendingIdx++
+					}
+				}
+			}
+		}
+	}
+
+	return modified
 }
 
 // reconcileGeminiFunctionCallsAndResponses 跨轮次扫描 Gemini contents，完成：

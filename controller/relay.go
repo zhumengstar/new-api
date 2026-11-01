@@ -247,15 +247,39 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		hasUpstreamAttempt = true
 		attemptStartedAt := time.Now()
-		switch relayFormat {
-		case types.RelayFormatOpenAIRealtime:
-			newAPIError = relay.WssHelper(c, relayInfo)
-		case types.RelayFormatClaude:
-			newAPIError = relay.ClaudeHelper(c, relayInfo)
-		case types.RelayFormatGemini:
-			newAPIError = geminiRelayHandler(c, relayInfo)
-		default:
-			newAPIError = relayHandler(c, relayInfo)
+		runRelayFormatAttempt := func() *types.NewAPIError {
+			switch relayFormat {
+			case types.RelayFormatOpenAIRealtime:
+				return relay.WssHelper(c, relayInfo)
+			case types.RelayFormatClaude:
+				return relay.ClaudeHelper(c, relayInfo)
+			case types.RelayFormatGemini:
+				return geminiRelayHandler(c, relayInfo)
+			default:
+				return relayHandler(c, relayInfo)
+			}
+		}
+		newAPIError = runRelayFormatAttempt()
+
+		// 若渠道未配置模型映射导致上游返回 404 / 模型不支持，自动识别该渠道真实模型并原地重试一次
+		if newAPIError != nil && relayFormat != types.RelayFormatOpenAIRealtime &&
+			!shouldStopRetryAfterResponseStarted(c, relayInfo, newAPIError) &&
+			isUpstreamModelNotFoundError(newAPIError) {
+			if targetModel, verified, mappedOk := prepareAutoModelMappingForRetry(c, channel.Id, relayInfo.OriginModelName, relayInfo.GetUpstreamModelName()); mappedOk {
+				if relayInfo.DisarmFirstByteTimer != nil {
+					relayInfo.DisarmFirstByteTimer()
+					relayInfo.DisarmFirstByteTimer = nil
+				}
+				relayInfo.ReceivedResponseCount = 0
+				relayInfo.SendResponseCount = 0
+				relayInfo.StreamContentSent = false
+				relayInfo.StreamStatus = nil
+				relayInfo.ClaudeToChatStreamState = nil
+				relayInfo.ChatToGeminiStreamState = nil
+				c.Request.Body = io.NopCloser(bodyStorage)
+				newAPIError = runRelayFormatAttempt()
+				finalizeAutoModelMappingAfterRetry(c, channel.Id, relayInfo.OriginModelName, targetModel, verified, newAPIError)
+			}
 		}
 
 		if relayInfo.DisarmFirstByteTimer != nil {
@@ -635,6 +659,12 @@ func isUpstreamChannelUnavailableError(err *types.NewAPIError) bool {
 		"proxyunarycall",
 		"proxystreamcall",
 		"no_media_after_stop",
+		"not supported by any configured account",
+		"404_not_found",
+		"requested entity was not found",
+		"the requested resource was not found",
+		"was not found or your project",
+		"is not available",
 	} {
 		if strings.Contains(msg, marker) {
 			return true
