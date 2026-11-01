@@ -414,9 +414,34 @@ func RetrieveModel(c *gin.Context, modelType int) {
 }
 
 func GetRankedModels(c *gin.Context) {
+	ranked := model.GetRankedModels()
+	if c.GetInt("role") < common.RoleAdminUser {
+		userId := c.GetInt("id")
+		userGroup, _ := model.GetUserGroup(userId, false)
+		userSetting, _ := model.GetUserSetting(userId, false)
+		userUsableGroups := service.GetUserUsableGroupsWithSetting(userSetting, userGroup)
+		groupNames := make([]string, 0, len(userUsableGroups))
+		for g := range userUsableGroups {
+			if g != "" && g != "auto" {
+				groupNames = append(groupNames, g)
+			}
+		}
+		allowedModels := service.GetGroupsEnabledModels(groupNames)
+		allowedSet := make(map[string]struct{}, len(allowedModels))
+		for _, m := range allowedModels {
+			allowedSet[m] = struct{}{}
+		}
+		filtered := make([]string, 0, len(ranked))
+		for _, m := range ranked {
+			if _, ok := allowedSet[m]; ok {
+				filtered = append(filtered, m)
+			}
+		}
+		ranked = filtered
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    model.GetRankedModels(),
+		"data":    ranked,
 	})
 }

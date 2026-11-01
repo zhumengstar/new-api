@@ -299,6 +299,11 @@ func GetAllMidjourney(c *gin.Context) {
 			items[i] = midjourney
 		}
 	}
+	if c.GetInt("role") < common.RoleAdminUser {
+		for i := range items {
+			items[i].ChannelId = 0
+		}
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(items)
 	common.ApiSuccess(c, pageInfo)
@@ -331,6 +336,11 @@ func GetUserMidjourney(c *gin.Context) {
 		for i, midjourney := range items {
 			midjourney.ImageUrl = system_setting.ServerAddress + "/mj/image/" + midjourney.MjId
 			items[i] = midjourney
+		}
+	}
+	if c.GetInt("role") < common.RoleAdminUser {
+		for i := range items {
+			items[i].ChannelId = 0
 		}
 	}
 	pageInfo.SetTotal(int(total))

@@ -718,7 +718,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
               mono
             />
           )}
-          {props.log.upstream_request_id && (
+          {props.isAdmin && props.log.upstream_request_id && (
             <DetailRow
               label={t('Upstream Request ID')}
               value={props.log.upstream_request_id}
@@ -1167,7 +1167,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
         )}
 
         {/* System prompt override */}
-        {other?.is_system_prompt_overwritten && (
+        {props.isAdmin && other?.is_system_prompt_overwritten && (
           <DetailRow
             label={t('System Prompt')}
             value={
@@ -1182,7 +1182,9 @@ export function DetailsDialog(props: DetailsDialogProps) {
         )}
 
         {/* Model mapping */}
-        {other?.is_model_mapped && other?.upstream_model_name && (
+        {props.isAdmin &&
+          other?.is_model_mapped &&
+          other?.upstream_model_name && (
           <DetailSection label={t('Model Mapping')}>
             <DetailRow
               label={t('Request Model')}
@@ -1350,7 +1352,10 @@ export function DetailsDialog(props: DetailsDialogProps) {
         )}
 
         {/* Param override */}
-        {other?.po && Array.isArray(other.po) && other.po.length > 0 && (
+        {props.isAdmin &&
+          other?.po &&
+          Array.isArray(other.po) &&
+          other.po.length > 0 && (
           <DetailSection
             icon={<Settings2 className='size-3.5' aria-hidden='true' />}
             iconTone='chart-3'

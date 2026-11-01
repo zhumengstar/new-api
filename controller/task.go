@@ -451,6 +451,11 @@ func tasksToDto(tasks []*model.Task, fillUser bool, viewerRole int) []*dto.TaskD
 			if adminInfo.RequestID != "" || adminInfo.RequestPath != "" || adminInfo.TaskPlugin != nil {
 				item.AdminInfo = adminInfo
 			}
+		} else {
+			item.ChannelId = 0
+			props := task.Properties
+			props.UpstreamModelName = ""
+			item.Properties = props
 		}
 		if viewerRole >= common.RoleRootUser {
 			rootInfo := &dto.TaskRootInfo{

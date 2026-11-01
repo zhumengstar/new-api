@@ -24,6 +24,16 @@ var legacySensitiveLogOtherKeys = []string{
 	"reject_reason",
 }
 
+// userHiddenLogOtherKeys are internal channel routing/override fields stored at
+// the top level of LogOther for admin inspection that must be stripped when
+// projecting logs to non-admin users.
+var userHiddenLogOtherKeys = []string{
+	"is_model_mapped",
+	"upstream_model_name",
+	"is_system_prompt_overwritten",
+	"po",
+}
+
 type logOtherVisibility int
 
 const (
@@ -249,6 +259,12 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 			}
 		}
 		for _, key := range legacySensitiveLogOtherKeys {
+			if _, exists := values[key]; exists {
+				delete(values, key)
+				changed = true
+			}
+		}
+		for _, key := range userHiddenLogOtherKeys {
 			if _, exists := values[key]; exists {
 				delete(values, key)
 				changed = true

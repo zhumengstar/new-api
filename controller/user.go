@@ -637,6 +637,15 @@ func GetSelf(c *gin.Context) {
 // administrator-only remarks.
 func buildSelfUserData(user *model.User) map[string]any {
 	userSetting := user.GetSetting()
+	settingStr := user.Setting
+	if user.Role < common.RoleAdminUser && settingStr != "" {
+		sanitizedSetting := userSetting
+		sanitizedSetting.UserGroupChannels = nil
+		sanitizedSetting.DisabledGroups = nil
+		if data, err := common.Marshal(sanitizedSetting); err == nil {
+			settingStr = string(data)
+		}
+	}
 	permissions := calculateUserPermissions(user.Role)
 	permissions["admin_permissions"] = authz.Capabilities(user.Id, user.Role)
 	return map[string]any{
@@ -662,7 +671,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"aff_history_quota": user.AffHistoryQuota,
 		"inviter_id":        user.InviterId,
 		"linux_do_id":       user.LinuxDOId,
-		"setting":           user.Setting,
+		"setting":           settingStr,
 		"stripe_customer":   user.StripeCustomer,
 		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
 		"permissions":       permissions,

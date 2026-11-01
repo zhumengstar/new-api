@@ -45,7 +45,10 @@ import {
   TimingMetricsCell,
   resolveEffectiveStreamStatus,
 } from './timing-metrics-cell'
-import { useUsageLogsContext } from './usage-logs-provider'
+import {
+  useLogsViewScope,
+  useUsageLogsContext,
+} from './usage-logs-provider'
 
 type FieldName =
   | 'model'
@@ -69,6 +72,7 @@ export function CommonLogMobileCard<TData>(props: {
 }) {
   const { t } = useTranslation()
   const context = useUsageLogsContext()
+  const { isAdminView: isAdmin } = useLogsViewScope()
   const [selectedField, setSelectedField] = useState<FieldName | null>(null)
   const log = props.log
   const other = parseLogOther(log.other)
@@ -153,7 +157,7 @@ export function CommonLogMobileCard<TData>(props: {
           <div className='min-w-0 flex-[1_1_10rem]'>
             <ModelBadge
               modelName={model.name}
-              actualModel={model.actualModel}
+              actualModel={isAdmin ? model.actualModel : undefined}
               wrapText
               onInspect={() => setSelectedField('model')}
             />

@@ -110,6 +110,12 @@ function buildDetailSegments(
   if (isAdmin && other?.admin_info?.quota_saturation) {
     adminSegments.push({ text: t('Quota clamped'), danger: true })
   }
+  if (isAdmin && other?.is_system_prompt_overwritten) {
+    segments.push({
+      text: t('System Prompt Override'),
+      danger: true,
+    })
+  }
   return [...adminSegments, ...segments]
 }
 
@@ -311,13 +317,6 @@ function buildTypeDetailSegments(
         })
       }
     }
-  }
-
-  if (other.is_system_prompt_overwritten) {
-    segments.push({
-      text: t('System Prompt Override'),
-      danger: true,
-    })
   }
 
   return segments
@@ -655,7 +654,7 @@ export function useCommonLogsColumns(
           <div className='flex w-fit flex-col gap-0.5'>
             <ModelBadge
               modelName={modelInfo.name}
-              actualModel={modelInfo.actualModel}
+              actualModel={isAdmin ? modelInfo.actualModel : undefined}
             />
           </div>
         )
