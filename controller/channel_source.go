@@ -404,6 +404,10 @@ func GetChannelSources(c *gin.Context) {
 		if src.WechatName == "" && ch.Contact != "" {
 			src.WechatName = ch.Contact
 		}
+		if src.UpstreamBalance == nil && ch.Balance > 0 {
+			bal := ch.Balance
+			src.UpstreamBalance = &bal
+		}
 		if src.ChannelRatio == 0 && chRatioVal > 0 {
 			src.ChannelRatio = chRatioVal
 			src.DefaultCostRatio = chRatioVal

@@ -131,7 +131,9 @@ export function ComboboxInput({
   React.useEffect(() => {
     if (!open || !renderOptionHoverPanel || !containerRef.current) return
     const rect = containerRef.current.getBoundingClientRect()
-    const dropdownRight = rect.left + Math.max(rect.width, 460)
+    const actualDropdownWidth =
+      listRef.current?.parentElement?.offsetWidth || Math.max(rect.width, 620)
+    const dropdownRight = rect.left + actualDropdownWidth
     const spaceRight = window.innerWidth - dropdownRight
     const spaceLeft = rect.left
     setHoverSide(spaceRight >= 390 || spaceRight >= spaceLeft ? 'right' : 'left')

@@ -683,6 +683,24 @@ export function CommonLogsFilterBar<TData>(
     null
   )
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false)
+  const [apiAddrSortField, setApiAddrSortField] = useState<
+    'today' | 'balance' | 'total'
+  >('today')
+  const [apiAddrSortOrder, setApiAddrSortOrder] = useState<'desc' | 'asc'>(
+    'desc'
+  )
+
+  const toggleApiAddrSort = useCallback(
+    (field: 'today' | 'balance' | 'total') => {
+      if (apiAddrSortField === field) {
+        setApiAddrSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'))
+      } else {
+        setApiAddrSortField(field)
+        setApiAddrSortOrder('desc')
+      }
+    },
+    [apiAddrSortField]
+  )
 
   const apiAddressOptions = useMemo(() => {
     const list = apiAddressesData ?? []
@@ -697,8 +715,27 @@ export function CommonLogsFilterBar<TData>(
             ? item.period_quota
             : (src?.today_quota ?? 0)
       const totalQuota = item.used_quota || 0
+      const balance =
+        typeof src?.upstream_balance === 'number' &&
+        Number.isFinite(src.upstream_balance)
+          ? src.upstream_balance
+          : null
+      const todayEstimatedCost = src?.today_estimated_cost ?? 0
+      const isLowBalance =
+        balance !== null &&
+        (balance <= 0 ||
+          balance < 20 ||
+          (todayEstimatedCost > 0 && balance < todayEstimatedCost))
+      const isCriticalBalance =
+        balance !== null &&
+        (balance <= 0 ||
+          (todayEstimatedCost > 0 && balance < todayEstimatedCost))
       const todayText = todayQuota > 0 ? formatLogQuota(todayQuota) : '$0'
       const totalText = totalQuota > 0 ? formatLogQuota(totalQuota) : '$0'
+      const balanceText =
+        balance !== null
+          ? `$${balance >= 1000 ? balance.toFixed(0) : balance.toFixed(2)}`
+          : '-'
       const primaryGroup = src?.groups?.[0]
       const style = getFilterCardVisualStyle(item.base_url, primaryGroup)
       return {
@@ -706,17 +743,20 @@ export function CommonLogsFilterBar<TData>(
         label: item.base_url,
         todayQuota,
         totalQuota,
+        balance,
         labelNode: (
           <div
             className={cn(
               'flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1 transition-colors',
-              style.rowBg
+              isCriticalBalance
+                ? 'border-rose-500/35 bg-rose-500/[0.06]'
+                : style.rowBg
             )}
           >
             <span
               title={item.base_url}
               className={cn(
-                'inline-flex w-[215px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-xs font-semibold whitespace-nowrap shadow-2xs',
+                'inline-flex w-[205px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-xs font-semibold whitespace-nowrap shadow-2xs',
                 style.badgeBg
               )}
             >
@@ -752,7 +792,7 @@ export function CommonLogsFilterBar<TData>(
             <div className='flex shrink-0 items-center gap-1.5'>
               <span
                 className={cn(
-                  'inline-flex w-[128px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap',
+                  'inline-flex w-[118px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap',
                   todayQuota > 0
                     ? 'border-emerald-500/25 bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300'
                     : 'border-border/60 bg-background/70 text-muted-foreground'
@@ -765,8 +805,36 @@ export function CommonLogsFilterBar<TData>(
               </span>
 
               <span
+                title={
+                  balance !== null
+                    ? isCriticalBalance && todayEstimatedCost > 0
+                      ? `余额不足今日预计采购成本（今日预计成本 ~$${todayEstimatedCost.toFixed(2)}，当前余额 $${balance.toFixed(2)}）`
+                      : `上游账户当前余额: $${balance.toFixed(2)}`
+                    : '尚未探测上游账户余额（可在右侧面板点击“探测”获取）'
+                }
                 className={cn(
-                  'inline-flex w-[138px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap',
+                  'inline-flex w-[118px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap',
+                  balance === null
+                    ? 'border-border/60 bg-background/70 text-muted-foreground'
+                    : isCriticalBalance
+                      ? 'border-rose-500/50 bg-rose-500/15 font-bold text-rose-600 ring-1 ring-rose-500/25 dark:border-rose-500/50 dark:bg-rose-500/20 dark:text-rose-300'
+                      : isLowBalance
+                        ? 'border-amber-500/35 bg-amber-500/15 font-semibold text-amber-700 dark:text-amber-300'
+                        : 'border-sky-500/25 bg-sky-500/12 font-semibold text-sky-700 dark:text-sky-300'
+                )}
+              >
+                <span className='inline-flex items-center gap-0.5 font-sans text-[10px] font-medium opacity-90'>
+                  {isCriticalBalance && (
+                    <span className='size-1.5 rounded-full bg-rose-500 shrink-0 animate-pulse' />
+                  )}
+                  {t('BalanceLabel', '余额')}
+                </span>
+                <span>{balanceText}</span>
+              </span>
+
+              <span
+                className={cn(
+                  'inline-flex w-[126px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap',
                   totalQuota > 0
                     ? 'border-indigo-500/25 bg-indigo-500/12 font-semibold text-indigo-700 dark:text-indigo-300'
                     : 'border-border/60 bg-background/70 text-muted-foreground'
@@ -783,28 +851,96 @@ export function CommonLogsFilterBar<TData>(
       }
     })
     items.sort((a, b) => {
-      if (b.todayQuota !== a.todayQuota) return b.todayQuota - a.todayQuota
+      const dir = apiAddrSortOrder === 'desc' ? 1 : -1
+      if (apiAddrSortField === 'balance') {
+        const hasA = a.balance !== null
+        const hasB = b.balance !== null
+        if (hasA !== hasB) return hasA ? -1 : 1
+        if (hasA && hasB && a.balance !== b.balance) {
+          return ((b.balance as number) - (a.balance as number)) * dir
+        }
+        if (b.todayQuota !== a.todayQuota) return b.todayQuota - a.todayQuota
+        return a.value.localeCompare(b.value)
+      }
+      if (apiAddrSortField === 'total') {
+        if (b.totalQuota !== a.totalQuota) {
+          return (b.totalQuota - a.totalQuota) * dir
+        }
+        if (b.todayQuota !== a.todayQuota) return b.todayQuota - a.todayQuota
+        return a.value.localeCompare(b.value)
+      }
+      if (b.todayQuota !== a.todayQuota) {
+        return (b.todayQuota - a.todayQuota) * dir
+      }
       if (b.totalQuota !== a.totalQuota) return b.totalQuota - a.totalQuota
       return a.value.localeCompare(b.value)
     })
+    const renderSortBtn = (
+      field: 'today' | 'balance' | 'total',
+      label: string,
+      widthClass: string
+    ) => {
+      const active = apiAddrSortField === field
+      const arrow = active ? (apiAddrSortOrder === 'desc' ? '↓' : '↑') : '↕'
+      return (
+        <span
+          role='button'
+          tabIndex={-1}
+          title={`点击按${label}${active && apiAddrSortOrder === 'desc' ? '从低到高 (升序)' : '从高到低 (降序)'}排序`}
+          onMouseDown={(e) => {
+            e.stopPropagation()
+            e.preventDefault()
+          }}
+          onClick={(e) => {
+            e.stopPropagation()
+            e.preventDefault()
+            toggleApiAddrSort(field)
+          }}
+          className={cn(
+            'inline-flex shrink-0 items-center justify-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold cursor-pointer select-none transition-colors',
+            widthClass,
+            active
+              ? 'border-primary/40 bg-primary/15 text-primary shadow-2xs'
+              : 'border-border/60 bg-background/70 text-muted-foreground hover:bg-muted hover:text-foreground'
+          )}
+        >
+          <span>{label}排序</span>
+          <span className='font-mono text-[10px]'>{arrow}</span>
+        </span>
+      )
+    }
     return [
       {
         value: '',
         label: t('All API Addresses', '全部 API 地址'),
         labelNode: (
-          <div className='flex w-full items-center justify-between gap-2 rounded-md border border-primary/20 bg-primary/[0.05] px-2.5 py-1'>
-            <span className='text-xs font-semibold text-foreground'>
-              {t('All API Addresses', '全部 API 地址')}
-            </span>
-            <span className='rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary'>
-              {items.length} {t('Addresses', '个地址')}
-            </span>
+          <div className='flex w-full items-center justify-between gap-2 rounded-md border border-primary/20 bg-primary/[0.05] px-2 py-1'>
+            <div className='inline-flex w-[205px] shrink-0 items-center justify-between gap-1.5 px-1'>
+              <span className='text-xs font-semibold text-foreground'>
+                {t('All API Addresses', '全部 API 地址')}
+              </span>
+              <span className='rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary'>
+                {items.length} {t('Addresses', '个')}
+              </span>
+            </div>
+            <div className='flex shrink-0 items-center gap-1.5'>
+              {renderSortBtn('today', '当天', 'w-[118px]')}
+              {renderSortBtn('balance', '余额', 'w-[118px]')}
+              {renderSortBtn('total', '总计', 'w-[126px]')}
+            </div>
           </div>
         ),
       },
       ...items,
     ]
-  }, [apiAddressesData, sourceByBaseUrl, t])
+  }, [
+    apiAddressesData,
+    sourceByBaseUrl,
+    t,
+    apiAddrSortField,
+    apiAddrSortOrder,
+    toggleApiAddrSort,
+  ])
 
   const handleChange = useCallback(
     (field: keyof CommonLogFilters, value: Date | string | undefined) => {
