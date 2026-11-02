@@ -16,9 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
 import { GitBranch, Sparkles, KeyRound } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GroupBadge } from '@/components/group-badge'
@@ -34,6 +36,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { getChannelSources } from '@/features/exclusive-channels/api'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import {
   normalizeTierLabel,
@@ -71,6 +74,11 @@ import {
 import type { LogOtherData } from '../../types'
 import { DetailsDialog } from '../dialogs/details-dialog'
 import { LogCostDisplay, OriginalCostDisplay } from '../log-cost-display'
+import {
+  buildChannelSourceLookup,
+  formatCompactUSD,
+  resolveLogChannelCost,
+} from '../../lib/channel-cost'
 import { computeOriginalCostResult, getGroupRatio } from '../../lib/original-cost'
 import { ModelBadge } from '../model-badge'
 import {
@@ -328,6 +336,23 @@ export function useCommonLogsColumns(
 ): ColumnDef<UsageLog>[] {
   const { t } = useTranslation()
   const { models: pricingModels } = usePricingData()
+  const { data: upstreamSourcesList } = useQuery({
+    queryKey: ['channel-sources-list', 'brief'],
+    queryFn: async () => {
+      try {
+        const res = await getChannelSources(true)
+        return res || []
+      } catch {
+        return []
+      }
+    },
+    enabled: isAdmin,
+    staleTime: 60_000,
+  })
+  const channelSourceLookup = useMemo(
+    () => buildChannelSourceLookup(upstreamSourcesList),
+    [upstreamSourcesList]
+  )
   const columns: ColumnDef<UsageLog>[] = [
     {
       accessorKey: 'created_at',
@@ -377,6 +402,7 @@ export function useCommonLogsColumns(
         cell: function ChannelCell({ row }) {
           const { sensitiveVisible, setAffinityTarget, setAffinityDialogOpen } =
             useUsageLogsContext()
+          const navigate = useNavigate()
           const log = row.original
 
           if (!isDisplayableLogType(log.type)) return null
@@ -401,23 +427,60 @@ export function useCommonLogsColumns(
             other?.admin_info?.is_multi_key === true &&
             typeof multiKeyIndex === 'number' &&
             Number.isFinite(multiKeyIndex)
+          const costResult =
+            log.type === 2
+              ? computeOriginalCostResult(log, other, pricingModels)
+              : { originalQuota: 0 }
+          const channelCostInfo = resolveLogChannelCost(
+            log,
+            other,
+            costResult.originalQuota,
+            channelSourceLookup
+          )
 
           return (
             <Tooltip>
                 <TooltipTrigger
                   render={
-                    <div className='flex max-w-[160px] flex-col gap-0.5' />
+                    <div className='flex max-w-[190px] flex-col gap-0.5' />
                   }
                 >
-                  <div className='relative inline-flex w-fit items-center gap-1'>
+                  <div className='relative flex items-center gap-1.5 flex-nowrap'>
                     <StatusBadge
                       label={channelIdDisplay}
                       autoColor={String(log.channel)}
-                      copyText={String(log.channel)}
+                      copyable={false}
                       size='sm'
                       showDot={false}
-                      className='font-mono'
+                      title={`点击编辑渠道 #${log.channel}`}
+                      className='font-mono cursor-pointer hover:underline hover:brightness-95 active:scale-95'
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        if (log.channel > 0) {
+                          void navigate({
+                            to: '/channels',
+                            search: {
+                              filter: String(log.channel),
+                              editId: Number(log.channel),
+                            },
+                          })
+                        }
+                      }}
                     />
+                    {channelCostInfo && (
+                      <span
+                        className={cn(
+                          'inline-flex h-4 items-center rounded border px-1 font-mono text-[10.5px] leading-none font-medium tabular-nums whitespace-nowrap shrink-0',
+                          channelCostInfo.mode === 'self'
+                            ? 'border-teal-500/20 bg-teal-500/10 text-teal-700 dark:text-teal-300'
+                            : channelCostInfo.mode === 'per_call'
+                              ? 'border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                              : 'border-violet-500/20 bg-violet-500/10 text-violet-700 dark:text-violet-300'
+                        )}
+                      >
+                        {channelCostInfo.badgeLabel}
+                      </span>
+                    )}
                     {showMultiKeyIndex && (
                       <StatusBadge
                         label={String(multiKeyIndex)}
@@ -425,7 +488,7 @@ export function useCommonLogsColumns(
                         showDot={false}
                         copyable={false}
                         variant='neutral'
-                        className='h-5 min-w-5 justify-center rounded-full px-1 font-mono text-xs'
+                        className='h-4 min-w-4 justify-center rounded px-1 font-mono text-[10px] shrink-0'
                         aria-label={`${t('Key')} ${multiKeyIndex}`}
                       />
                     )}
@@ -483,7 +546,22 @@ export function useCommonLogsColumns(
                     )}
                   </div>
                   {log.channel_name && (
-                    <span className='text-muted-foreground/70 truncate [font-family:var(--font-body)] !text-xs'>
+                    <span
+                      className='text-muted-foreground/70 hover:text-foreground hover:underline cursor-pointer truncate [font-family:var(--font-body)] !text-xs'
+                      title={`点击编辑渠道 #${log.channel}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        if (log.channel > 0) {
+                          void navigate({
+                            to: '/channels',
+                            search: {
+                              filter: String(log.channel),
+                              editId: Number(log.channel),
+                            },
+                          })
+                        }
+                      }}
+                    >
                       {channelName}
                     </span>
                   )}
@@ -493,6 +571,11 @@ export function useCommonLogsColumns(
                     <p>
                       {sensitiveVisible ? channelDisplay : channelIdDisplay}
                     </p>
+                    {channelCostInfo && (
+                      <p className='text-amber-400 dark:text-amber-300 font-mono text-xs font-medium'>
+                        {channelCostInfo.tooltipDetail}
+                      </p>
+                    )}
                     {channelChain && (
                       <p className='text-muted-foreground text-xs'>
                         {t('Chain')}: {channelChain}
@@ -785,7 +868,43 @@ export function useCommonLogsColumns(
 
         const quota = row.getValue('quota') as number
         const other = parseLogOther(log.other)
-        return <LogCostDisplay quota={quota} other={other} />
+        const costResult =
+          isAdmin && log.type === 2
+            ? computeOriginalCostResult(log, other, pricingModels)
+            : { originalQuota: 0 }
+        const channelCostInfo =
+          isAdmin && log.type === 2
+            ? resolveLogChannelCost(
+                log,
+                other,
+                costResult.originalQuota,
+                channelSourceLookup
+              )
+            : null
+
+        const isSelf = channelCostInfo?.mode === 'self'
+        const costUSD = isSelf ? 0 : (channelCostInfo?.estimatedCostUSD ?? 0)
+
+        return (
+          <div className='flex flex-col gap-0.5 leading-tight'>
+            <LogCostDisplay quota={quota} other={other} />
+            {channelCostInfo && (
+              <span
+                className={cn(
+                  'font-mono text-[10.5px] leading-tight tabular-nums whitespace-nowrap',
+                  channelCostInfo.mode === 'self'
+                    ? 'text-teal-600/75 dark:text-teal-400/75 font-normal'
+                    : channelCostInfo.mode === 'per_call'
+                      ? 'text-amber-600/90 dark:text-amber-400/90 font-medium'
+                      : 'text-muted-foreground/60'
+                )}
+                title={channelCostInfo.tooltipDetail}
+              >
+                成本 {formatCompactUSD(costUSD)}
+              </span>
+            )}
+          </div>
+        )
       },
     },
 

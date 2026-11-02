@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
+import { useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -49,6 +50,14 @@ import {
   useUsageLogsContext,
   type LogsViewAccess,
 } from './usage-logs-provider'
+import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
+import { getChannelSources } from '@/features/exclusive-channels/api'
+import {
+  buildChannelSourceLookup,
+  resolveLogChannelCost,
+} from '../lib/channel-cost'
+import { computeOriginalCostResult } from '../lib/original-cost'
+import type { UsageLog } from '../data/schema'
 
 const route = getRouteApi('/_authenticated/usage-logs/$section')
 
@@ -130,7 +139,27 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ],
   })
 
-  const { autoRefresh, refreshTrigger } = useUsageLogsContext()
+  const { autoRefresh, refreshTrigger, setLogProfitSummary } =
+    useUsageLogsContext()
+
+  const { models: pricingModels } = usePricingData()
+  const { data: upstreamSourcesList } = useQuery({
+    queryKey: ['channel-sources-list', 'brief'],
+    queryFn: async () => {
+      try {
+        const res = await getChannelSources(true)
+        return res || []
+      } catch {
+        return []
+      }
+    },
+    enabled: isAdmin,
+    staleTime: 60_000,
+  })
+  const channelSourceLookup = useMemo(
+    () => buildChannelSourceLookup(upstreamSourcesList),
+    [upstreamSourcesList]
+  )
 
   const { data, isLoading, isFetching } = useQuery({
     queryKey: [
@@ -190,6 +219,67 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   const logs = data?.items || []
   const columns = useColumnsByCategory(logCategory, isAdmin, isRoot)
   const isLoadingData = isLoading || (isFetching && !data)
+
+  // 实时根据当前日志计算收入、成本与利润（自建渠道不计外采成本）
+  useEffect(() => {
+    if (!isAdmin || logCategory !== 'common' || !logs || logs.length === 0) {
+      setLogProfitSummary(null)
+      return
+    }
+
+    let totalIncomeUSD = 0
+    let totalCostUSD = 0
+    let selfIncomeUSD = 0
+    let externalCostUSD = 0
+    let count = 0
+
+    for (const rawLog of logs) {
+      const log = rawLog as UsageLog
+      if (log.type !== 2) continue
+      const incomeUSD = (log.quota || 0) / 500_000
+      totalIncomeUSD += incomeUSD
+      count++
+
+      const other = parseLogOther(log.other)
+      const costResult = computeOriginalCostResult(log, other, pricingModels)
+      const costInfo = resolveLogChannelCost(
+        log,
+        other,
+        costResult.originalQuota,
+        channelSourceLookup
+      )
+
+      if (costInfo?.mode === 'self') {
+        selfIncomeUSD += incomeUSD
+        // 自建渠道无需扣除外采成本
+      } else {
+        const c = costInfo?.estimatedCostUSD ?? 0
+        externalCostUSD += c
+        totalCostUSD += c
+      }
+    }
+
+    const totalProfitUSD = totalIncomeUSD - totalCostUSD
+    const profitMargin =
+      totalIncomeUSD > 0 ? (totalProfitUSD / totalIncomeUSD) * 100 : 0
+
+    setLogProfitSummary({
+      totalIncomeUSD,
+      totalCostUSD,
+      totalProfitUSD,
+      selfIncomeUSD,
+      externalCostUSD,
+      profitMargin,
+      logCount: count,
+    })
+  }, [
+    logs,
+    pricingModels,
+    channelSourceLookup,
+    isAdmin,
+    logCategory,
+    setLogProfitSummary,
+  ])
 
   const { table } = useDataTable({
     data: logs as Record<string, unknown>[],

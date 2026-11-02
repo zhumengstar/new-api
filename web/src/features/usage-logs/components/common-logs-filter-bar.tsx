@@ -19,9 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQueryClient, useIsFetching, useQuery } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
-import { Eye, EyeOff, LogIn } from 'lucide-react'
+import { Eye, EyeOff, LogIn, RefreshCw } from 'lucide-react'
 import { useState, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -43,7 +44,10 @@ import {
 import { getGroups, getTodayConsumptionUsers } from '@/features/users/api'
 import { getRankedModels } from '@/features/models/api'
 import { getChannelApiAddresses } from '@/features/channels/api'
-import { getChannelSources } from '@/features/exclusive-channels/api'
+import {
+  getChannelSources,
+  probeAllUpstreamSources,
+} from '@/features/exclusive-channels/api'
 import { QuickSourceDialog } from '@/features/exclusive-channels/components/quick-source-dialog'
 import { openUpstreamOneClickLogin } from '@/features/exclusive-channels/lib/one-click-login'
 import type { UpstreamSourceDTO } from '@/features/exclusive-channels/types'
@@ -180,25 +184,19 @@ function getFilterCardVisualStyle(text: string, hintText?: string) {
     combined.includes('cc') ||
     combined.includes('claude') ||
     combined.includes('anthropic') ||
-    combined.includes('反重力') ||
-    combined.includes('apiloop') ||
-    combined.includes('mysandbox')
+    combined.includes('反重力')
   ) {
     return CARD_VISUAL_PALETTES[1]
   }
-  if (
-    combined.includes('gemini') ||
-    combined.includes('terrakinc') ||
-    combined.includes('18331') ||
-    combined.includes('18333')
-  ) {
+  if (combined.includes('gemini')) {
     return CARD_VISUAL_PALETTES[0]
   }
   if (
     combined.includes('香蕉') ||
     combined.includes('banana') ||
     combined.includes('nano') ||
-    combined.includes('aijinmi')
+    combined.includes('图片') ||
+    combined.includes('image')
   ) {
     return CARD_VISUAL_PALETTES[2]
   }
@@ -605,6 +603,7 @@ export function CommonLogsFilterBar<TData>(
     searchParams.requestId,
     searchParams.upstreamRequestId,
     searchParams.statusCode,
+    searchParams.baseUrl,
     searchParams.type,
   ])
   const [draft, setDraft] = useState<CommonLogDraft>(() => searchState)
@@ -614,10 +613,10 @@ export function CommonLogsFilterBar<TData>(
   const logType = activeDraft.logType
 
   const startSec = filters.startTime
-    ? Math.floor(filters.startTime.getTime() / 1000)
+    ? Math.floor(filters.startTime.getTime() / 60000) * 60
     : undefined
   const endSec = filters.endTime
-    ? Math.floor(filters.endTime.getTime() / 1000)
+    ? Math.floor(filters.endTime.getTime() / 60000) * 60
     : undefined
 
   const { data: apiAddressesData } = useQuery({
@@ -647,10 +646,10 @@ export function CommonLogsFilterBar<TData>(
 
   const { data: channelSourcesData, isLoading: channelSourcesLoading } =
     useQuery({
-      queryKey: ['channel-sources-list'],
+      queryKey: ['channel-sources-list', 'brief'],
       queryFn: async () => {
         try {
-          const res = await getChannelSources()
+          const res = await getChannelSources(true)
           if (Array.isArray(res)) return res
           return (res as unknown as { data?: UpstreamSourceDTO[] })?.data ?? []
         } catch {
@@ -675,6 +674,14 @@ export function CommonLogsFilterBar<TData>(
           .replace(/\/+$/, '')
         if (dispNorm) map.set(dispNorm, s)
       }
+      if (Array.isArray(s.merged_base_urls)) {
+        for (const u of s.merged_base_urls) {
+          if (!u) continue
+          map.set(u, s)
+          const uNorm = u.trim().toLowerCase().replace(/\/+$/, '')
+          if (uNorm) map.set(uNorm, s)
+        }
+      }
     }
     return map
   }, [channelSourcesData])
@@ -683,12 +690,35 @@ export function CommonLogsFilterBar<TData>(
     null
   )
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false)
+  const [refreshingAllBalances, setRefreshingAllBalances] = useState(false)
   const [apiAddrSortField, setApiAddrSortField] = useState<
     'today' | 'balance' | 'total'
   >('today')
   const [apiAddrSortOrder, setApiAddrSortOrder] = useState<'desc' | 'asc'>(
     'desc'
   )
+
+  const handleRefreshAllBalances = useCallback(async () => {
+    if (refreshingAllBalances) return
+    setRefreshingAllBalances(true)
+    try {
+      const res = await probeAllUpstreamSources(false)
+      toast.success(
+        res.message ||
+          `已刷新全部上游实时余额（更新 ${res.data?.updated ?? 0}/${res.data?.total ?? 0} 个站点）`
+      )
+      await queryClient.invalidateQueries({
+        queryKey: ['channel-sources-list'],
+      })
+      await queryClient.invalidateQueries({
+        queryKey: ['channel-api-addresses'],
+      })
+    } catch (err: any) {
+      toast.error(err?.message || '批量刷新上游实时余额失败')
+    } finally {
+      setRefreshingAllBalances(false)
+    }
+  }, [refreshingAllBalances, queryClient])
 
   const toggleApiAddrSort = useCallback(
     (field: 'today' | 'balance' | 'total') => {
@@ -703,23 +733,61 @@ export function CommonLogsFilterBar<TData>(
   )
 
   const apiAddressOptions = useMemo(() => {
-    const list = apiAddressesData ?? []
-    const items = list.map((item) => {
+    const rawList = apiAddressesData ?? []
+    const mergedMap = new Map<
+      string,
+      {
+        base_url: string
+        today_quota: number
+        used_quota: number
+        src?: UpstreamSourceDTO
+      }
+    >()
+    for (const item of rawList) {
       const norm = item.base_url.trim().toLowerCase().replace(/\/+$/, '')
       const src =
         sourceByBaseUrl.get(norm) || sourceByBaseUrl.get(item.base_url)
-      const todayQuota =
+      const canonicalKey = src
+        ? src.base_url.trim().toLowerCase().replace(/\/+$/, '')
+        : norm
+      const itemToday =
         item.today_quota && item.today_quota > 0
           ? item.today_quota
           : item.period_quota > 0
             ? item.period_quota
-            : (src?.today_quota ?? 0)
+            : 0
+      const existing = mergedMap.get(canonicalKey)
+      if (!existing) {
+        mergedMap.set(canonicalKey, {
+          base_url: src?.display_base_url || item.base_url,
+          today_quota: itemToday,
+          used_quota: item.used_quota || 0,
+          src,
+        })
+      } else {
+        existing.today_quota += itemToday
+        existing.used_quota += item.used_quota || 0
+      }
+    }
+    const list = Array.from(mergedMap.values())
+    const items = list.map((item) => {
+      const norm = item.base_url.trim().toLowerCase().replace(/\/+$/, '')
+      const src =
+        item.src ||
+        sourceByBaseUrl.get(norm) ||
+        sourceByBaseUrl.get(item.base_url)
+      const todayQuota =
+        item.today_quota > 0 ? item.today_quota : (src?.today_quota ?? 0)
       const totalQuota = item.used_quota || 0
       const balance =
         typeof src?.upstream_balance === 'number' &&
         Number.isFinite(src.upstream_balance)
           ? src.upstream_balance
           : null
+      const discountScale = src?.cost_discount_scale ?? 1
+      const isScaledBalance =
+        discountScale > 0 && Math.abs(discountScale - 1) > 1e-6
+      const rawBal = src?.upstream_raw_balance
       const todayEstimatedCost = src?.today_estimated_cost ?? 0
       const isLowBalance =
         balance !== null &&
@@ -730,12 +798,26 @@ export function CommonLogsFilterBar<TData>(
         balance !== null &&
         (balance <= 0 ||
           (todayEstimatedCost > 0 && balance < todayEstimatedCost))
+      const isInternalPool =
+        src?.upstream_platform === 'internal' ||
+        norm.includes('127.0.0.1') ||
+        norm.includes('localhost')
+      const isOfficialDirect =
+        src?.upstream_platform === 'official' ||
+        norm === 'default' ||
+        norm.includes('googleapis.com') ||
+        norm.includes('api.openai.com') ||
+        norm.includes('api.anthropic.com')
       const todayText = todayQuota > 0 ? formatLogQuota(todayQuota) : '$0'
       const totalText = totalQuota > 0 ? formatLogQuota(totalQuota) : '$0'
       const balanceText =
         balance !== null
           ? `$${balance >= 1000 ? balance.toFixed(0) : balance.toFixed(2)}`
-          : '-'
+          : isInternalPool
+            ? '自有号池'
+            : isOfficialDirect
+              ? '官方直连'
+              : '-'
       const primaryGroup = src?.groups?.[0]
       const style = getFilterCardVisualStyle(item.base_url, primaryGroup)
       return {
@@ -754,7 +836,11 @@ export function CommonLogsFilterBar<TData>(
             )}
           >
             <span
-              title={item.base_url}
+              title={
+                src?.merged_base_urls && src.merged_base_urls.length > 1
+                  ? `已合并同一站点 ${src.merged_base_urls.length} 个地址:\n${src.merged_base_urls.join('\n')}`
+                  : item.base_url
+              }
               className={cn(
                 'inline-flex w-[205px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-xs font-semibold whitespace-nowrap shadow-2xs',
                 style.badgeBg
@@ -807,15 +893,23 @@ export function CommonLogsFilterBar<TData>(
               <span
                 title={
                   balance !== null
-                    ? isCriticalBalance && todayEstimatedCost > 0
-                      ? `余额不足今日预计采购成本（今日预计成本 ~$${todayEstimatedCost.toFixed(2)}，当前余额 $${balance.toFixed(2)}）`
-                      : `上游账户当前余额: $${balance.toFixed(2)}`
-                    : '尚未探测上游账户余额（可在右侧面板点击“探测”获取）'
+                    ? isScaledBalance
+                      ? `真实余额: $${balance.toFixed(2)}（按 1:${Math.round(1 / discountScale)} 充值折算，站点账面余额 $${(rawBal ?? balance / discountScale).toFixed(2)}）`
+                      : isCriticalBalance && todayEstimatedCost > 0
+                        ? `余额不足今日预计采购成本（今日预计成本 ~$${todayEstimatedCost.toFixed(2)}，当前余额 $${balance.toFixed(2)}）`
+                        : `上游账户当前真实余额: $${balance.toFixed(2)}`
+                    : isInternalPool
+                      ? '本地 GPM / CLIProxyAPI 自有号池（无预充值金额限制）'
+                      : isOfficialDirect
+                        ? '官方直连 API 渠道'
+                        : '尚未探测上游账户余额（可在右侧面板点击“探测”获取）'
                 }
                 className={cn(
                   'inline-flex w-[118px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap',
                   balance === null
-                    ? 'border-border/60 bg-background/70 text-muted-foreground'
+                    ? isInternalPool || isOfficialDirect
+                      ? 'border-emerald-500/25 bg-emerald-500/10 font-medium text-emerald-700 dark:text-emerald-300'
+                      : 'border-border/60 bg-background/70 text-muted-foreground'
                     : isCriticalBalance
                       ? 'border-rose-500/50 bg-rose-500/15 font-bold text-rose-600 ring-1 ring-rose-500/25 dark:border-rose-500/50 dark:bg-rose-500/20 dark:text-rose-300'
                       : isLowBalance
@@ -915,13 +1009,38 @@ export function CommonLogsFilterBar<TData>(
         label: t('All API Addresses', '全部 API 地址'),
         labelNode: (
           <div className='flex w-full items-center justify-between gap-2 rounded-md border border-primary/20 bg-primary/[0.05] px-2 py-1'>
-            <div className='inline-flex w-[205px] shrink-0 items-center justify-between gap-1.5 px-1'>
+            <div className='inline-flex w-[205px] shrink-0 items-center justify-between gap-1 px-1'>
               <span className='text-xs font-semibold text-foreground'>
                 {t('All API Addresses', '全部 API 地址')}
               </span>
-              <span className='rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary'>
-                {items.length} {t('Addresses', '个')}
-              </span>
+              <div className='inline-flex items-center gap-1'>
+                <span className='rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary'>
+                  {items.length} {t('Addresses', '个')}
+                </span>
+                <span
+                  role='button'
+                  tabIndex={-1}
+                  title='一键实时探测刷新所有上游 API 地址的账户余额（无 CF 站点直接账号密码获取，有 CF 站点自动通过访问令牌获取）'
+                  onMouseDown={(e) => {
+                    e.stopPropagation()
+                    e.preventDefault()
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    e.preventDefault()
+                    void handleRefreshAllBalances()
+                  }}
+                  className='inline-flex items-center gap-0.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 cursor-pointer select-none transition-colors'
+                >
+                  <RefreshCw
+                    className={cn(
+                      'size-2.5',
+                      refreshingAllBalances && 'animate-spin'
+                    )}
+                  />
+                  <span>刷新</span>
+                </span>
+              </div>
             </div>
             <div className='flex shrink-0 items-center gap-1.5'>
               {renderSortBtn('today', '当天', 'w-[118px]')}
@@ -940,6 +1059,8 @@ export function CommonLogsFilterBar<TData>(
     apiAddrSortField,
     apiAddrSortOrder,
     toggleApiAddrSort,
+    handleRefreshAllBalances,
+    refreshingAllBalances,
   ])
 
   const handleChange = useCallback(
@@ -968,17 +1089,40 @@ export function CommonLogsFilterBar<TData>(
         type: [nextLogType],
         page: 1,
       }
+      const nextSourceKey = buildSearchSourceKey({
+        startTime: nextSearch.startTime,
+        endTime: nextSearch.endTime,
+        channel: nextSearch.channel,
+        model: nextSearch.model,
+        token: nextSearch.token,
+        group: nextSearch.group,
+        username: nextSearch.username,
+        requestId: nextSearch.requestId,
+        upstreamRequestId: nextSearch.upstreamRequestId,
+        statusCode: nextSearch.statusCode,
+        baseUrl: nextSearch.baseUrl,
+        type: nextSearch.type,
+      })
+      const isSameSearch =
+        nextSourceKey === searchState.sourceKey &&
+        (searchParams.page ?? 1) === 1
       navigate({
         to: '/usage-logs/$section',
         params: { section: 'common' },
         search: nextSearch,
       })
-      triggerRefresh()
-      void queryClient.invalidateQueries({ queryKey: ['groups'] })
-      void queryClient.invalidateQueries({ queryKey: ['today-consumption-users'] })
-      void queryClient.invalidateQueries({ queryKey: ['channel-api-addresses'] })
+      if (isSameSearch) {
+        triggerRefresh()
+      }
     },
-    [filters, logType, navigate, queryClient, triggerRefresh]
+    [
+      filters,
+      logType,
+      navigate,
+      searchParams.page,
+      searchState.sourceKey,
+      triggerRefresh,
+    ]
   )
 
   const handleReset = useCallback(() => {

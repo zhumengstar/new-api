@@ -27,6 +27,7 @@ import type {
   ProbeUpstreamSourceRequest,
   ProbeUpstreamSourceResponse,
   ChannelTodayIncomeResponse,
+  SyncUpstreamGroupsResponse,
 } from './types'
 
 export async function getChannelTodayIncome(
@@ -42,12 +43,16 @@ export async function getChannelTodayIncome(
   return requireServerSuccess(response.data).data
 }
 
-export async function getChannelSources(): Promise<UpstreamSourceDTO[]> {
+export async function getChannelSources(
+  brief = false
+): Promise<UpstreamSourceDTO[]> {
   const response = await api.get<{
     success: boolean
     message?: string
     data: UpstreamSourceDTO[]
-  }>('/api/channel/sources')
+  }>('/api/channel/sources', {
+    params: brief ? { brief: 1 } : undefined,
+  })
   return requireServerSuccess(response.data).data
 }
 
@@ -74,6 +79,79 @@ export async function probeUpstreamSource(
   return { message: res.message, data: res.data }
 }
 
+export async function probeAllUpstreamSources(
+  includeDisabled?: boolean
+): Promise<{
+  message?: string
+  data: { total: number; updated: number; failed: number }
+}> {
+  const response = await api.post<{
+    success: boolean
+    message?: string
+    data: { total: number; updated: number; failed: number }
+  }>('/api/channel/sources/probe_all', undefined, {
+    params: includeDisabled ? { include_disabled: 'true' } : undefined,
+  })
+  const res = requireServerSuccess(response.data)
+  return { message: res.message, data: res.data }
+}
+
+export async function syncUpstreamSourceGroups(
+  baseUrl: string,
+  autoCreateKeys = true
+): Promise<{ message?: string; data: SyncUpstreamGroupsResponse }> {
+  const response = await api.post<{
+    success: boolean
+    message?: string
+    data: SyncUpstreamGroupsResponse
+  }>('/api/channel/sources/sync_groups', {
+    base_url: baseUrl,
+    auto_create_keys: autoCreateKeys,
+  })
+  const res = requireServerSuccess(response.data)
+  return { message: res.message, data: res.data }
+}
+
+export async function syncAllUpstreamSourceGroups(
+  autoCreateKeys = true
+): Promise<{
+  message?: string
+  data: {
+    total: number
+    synced: number
+    created_keys: number
+    new_alerts: number
+  }
+}> {
+  const response = await api.post<{
+    success: boolean
+    message?: string
+    data: {
+      total: number
+      synced: number
+      created_keys: number
+      new_alerts: number
+    }
+  }>('/api/channel/sources/sync_all_groups', undefined, {
+    params: { auto_create_keys: autoCreateKeys ? 'true' : 'false' },
+  })
+  const res = requireServerSuccess(response.data)
+  return { message: res.message, data: res.data }
+}
+
+export async function ackUpstreamRatioAlerts(params: {
+  base_url?: string
+  alert_id?: string
+  apply_to_local?: boolean
+}): Promise<{ message?: string }> {
+  const response = await api.post<{
+    success: boolean
+    message?: string
+  }>('/api/channel/sources/ack_ratio_alerts', params)
+  const res = requireServerSuccess(response.data)
+  return { message: res.message }
+}
+
 export async function updateChannelExclusive(
   id: number,
   data: ChannelExclusiveUpdateRequest
@@ -95,5 +173,19 @@ export async function updateChannelStatus(
     message?: string
     data: boolean
   }>(`/api/channel/${id}/status`, { status })
+  return requireServerSuccess(response.data).data
+}
+
+export async function quickHandshakeUpstreamSource(data: {
+  base_url: string
+  access_token?: string
+  refresh_token?: string
+  user_id?: string
+}): Promise<any> {
+  const response = await api.post<{
+    success: boolean
+    message?: string
+    data: any
+  }>('/api/channel/sources/quick_handshake', data)
   return requireServerSuccess(response.data).data
 }

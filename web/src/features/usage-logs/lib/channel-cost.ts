@@ -1,0 +1,535 @@
+import type {
+  SourceChannelBrief,
+  SourceModelCostRule,
+  UpstreamSourceDTO,
+} from '@/features/exclusive-channels/types'
+
+import type { UsageLog } from '../data/schema'
+import type { LogOtherData } from '../types'
+import { isPerCallBilling } from './utils'
+
+export interface ChannelSourceLookupEntry {
+  source: UpstreamSourceDTO
+  channel?: SourceChannelBrief
+}
+
+export interface ResolvedLogChannelCost {
+  badgeLabel: string
+  mode: 'self' | 'per_call' | 'per_token' | 'ratio'
+  costRatio: number | null
+  perCallUnitCostUSD: number | null
+  estimatedCostUSD: number | null
+  tooltipDetail: string
+}
+
+export interface ChannelSourceLookup {
+  byChannelId: Map<number, ChannelSourceLookupEntry>
+  byCleanUrl: Map<string, UpstreamSourceDTO>
+}
+
+function cleanUrlKey(raw: string | undefined | null): string {
+  if (!raw) return ''
+  return raw.trim().toLowerCase().replace(/\/+$/, '')
+}
+
+export function buildChannelSourceLookup(
+  sources: UpstreamSourceDTO[] | { data?: UpstreamSourceDTO[] } | undefined
+): ChannelSourceLookup {
+  const byChannelId = new Map<number, ChannelSourceLookupEntry>()
+  const byCleanUrl = new Map<string, UpstreamSourceDTO>()
+  const list = Array.isArray(sources)
+    ? sources
+    : Array.isArray(sources?.data)
+      ? sources.data
+      : []
+
+  for (const src of list) {
+    if (!src) continue
+    const mainKey = cleanUrlKey(src.base_url)
+    if (mainKey) byCleanUrl.set(mainKey, src)
+    const dispKey = cleanUrlKey(src.display_base_url)
+    if (dispKey) byCleanUrl.set(dispKey, src)
+    if (Array.isArray(src.merged_base_urls)) {
+      for (const u of src.merged_base_urls) {
+        const uk = cleanUrlKey(u)
+        if (uk) byCleanUrl.set(uk, src)
+      }
+    }
+
+    if (Array.isArray(src.channels)) {
+      for (const ch of src.channels) {
+        if (ch && typeof ch.id === 'number') {
+          byChannelId.set(ch.id, { source: src, channel: ch })
+        }
+      }
+    }
+    if (Array.isArray(src.channel_ids)) {
+      for (const id of src.channel_ids) {
+        if (typeof id === 'number' && !byChannelId.has(id)) {
+          byChannelId.set(id, { source: src })
+        }
+      }
+    }
+  }
+
+  return { byChannelId, byCleanUrl }
+}
+
+function formatRatioCompact(ratio: number): string {
+  if (!Number.isFinite(ratio)) return '-'
+  return ratio % 1 === 0
+    ? String(ratio)
+    : ratio.toFixed(4).replace(/\.?0+$/, '')
+}
+
+export function formatCompactUSD(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '$0'
+  if (amount >= 1) {
+    return `$${amount.toFixed(4).replace(/\.?0+$/, '')}`
+  }
+  if (amount >= 0.01) {
+    return `$${amount.toFixed(4).replace(/\.?0+$/, '')}`
+  }
+  return `$${amount.toFixed(6).replace(/\.?0+$/, '')}`
+}
+
+function normalizeModelForMatch(model: string): string {
+  return model
+    .trim()
+    .toLowerCase()
+    .replace(/^\[按次\]\s*/i, '')
+    .replace(/^a\//i, '')
+    .replace(/-c$/i, '')
+}
+
+function matchModelRule(
+  rules: SourceModelCostRule[] | undefined,
+  group: string,
+  modelName: string,
+  actualModelName: string
+): SourceModelCostRule | null {
+  if (!Array.isArray(rules) || rules.length === 0) return null
+
+  const candidates = Array.from(
+    new Set([modelName.trim(), actualModelName.trim()].filter(Boolean))
+  )
+  const normCandidates = candidates.map(normalizeModelForMatch).filter(Boolean)
+
+  // Pass 1: exact group match + exact model match
+  for (const r of rules) {
+    if (r.group !== group) continue
+    if (r.models?.some((m) => candidates.includes(m.trim()))) {
+      return r
+    }
+  }
+  // Pass 2: wildcard group '*' + exact model match
+  for (const r of rules) {
+    if (r.group !== '*') continue
+    if (r.models?.some((m) => candidates.includes(m.trim()))) {
+      return r
+    }
+  }
+  // Pass 3: exact group match + normalized model match
+  for (const r of rules) {
+    if (r.group !== group) continue
+    if (
+      r.models?.some((m) => normCandidates.includes(normalizeModelForMatch(m)))
+    ) {
+      return r
+    }
+  }
+  // Pass 4: wildcard group '*' + normalized model match
+  for (const r of rules) {
+    if (r.group !== '*') continue
+    if (
+      r.models?.some((m) => normCandidates.includes(normalizeModelForMatch(m)))
+    ) {
+      return r
+    }
+  }
+
+  return null
+}
+
+function resolveChannelGroupCostRatio(
+  channelId: number,
+  group: string,
+  source: UpstreamSourceDTO | undefined,
+  channelBrief: SourceChannelBrief | undefined,
+  matchedRule: SourceModelCostRule | null,
+  isSelfHosted: boolean = false
+): number | null {
+  if (
+    matchedRule?.mode === 'ratio' &&
+    typeof matchedRule.cost_ratio === 'number' &&
+    matchedRule.cost_ratio > 0
+  ) {
+    return matchedRule.cost_ratio
+  }
+
+  if (!source) {
+    if (
+      channelBrief &&
+      typeof channelBrief.channel_ratio === 'number' &&
+      channelBrief.channel_ratio > 0
+    ) {
+      return channelBrief.channel_ratio
+    }
+    return null
+  }
+
+  const gRatios = source.group_cost_ratios ?? {}
+
+  // 核心规则：同一来源同一分组下存在多个渠道时，强制使用“最后一个渠道” (Last Channel) 的倍率
+  let effectiveChannelBrief = channelBrief
+  let effectiveChannelId = channelId
+
+  if (source.channels && source.channels.length > 0) {
+    const matchingChannels = group
+      ? source.channels.filter((c) => {
+          const cGroups = (c.group || '').split(',').map((s) => s.trim())
+          return cGroups.includes(group)
+        })
+      : source.channels
+
+    if (matchingChannels.length > 0) {
+      const lastChannel = matchingChannels[matchingChannels.length - 1]
+      if (lastChannel) {
+        effectiveChannelBrief = lastChannel
+        effectiveChannelId = lastChannel.id
+      }
+    }
+  }
+
+  // 1. Channel-specific group ratio key for the effective last channel: e.g. "ch#465-cc反重力按次"
+  if (group) {
+    const directChGroupKey = `ch#${effectiveChannelId}-${group}`
+    if (
+      typeof gRatios[directChGroupKey] === 'number' &&
+      gRatios[directChGroupKey] > 0
+    ) {
+      return gRatios[directChGroupKey]
+    }
+    const chPrefix = `ch#${effectiveChannelId}-`
+    for (const [k, v] of Object.entries(gRatios)) {
+      if (k.startsWith(chPrefix) && typeof v === 'number' && v > 0) {
+        const gList = k
+          .slice(chPrefix.length)
+          .split(',')
+          .map((s) => s.trim())
+        if (gList.includes(group)) {
+          return v
+        }
+      }
+    }
+  }
+
+  const groupRatioVal =
+    group && typeof gRatios[group] === 'number' && gRatios[group] > 0
+      ? gRatios[group]
+      : null
+
+  const chOverrideVal =
+    source.channel_cost_ratios &&
+    typeof source.channel_cost_ratios[effectiveChannelId] === 'number' &&
+    source.channel_cost_ratios[effectiveChannelId] > 0
+      ? source.channel_cost_ratios[effectiveChannelId]
+      : null
+
+  // 优先级纠正：渠道专属倍率（渠道测设置的倍率，如 0.038x）优先于上游泛化分组倍率（0.25x）
+  if (chOverrideVal != null) {
+    return chOverrideVal
+  }
+
+  if (
+    effectiveChannelBrief &&
+    typeof effectiveChannelBrief.channel_ratio === 'number' &&
+    effectiveChannelBrief.channel_ratio > 0
+  ) {
+    // 渠道侧专属倍率明确设置时（如 0.038x，不等于默认 1.0 时）优先于泛化分组倍率
+    if (groupRatioVal == null || effectiveChannelBrief.channel_ratio !== 1) {
+      return effectiveChannelBrief.channel_ratio
+    }
+  }
+
+  if (groupRatioVal != null) {
+    return groupRatioVal
+  }
+
+  // 自有号池/本地代理集群若未明确设置专属倍率与分组倍率，禁止向下继承来源泛化默认倍率
+  if (isSelfHosted) {
+    return null
+  }
+
+  if (
+    typeof source.default_cost_ratio === 'number' &&
+    source.default_cost_ratio > 0
+  ) {
+    return source.default_cost_ratio
+  }
+
+  if (typeof source.channel_ratio === 'number' && source.channel_ratio > 0) {
+    return source.channel_ratio
+  }
+
+  return null
+}
+
+export function resolveLogChannelCost(
+  log: UsageLog,
+  other: LogOtherData | null,
+  originalQuota: number,
+  lookup: ChannelSourceLookup
+): ResolvedLogChannelCost | null {
+  if (!log.channel) return null
+
+  const entry = lookup.byChannelId.get(log.channel)
+  let source = entry?.source
+  const channelBrief = entry?.channel
+  if (!source && log.channel_name) {
+    const urlMatch = log.channel_name.match(/https?:\/\/[^\s,;]+/i)
+    const candidateKey = cleanUrlKey(urlMatch ? urlMatch[0] : log.channel_name)
+    if (candidateKey) {
+      source = lookup.byCleanUrl.get(candidateKey)
+    }
+  }
+
+  const group = (log.group || other?.group || '').trim()
+  const modelName = (log.model_name || '').trim()
+  const actualModelName = (
+    other?.admin_info?.origin_model_name ||
+    modelName
+  ).trim()
+
+  const combinedIdent = `${source?.base_url ?? ''} ${source?.display_base_url ?? ''} ${log.channel_name ?? ''}`.toLowerCase()
+  const isSelfHosted =
+    combinedIdent.includes('147.124.216.251') ||
+    combinedIdent.includes('127.0.0.1') ||
+    combinedIdent.includes('localhost') ||
+    combinedIdent.includes('自己') ||
+    combinedIdent.includes('自有')
+
+  const matchedRule = matchModelRule(
+    source?.model_cost_rules,
+    group,
+    modelName,
+    actualModelName
+  )
+
+  const costRatio = resolveChannelGroupCostRatio(
+    log.channel,
+    group,
+    source,
+    channelBrief,
+    matchedRule,
+    isSelfHosted
+  )
+
+  if (isSelfHosted && !matchedRule) {
+    const hasExplicitChannelRatio =
+      (channelBrief && typeof channelBrief.channel_ratio === 'number' && channelBrief.channel_ratio > 0) ||
+      (source?.channel_cost_ratios && typeof source.channel_cost_ratios[log.channel] === 'number' && source.channel_cost_ratios[log.channel] > 0)
+    const hasExplicitGroupRatio =
+      group && source?.group_cost_ratios && typeof source.group_cost_ratios[group] === 'number' && source.group_cost_ratios[group] > 0
+
+    if (!hasExplicitChannelRatio && !hasExplicitGroupRatio) {
+      return {
+        badgeLabel: '自有',
+        mode: 'self',
+        costRatio: 0,
+        perCallUnitCostUSD: null,
+        estimatedCostUSD: 0,
+        tooltipDetail: '自有号池 / CLIProxyAPI 集群（无外采成本）',
+      }
+    }
+  }
+
+  const isLogPerCall =
+    isPerCallBilling(other?.model_price) || group.includes('按次')
+
+  // Case 1: Explicit per-call model rule in source.model_cost_rules
+  if (
+    matchedRule?.mode === 'per_call' &&
+    typeof matchedRule.price === 'number' &&
+    matchedRule.price > 0
+  ) {
+    const unitPrice = matchedRule.price
+    return {
+      badgeLabel: `${formatCompactUSD(unitPrice)}/次`,
+      mode: 'per_call',
+      costRatio,
+      perCallUnitCostUSD: unitPrice,
+      estimatedCostUSD: unitPrice,
+      tooltipDetail: `按次成本单价: ${formatCompactUSD(unitPrice)}/次${costRatio != null ? ` (分组成本倍率 ${formatRatioCompact(costRatio)}x)` : ''}`,
+    }
+  }
+
+  // Case 2: Explicit per-token model rule in source.model_cost_rules
+  if (
+    matchedRule?.mode === 'per_token' &&
+    ((matchedRule.input_price ?? 0) > 0 || (matchedRule.output_price ?? 0) > 0)
+  ) {
+    const inP = matchedRule.input_price ?? 0
+    const outP = matchedRule.output_price ?? 0
+    const cacheRead = other?.cache_tokens ?? 0
+    const cacheWrite =
+      (other?.cache_creation_tokens_5m || 0) +
+        (other?.cache_creation_tokens_1h || 0) ||
+      (other?.cache_creation_tokens ?? 0)
+    const promptTokens = log.prompt_tokens || 0
+    const completionTokens = log.completion_tokens || 0
+    const normalInput = Math.max(0, promptTokens - cacheRead - cacheWrite)
+    const cReadRatio =
+      matchedRule.cache_read_ratio ??
+      (typeof other?.cache_ratio === 'number' && other.cache_ratio > 0
+        ? other.cache_ratio
+        : 0.1)
+    const cWriteRatio =
+      matchedRule.cache_create_ratio ??
+      (typeof other?.cache_creation_ratio === 'number' &&
+      other.cache_creation_ratio > 0
+        ? other.cache_creation_ratio
+        : 1.25)
+
+    const tokenCostUSD =
+      (normalInput * inP +
+        cacheRead * inP * cReadRatio +
+        cacheWrite * inP * cWriteRatio +
+        completionTokens * outP) /
+      1_000_000
+
+    // 获取系统基准费用（请求力数折算 USD），用于和当前基准价格对比形成真实等效倍率
+    const baseQuotaUSD =
+      originalQuota > 0
+        ? originalQuota / 500_000
+        : (log.quota && log.quota > 0 ? log.quota / 500_000 : 0)
+
+    let effectiveRatio: number | null = null
+    if (baseQuotaUSD > 0 && tokenCostUSD > 0) {
+      effectiveRatio = tokenCostUSD / baseQuotaUSD
+    } else if (
+      typeof matchedRule.cost_ratio === 'number' &&
+      matchedRule.cost_ratio > 0
+    ) {
+      effectiveRatio = matchedRule.cost_ratio
+    }
+
+    if (isLogPerCall) {
+      const estUSD =
+        tokenCostUSD > 0
+          ? tokenCostUSD
+          : costRatio != null && originalQuota > 0
+            ? (originalQuota / 500000) * costRatio
+            : null
+      const label =
+        effectiveRatio != null && effectiveRatio > 0
+          ? `${formatRatioCompact(effectiveRatio)}x`
+          : costRatio != null && costRatio > 0
+            ? `${formatRatioCompact(costRatio)}x`
+            : estUSD != null && estUSD > 0
+              ? `${formatCompactUSD(estUSD)}/次`
+              : `入$${inP}/出$${outP}`
+      return {
+        badgeLabel: label,
+        mode: 'per_call',
+        costRatio: effectiveRatio ?? costRatio,
+        perCallUnitCostUSD: estUSD,
+        estimatedCostUSD: estUSD,
+        tooltipDetail: `对客按次计费 · 上游设置单价: 入$${inP} / 出$${outP} /M${
+          effectiveRatio != null
+            ? ` · 对比当前基准价折算等效倍率: ${formatRatioCompact(effectiveRatio)}x`
+            : ''
+        }${estUSD != null ? ` · 本次实际成本: ${formatCompactUSD(estUSD)}` : ''}`,
+      }
+    }
+
+    const label =
+      effectiveRatio != null && effectiveRatio > 0
+        ? `${formatRatioCompact(effectiveRatio)}x`
+        : costRatio != null && costRatio > 0
+          ? `${formatRatioCompact(costRatio)}x`
+          : `入$${inP}/出$${outP}`
+    return {
+      badgeLabel: label,
+      mode: 'per_token',
+      costRatio: effectiveRatio ?? costRatio,
+      perCallUnitCostUSD: null,
+      estimatedCostUSD: tokenCostUSD > 0 ? tokenCostUSD : null,
+      tooltipDetail: `上游设置单价: 入$${inP} / 出$${outP} /M${
+        effectiveRatio != null
+          ? ` · 对比当前基准价折算等效倍率: ${formatRatioCompact(effectiveRatio)}x`
+          : ''
+      }${tokenCostUSD > 0 ? ` · 本次实际成本: ${formatCompactUSD(tokenCostUSD)}` : ''}`,
+    }
+  }
+
+  // Case 3: Per-call price from source.model_prices
+  const sourceModelPrice =
+    source?.model_prices?.[modelName] ?? source?.model_prices?.[actualModelName]
+  if (
+    isLogPerCall &&
+    typeof sourceModelPrice === 'number' &&
+    sourceModelPrice > 0 &&
+    (costRatio == null || costRatio === 1)
+  ) {
+    return {
+      badgeLabel: `${formatCompactUSD(sourceModelPrice)}/次`,
+      mode: 'per_call',
+      costRatio,
+      perCallUnitCostUSD: sourceModelPrice,
+      estimatedCostUSD: sourceModelPrice,
+      tooltipDetail: `按次成本单价: ${formatCompactUSD(sourceModelPrice)}/次`,
+    }
+  }
+
+  // Case 4: Log is billed per-call (isPerCallBilling or 按次 group) with costRatio
+  if (isLogPerCall) {
+    const baseCallPriceUSD =
+      typeof other?.model_price === 'number' && other.model_price > 0
+        ? other.model_price
+        : originalQuota > 0
+          ? originalQuota / 500000
+          : (other?.fee_quota ?? log.quota ?? 0) / 500000
+
+    if (costRatio != null && costRatio > 0) {
+      const callCostUSD =
+        baseCallPriceUSD > 0 ? baseCallPriceUSD * costRatio : null
+      const label = `${formatRatioCompact(costRatio)}x`
+      return {
+        badgeLabel: label,
+        mode: 'per_call',
+        costRatio,
+        perCallUnitCostUSD: callCostUSD,
+        estimatedCostUSD: callCostUSD,
+        tooltipDetail: `渠道成本倍率: ${formatRatioCompact(costRatio)}x${baseCallPriceUSD > 0 ? ` (基准 ${formatCompactUSD(baseCallPriceUSD)}/次 → 成本 ${formatCompactUSD(callCostUSD ?? 0)}/次)` : ''}`,
+      }
+    }
+
+    if (baseCallPriceUSD > 0) {
+      return {
+        badgeLabel: `${formatCompactUSD(baseCallPriceUSD)}/次`,
+        mode: 'per_call',
+        costRatio: null,
+        perCallUnitCostUSD: baseCallPriceUSD,
+        estimatedCostUSD: baseCallPriceUSD,
+        tooltipDetail: `按次单价: ${formatCompactUSD(baseCallPriceUSD)}/次`,
+      }
+    }
+  }
+
+  // Case 5: Standard token-billed log with channel/group costRatio
+  if (costRatio != null && costRatio > 0) {
+    const origUSD = originalQuota > 0 ? originalQuota / 500000 : 0
+    const estUSD = origUSD > 0 ? origUSD * costRatio : null
+    return {
+      badgeLabel: `${formatRatioCompact(costRatio)}x`,
+      mode: 'ratio',
+      costRatio,
+      perCallUnitCostUSD: null,
+      estimatedCostUSD: estUSD,
+      tooltipDetail: `渠道成本倍率: ${formatRatioCompact(costRatio)}x${estUSD != null ? ` · 本次渠道成本: ${formatCompactUSD(estUSD)}` : ''}`,
+    }
+  }
+
+  return null
+}
