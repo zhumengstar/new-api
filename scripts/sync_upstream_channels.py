@@ -42,7 +42,7 @@ def canonicalize_models(models):
     """
     对外模型净化与去重规则:
     1. 移除 -YYYYMMDD 日期后缀，对外只保留无日期标准名 (如 claude-3-5-sonnet)
-    2. 当 base 与 base-preview 同时存在时，对外只保留 base-preview (如保留 gemini-3.1-flash-lite-preview)
+    2. 严格保留 gemini-3.1-flash-lite 与 gemini-3.1-flash-lite-preview 双版本
     3. 严禁对外出现 a/ 等私有前缀
     """
     date_pattern = re.compile(r'-\d{8}$')
@@ -57,12 +57,16 @@ def canonicalize_models(models):
         
     final_set = set()
     for m in clean_set:
+        if m == 'gemini-3.1-flash-lite':
+            # 双向保留，确保旧客户端和标准客户端均可调用
+            final_set.add('gemini-3.1-flash-lite')
+            final_set.add('gemini-3.1-flash-lite-preview')
+            continue
         if m.endswith('-preview'):
             final_set.add(m)
         else:
             preview_variant = m + '-preview'
-            if preview_variant in clean_set:
-                # 存在 preview 版本时，舍弃无 preview 的 base，对外只保留 preview
+            if preview_variant in clean_set and m not in ('gemini-3.1-flash-lite',):
                 continue
             final_set.add(m)
             
@@ -189,8 +193,21 @@ def main():
         cur_mapping_str = ch['model_mapping']
         ch_group = ch.get('group_name', '')
         
+        # 核心业务规则：判断当前渠道是否属于按次分组
+        group_list = [g.strip() for g in ch_group.split(',') if g.strip()]
+        is_per_call = any('按次' in g for g in group_list)
+        
         up_models = fetch_upstream_models(base_url, key, ch_type)
         if not up_models:
+            # 如果上游不支持 /v1/models 拉取，但本地已有 models 列表，仍需执行清洗（如非按次渠道移除 -c）
+            cur_list = [m.strip() for m in cur_models_str.split(',') if m.strip()]
+            if not is_per_call and any(m.endswith('-c') for m in cur_list):
+                cleaned_cur = [m for m in cur_list if not m.endswith('-c')]
+                if apply_changes:
+                    models_joined = ",".join(cleaned_cur)
+                    update_sql = f"update channels set models = '{models_joined}' where id = {ch_id};"
+                    run_psql(update_sql)
+                    updated_count += 1
             continue
             
         pulled_count += 1
@@ -213,6 +230,9 @@ def main():
         for sf in std_feats:
             if is_opus_only_channel and 'sonnet' in sf['name'].lower():
                 continue
+            # 若渠道不属于按次分组，跳过以 -c 结尾的按次模型候选
+            if not is_per_call and sf['name'].endswith('-c'):
+                continue
                 
             best_score = 0.0
             best_up = None
@@ -231,8 +251,12 @@ def main():
                 if sf['name'] != best_up:
                     new_mapping[sf['name']] = best_up
                     
-        # 核心净化: 剔除日期、剔除 a/ 前缀、preview优选去重
+        # 核心净化: 剔除日期、剔除 a/ 前缀、preview/base优选
         clean_models = canonicalize_models(raw_matched_models)
+        
+        # 严格过滤：若分组不含'按次'，坚决剔除任何 -c 模型
+        if not is_per_call:
+            clean_models = [m for m in clean_models if not m.endswith('-c')]
         
         # 确保 clean_models 里的每一个项在上游都有对应映射
         for cm in clean_models:
@@ -256,6 +280,9 @@ def main():
             # 严格过滤: 空、自身映射、以及以 a/ 开头的非法别名
             if not k_clean or not v_clean or k_clean == v_clean or k_clean.startswith('a/'):
                 continue
+            # 非按次渠道不保留 -c 键
+            if not is_per_call and k_clean.endswith('-c'):
+                continue
             clean_mapping[k_clean] = v_clean
             
         # 过滤直接循环 (A -> B 且 B -> A)
@@ -277,9 +304,9 @@ def main():
         rebuild_sql = """
         BEGIN;
         DELETE FROM abilities;
-        INSERT INTO abilities ("group", model, channel_id, enabled, priority, weight, tag)
+        INSERT INTO abilities (\"group\", model, channel_id, enabled, priority, weight, tag)
         SELECT 
-            trim(g) as "group",
+            trim(g) as \"group\",
             trim(m) as model,
             c.id as channel_id,
             (c.status = 1) as enabled,
@@ -287,10 +314,10 @@ def main():
             coalesce(c.weight, 0) as weight,
             c.tag
         FROM channels c
-        CROSS JOIN LATERAL unnest(string_to_array(c."group", ',')) as g
+        CROSS JOIN LATERAL unnest(string_to_array(c.\"group\", ',')) as g
         CROSS JOIN LATERAL unnest(string_to_array(c.models, ',')) as m
         WHERE c.status = 1 AND trim(g) != '' AND trim(m) != ''
-        ON CONFLICT ("group", model, channel_id) DO UPDATE 
+        ON CONFLICT (\"group\", model, channel_id) DO UPDATE 
         SET enabled = EXCLUDED.enabled, priority = EXCLUDED.priority, weight = EXCLUDED.weight, tag = EXCLUDED.tag;
         COMMIT;
         """
