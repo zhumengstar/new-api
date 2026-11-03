@@ -31,46 +31,30 @@ def get_standard_models():
         "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash",
         "gemini-1.5-pro", "gemini-1.5-flash", "gemini-1.5-flash-8b",
         "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview", "gemini-3-pro-preview",
-        "gemini-3.8-flash", "gemini-3.5-flash", "gemini-4-argon",
+        "gemini-3-flash", "gemini-3-flash-preview",
+        "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-argon",
         "gpt-4o", "gpt-4o-mini", "o1", "o1-mini", "o1-preview", "o3-mini", "deepseek-chat", "deepseek-reasoner"
     ]
     models.update(extras)
-    # 彻底排除任何包含 'a/' 前缀的键
     return sorted(list([m for m in models if not m.startswith('a/')]))
 
-def canonicalize_models(models):
-    """
-    对外模型净化与去重规则:
-    1. 移除 -YYYYMMDD 日期后缀，对外只保留无日期标准名 (如 claude-3-5-sonnet)
-    2. 严格保留 gemini-3.1-flash-lite 与 gemini-3.1-flash-lite-preview 双版本
-    3. 严禁对外出现 a/ 等私有前缀
-    """
-    date_pattern = re.compile(r'-\d{8}$')
+def parse_model_version(name):
+    lower = name.lower().strip()
+    if lower.startswith('a/'):
+        lower = lower[2:]
+    lower_no_date = re.sub(r'-\d{8}\b', '', lower)
     
-    clean_set = set()
-    for m in models:
-        m_clean = m.strip()
-        if m_clean.startswith('a/'):
-            m_clean = m_clean[2:]
-        m_no_date = date_pattern.sub('', m_clean)
-        clean_set.add(m_no_date)
+    # 优先匹配带小数点的版本 X.Y 或 X-Y (如 3.8, 3.5, 3.1, 4.6, 5.5, 2.5, 1.5)
+    m = re.search(r'(?<![a-z0-9])(\d+)[\.-](\d{1,2})\b', lower_no_date)
+    if m:
+        return f'{m.group(1)}.{m.group(2)}'
+    
+    # 其次匹配特定前缀后的整数版本 (如 gpt-4, o1, o3, gemini-3)
+    m2 = re.search(r'(?:gpt|gemini|o|opus|sonnet|haiku)[-_]?(\d+)', lower_no_date)
+    if m2:
+        return m2.group(1)
         
-    final_set = set()
-    for m in clean_set:
-        if m == 'gemini-3.1-flash-lite':
-            # 双向保留，确保旧客户端和标准客户端均可调用
-            final_set.add('gemini-3.1-flash-lite')
-            final_set.add('gemini-3.1-flash-lite-preview')
-            continue
-        if m.endswith('-preview'):
-            final_set.add(m)
-        else:
-            preview_variant = m + '-preview'
-            if preview_variant in clean_set and m not in ('gemini-3.1-flash-lite',):
-                continue
-            final_set.add(m)
-            
-    return sorted(list(final_set))
+    return ''
 
 def tokenize_model(name):
     lower = name.lower().strip()
@@ -92,14 +76,7 @@ def tokenize_model(name):
     tier_words = {'opus', 'sonnet', 'haiku', 'flash', 'lite', 'pro', 'ultra', 'mini', 'plus', 'turbo', 'max'}
     tiers = {t for t in tokens if t in tier_words}
     
-    versions = []
-    for i, t in enumerate(tokens):
-        if re.match(r'^\d+$', t):
-            if i + 1 < len(tokens) and re.match(r'^\d+$', tokens[i+1]) and len(tokens[i+1]) <= 2:
-                versions.append(f'{t}.{tokens[i+1]}')
-            else:
-                versions.append(t)
-    version = versions[0] if versions else ''
+    version = parse_model_version(name)
     
     return {
         'name': name,
@@ -119,11 +96,15 @@ def is_same_class(req_feat, up_feat):
     if req_feat['tiers'] != up_feat['tiers']:
         return False
         
-    if req_feat['version'] and up_feat['version']:
-        v1 = req_feat['version'].split('.')[0]
-        v2 = up_feat['version'].split('.')[0]
+    # 核心修复：版本号必须严格完全一致！严禁跨版本 (如 3.8 -> 3, 3.5 -> 3, 3.7 -> 3.5)
+    v1 = req_feat.get('version', '')
+    v2 = up_feat.get('version', '')
+    if v1 and v2:
         if v1 != v2:
             return False
+    elif (v1 and not v2) or (v2 and not v1):
+        # 一方有明确版本号而另一方没有，禁止跨代匹配
+        return False
             
     return True
 
@@ -170,6 +151,37 @@ def fetch_upstream_models(base_url, key, channel_type):
         return None
     return None
 
+def is_invalid_cross_version_mapping(k, v):
+    """
+    检测是否为不合理的跨版本映射 (如 3.8/3.7/3.6/3.5 -> 3 等)
+    """
+    v_k = parse_model_version(k)
+    v_v = parse_model_version(v)
+    if v_k and v_v and v_k != v_v:
+        return True
+    return False
+
+def clean_channel_mapping(mapping_dict, is_per_call):
+    clean = {}
+    for k, v in mapping_dict.items():
+        k_clean = k.strip()
+        v_clean = v.strip()
+        if not k_clean or not v_clean or k_clean == v_clean or k_clean.startswith('a/'):
+            continue
+        if not is_per_call and k_clean.endswith('-c'):
+            continue
+        if is_invalid_cross_version_mapping(k_clean, v_clean):
+            continue
+        clean[k_clean] = v_clean
+        
+    # 过滤双向环路 (A -> B 且 B -> A)
+    for k in list(clean.keys()):
+        v = clean.get(k)
+        if v in clean and clean[v] == k:
+            del clean[k]
+            
+    return clean
+
 def main():
     apply_changes = "--apply" in sys.argv
     raw_standard_models = get_standard_models()
@@ -193,47 +205,66 @@ def main():
         cur_mapping_str = ch['model_mapping']
         ch_group = ch.get('group_name', '')
         
-        # 核心业务规则：判断当前渠道是否属于按次分组
         group_list = [g.strip() for g in ch_group.split(',') if g.strip()]
         is_per_call = any('按次' in g for g in group_list)
         
+        cur_mapping = {}
+        if cur_mapping_str and cur_mapping_str.strip() not in ('{}', ''):
+            try:
+                cur_mapping = json.loads(cur_mapping_str)
+            except Exception:
+                cur_mapping = {}
+                
         up_models = fetch_upstream_models(base_url, key, ch_type)
         if not up_models:
-            # 如果上游不支持 /v1/models 拉取，但本地已有 models 列表，仍需执行清洗（如非按次渠道移除 -c）
+            # 上游无法拉取列表时，净化存量 mapping 和 models
+            cleaned_mapping = clean_channel_mapping(cur_mapping, is_per_call)
             cur_list = [m.strip() for m in cur_models_str.split(',') if m.strip()]
-            if not is_per_call and any(m.endswith('-c') for m in cur_list):
-                cleaned_cur = [m for m in cur_list if not m.endswith('-c')]
-                if apply_changes:
-                    models_joined = ",".join(cleaned_cur)
-                    update_sql = f"update channels set models = '{models_joined}' where id = {ch_id};"
-                    run_psql(update_sql)
-                    updated_count += 1
+            if not is_per_call:
+                cur_list = [m for m in cur_list if not m.endswith('-c')]
+            if apply_changes:
+                models_joined = ",".join(cur_list)
+                mapping_json = json.dumps(cleaned_mapping, ensure_ascii=False).replace("'", "''")
+                update_sql = f"update channels set models = '{models_joined}', model_mapping = '{mapping_json}' where id = {ch_id};"
+                run_psql(update_sql)
+                updated_count += 1
             continue
             
         pulled_count += 1
         
-        # 特殊保护：对于明确是 opus4.6 分组的 mysandbox 渠道，上游实测没有部署 Sonnet 算力，强行排除 sonnet
+        # 特殊保护：mysandbox opus4.6 分组排除 sonnet
         is_opus_only_channel = ('opus4.6' in name.lower() or 'opus4.6' in ch_group.lower()) and 'mysandbox.vip' in base_url.lower()
         if is_opus_only_channel:
             up_models = [u for u in up_models if 'sonnet' not in u.lower()]
             
         up_feats = [tokenize_model(u) for u in up_models]
         raw_matched_models = []
-        new_mapping = {}
+        new_mapping = dict(cur_mapping)
         
-        if cur_mapping_str and cur_mapping_str.strip() not in ('{}', ''):
-            try:
-                new_mapping = json.loads(cur_mapping_str)
-            except Exception:
-                new_mapping = {}
-                
+        # 1. 优先原名匹配 (1:1 原生匹配，不建映射)
+        up_name_set = set(up_models)
         for sf in std_feats:
             if is_opus_only_channel and 'sonnet' in sf['name'].lower():
                 continue
-            # 若渠道不属于按次分组，跳过以 -c 结尾的按次模型候选
             if not is_per_call and sf['name'].endswith('-c'):
                 continue
                 
+            # 原名精确存在
+            if sf['name'] in up_name_set:
+                raw_matched_models.append(sf['name'])
+                # 如果此前存在跨版本荒谬映射，移除之
+                if sf['name'] in new_mapping and is_invalid_cross_version_mapping(sf['name'], new_mapping[sf['name']]):
+                    del new_mapping[sf['name']]
+                continue
+                
+            # 严格同版本前缀 (如 a/gemini-3.8-flash)
+            prefixed = f"a/{sf['name']}"
+            if prefixed in up_name_set:
+                raw_matched_models.append(sf['name'])
+                new_mapping[sf['name']] = prefixed
+                continue
+                
+            # 寻找同版本、同阶梯最佳匹配
             best_score = 0.0
             best_up = None
             for uf in up_feats:
@@ -242,65 +273,39 @@ def main():
                     best_up = uf['name']
                     break
                 score = compute_similarity(sf, uf)
-                if score > best_score and score >= 0.85:
+                if score > best_score and score >= 0.88:
                     best_score = score
                     best_up = uf['name']
             
             if best_up:
-                raw_matched_models.append(sf['name'])
-                if sf['name'] != best_up:
-                    new_mapping[sf['name']] = best_up
-                    
-        # 核心净化: 剔除日期、剔除 a/ 前缀、preview/base优选
-        clean_models = canonicalize_models(raw_matched_models)
-        
-        # 严格过滤：若分组不含'按次'，坚决剔除任何 -c 模型
-        if not is_per_call:
-            clean_models = [m for m in clean_models if not m.endswith('-c')]
-        
-        # 确保 clean_models 里的每一个项在上游都有对应映射
-        for cm in clean_models:
-            if cm not in new_mapping:
-                cm_feat = tokenize_model(cm)
-                for uf in up_feats:
-                    if cm_feat['clean'] == uf['clean']:
-                        if cm != uf['name']:
-                            new_mapping[cm] = uf['name']
-                        break
-                    score = compute_similarity(cm_feat, uf)
-                    if score >= 0.85:
-                        new_mapping[cm] = uf['name']
-                        break
-                        
-        # 映射死循环与非法键净化
-        clean_mapping = {}
-        for k, v in new_mapping.items():
-            k_clean = k.strip()
-            v_clean = v.strip()
-            # 严格过滤: 空、自身映射、以及以 a/ 开头的非法别名
-            if not k_clean or not v_clean or k_clean == v_clean or k_clean.startswith('a/'):
+                # 再次核验：版本必须完全相同！严禁跨版本
+                if not is_invalid_cross_version_mapping(sf['name'], best_up):
+                    raw_matched_models.append(sf['name'])
+                    if sf['name'] != best_up:
+                        new_mapping[sf['name']] = best_up
+
+        # 去重与规范化
+        clean_models = []
+        date_pattern = re.compile(r'-\d{8}$')
+        for m in raw_matched_models:
+            m_no_date = date_pattern.sub('', m.strip().replace('a/', ''))
+            if not is_per_call and m_no_date.endswith('-c'):
                 continue
-            # 非按次渠道不保留 -c 键
-            if not is_per_call and k_clean.endswith('-c'):
-                continue
-            clean_mapping[k_clean] = v_clean
-            
-        # 过滤直接循环 (A -> B 且 B -> A)
-        for k in list(clean_mapping.keys()):
-            v = clean_mapping.get(k)
-            if v in clean_mapping and clean_mapping[v] == k:
-                del clean_mapping[k]
+            clean_models.append(m_no_date)
+        clean_models = sorted(list(set(clean_models)))
+        
+        # 净化 mapping
+        final_mapping = clean_channel_mapping(new_mapping, is_per_call)
 
         if apply_changes:
             models_joined = ",".join(clean_models)
-            mapping_json = json.dumps(clean_mapping, ensure_ascii=False).replace("'", "''")
+            mapping_json = json.dumps(final_mapping, ensure_ascii=False).replace("'", "''")
             update_sql = f"update channels set models = '{models_joined}', model_mapping = '{mapping_json}' where id = {ch_id};"
             run_psql(update_sql)
             updated_count += 1
 
     print(f"统计汇总: 渠道总数 {len(channels)}, 成功拉取对齐 {pulled_count} 个")
     if apply_changes:
-        # 重建 abilities 并清空 redis
         rebuild_sql = """
         BEGIN;
         DELETE FROM abilities;
@@ -323,7 +328,7 @@ def main():
         """
         run_psql(rebuild_sql)
         subprocess.run(["docker", "exec", "-i", "2cf60b59f863_redis", "redis-cli", "-a", "123456", "flushdb"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        print(f">>> 成功更新 {updated_count} 个渠道的标准模型与请求映射，已重建能力表并刷新 Redis！")
+        print(f">>> 成功优化更新 {updated_count} 个渠道的精确模型映射，已重建能力表并刷新 Redis！")
 
 if __name__ == '__main__':
     main()
