@@ -55,6 +55,7 @@ export function CopyChannelDialog({
   const queryClient = useQueryClient()
   const [name, setName] = useState('')
   const [contact, setContact] = useState('')
+  const [channelRatio, setChannelRatio] = useState<string>('')
   const [targetGroups, setTargetGroups] = useState<string[]>([])
   const [resetBalance, setResetBalance] = useState(true)
   const [isCopying, setIsCopying] = useState(false)
@@ -76,6 +77,11 @@ export function CopyChannelDialog({
       setName(currentRow.name || '')
       setContact(currentRow.contact || '')
       setTargetGroups(splitGroupStr(currentRow.group))
+      setChannelRatio(
+        typeof currentRow.channel_ratio === 'number' && currentRow.channel_ratio > 0
+          ? String(currentRow.channel_ratio)
+          : ''
+      )
     }
   }, [open, currentRow])
 
@@ -133,6 +139,9 @@ export function CopyChannelDialog({
 
     setIsCopying(true)
 
+    const parsedRatio =
+      channelRatio.trim() !== '' ? Number(channelRatio.trim()) : null
+
     await handleCopyChannel(
       currentRow.id,
       {
@@ -140,6 +149,7 @@ export function CopyChannelDialog({
         contact: contact.trim(),
         reset_balance: resetBalance,
         group: targetGroups.length > 0 ? targetGroups.join(',') : undefined,
+        channel_ratio: parsedRatio,
       },
       queryClient,
       () => {
@@ -204,6 +214,25 @@ export function CopyChannelDialog({
             )}
             value={contact}
             onChange={(e) => setContact(e.target.value)}
+            disabled={isCopying}
+          />
+        </div>
+
+        <div className='space-y-2'>
+          <Label htmlFor='channel-ratio' className='flex items-center gap-1.5'>
+            <span>{t('Channel Ratio', '渠道倍率')}</span>
+            <span className='text-xs font-normal text-muted-foreground'>
+              ({t('自动同步源渠道倍率，可手动修改')})
+            </span>
+          </Label>
+          <Input
+            id='channel-ratio'
+            type='number'
+            step='any'
+            min='0'
+            placeholder={t('留空使用默认倍率')}
+            value={channelRatio}
+            onChange={(e) => setChannelRatio(e.target.value)}
             disabled={isCopying}
           />
         </div>

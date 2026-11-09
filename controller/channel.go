@@ -811,7 +811,8 @@ func SearchChannels(c *gin.Context) {
 		channelData = channels
 	}
 
-	if statusFilter == common.ChannelStatusEnabled || statusFilter == 0 {
+	hasKeyword := strings.TrimSpace(keyword) != ""
+	if !hasKeyword && (statusFilter == common.ChannelStatusEnabled || statusFilter == 0) {
 		filtered := make([]*model.Channel, 0, len(channelData))
 		for _, ch := range channelData {
 			if statusFilter == common.ChannelStatusEnabled && ch.Status != common.ChannelStatusEnabled {
@@ -877,27 +878,29 @@ func SearchChannels(c *gin.Context) {
 			billingType,
 		),
 	)
-	channelData = filterChannelsByModelFamily(channelData, modelFamily)
-	channelData = filterChannelsByModelType(channelData, modelType)
-	channelData = filterChannelsByBillingType(channelData, billingType)
-	channelData = filterChannelsByExclusive(channelData, exclusive)
+	if !hasKeyword {
+		channelData = filterChannelsByModelFamily(channelData, modelFamily)
+		channelData = filterChannelsByModelType(channelData, modelType)
+		channelData = filterChannelsByBillingType(channelData, billingType)
+		channelData = filterChannelsByExclusive(channelData, exclusive)
 
-	typeParam := c.Query("type")
-	typeFilter := -1
-	if typeParam != "" {
-		if tp, err := strconv.Atoi(typeParam); err == nil {
-			typeFilter = tp
-		}
-	}
-
-	if typeFilter >= 0 {
-		filtered := make([]*model.Channel, 0, len(channelData))
-		for _, ch := range channelData {
-			if ch.Type == typeFilter {
-				filtered = append(filtered, ch)
+		typeParam := c.Query("type")
+		typeFilter := -1
+		if typeParam != "" {
+			if tp, err := strconv.Atoi(typeParam); err == nil {
+				typeFilter = tp
 			}
 		}
-		channelData = filtered
+
+		if typeFilter >= 0 {
+			filtered := make([]*model.Channel, 0, len(channelData))
+			for _, ch := range channelData {
+				if ch.Type == typeFilter {
+					filtered = append(filtered, ch)
+				}
+			}
+			channelData = filtered
+		}
 	}
 
 	page, _ := strconv.Atoi(c.DefaultQuery("p", "1"))
@@ -2382,6 +2385,80 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 	return channel, nil
 }
 
+func buildModelDiscoveryChannel(req fetchModelsRequest) (*model.Channel, error) {
+	var channel *model.Channel
+	if req.ChannelID > 0 {
+		savedChannel, err := model.GetChannelById(req.ChannelID, true)
+		if err != nil {
+			return nil, fmt.Errorf("找不到对应渠道 (id: %d): %w", req.ChannelID, err)
+		}
+		clone := *savedChannel
+		channel = &clone
+	} else {
+		channel = &model.Channel{
+			Type: req.Type,
+		}
+	}
+
+	if req.Type > 0 {
+		channel.Type = req.Type
+	}
+
+	trimmedKey := strings.TrimSpace(req.Key)
+	if trimmedKey != "" {
+		if channel.Type != constant.ChannelTypeCodex {
+			trimmedKey = strings.Split(trimmedKey, "\n")[0]
+		}
+		channel.Key = trimmedKey
+	}
+
+	if req.BaseURL != nil {
+		baseURL := strings.TrimSpace(*req.BaseURL)
+		if baseURL != "" {
+			channel.BaseURL = &baseURL
+		} else if req.ChannelID <= 0 {
+			defaultURL := constant.GetChannelBaseURL(channel.Type)
+			channel.BaseURL = &defaultURL
+		} else {
+			channel.BaseURL = &baseURL
+		}
+	}
+	if channel.GetBaseURL() == "" {
+		defaultURL := constant.GetChannelBaseURL(channel.Type)
+		if defaultURL != "" {
+			channel.BaseURL = &defaultURL
+		}
+	}
+
+	if req.Proxy != nil {
+		channelSettings := channel.GetSetting()
+		channelSettings.Proxy = strings.TrimSpace(*req.Proxy)
+		channel.SetSetting(channelSettings)
+	}
+
+	if req.HeaderOverride != nil {
+		rawHeaderOverride := strings.TrimSpace(*req.HeaderOverride)
+		if rawHeaderOverride != "" {
+			var headerOverride map[string]any
+			if err := common.UnmarshalJsonStr(rawHeaderOverride, &headerOverride); err != nil {
+				return nil, fmt.Errorf("header_override must be a JSON object: %w", err)
+			}
+		}
+		channel.HeaderOverride = &rawHeaderOverride
+	}
+
+	if channel.Type != constant.ChannelTypeOllama && channel.Type != constant.ChannelTypeTaskPlugin {
+		if strings.TrimSpace(channel.Key) == "" {
+			return nil, fmt.Errorf("请输入 API 密钥以拉取模型")
+		}
+	}
+
+	if err := validateChannel(channel, false); err != nil {
+		return nil, err
+	}
+	return channel, nil
+}
+
 func FetchModels(c *gin.Context) {
 	var req fetchModelsRequest
 
@@ -2394,34 +2471,18 @@ func FetchModels(c *gin.Context) {
 	}
 
 	var channel *model.Channel
-	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
-		var err error
+	var err error
+	if req.Type == constant.ChannelTypeAdvancedCustom {
 		channel, err = buildAdvancedCustomModelPreviewChannel(req)
-		if err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": err.Error(),
-			})
-			return
-		}
 	} else {
-		baseURL := ""
-		if req.BaseURL != nil {
-			baseURL = strings.TrimSpace(*req.BaseURL)
-		}
-		if baseURL == "" {
-			baseURL = constant.GetChannelBaseURL(req.Type)
-		}
-
-		key := strings.TrimSpace(req.Key)
-		if req.Type != constant.ChannelTypeCodex {
-			key = strings.Split(key, "\n")[0]
-		}
-		channel = &model.Channel{
-			Type:    req.Type,
-			Key:     key,
-			BaseURL: &baseURL,
-		}
+		channel, err = buildModelDiscoveryChannel(req)
+	}
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
 	}
 
 	models, err := fetchChannelUpstreamModelIDs(channel)
@@ -2561,6 +2622,17 @@ func CopyChannel(c *gin.Context) {
 	if contactVal, hasContact := c.GetQuery("contact"); hasContact {
 		clone.Contact = strings.TrimSpace(contactVal)
 	}
+	if ratioStr, hasRatio := c.GetQuery("channel_ratio"); hasRatio {
+		ratioStr = strings.TrimSpace(ratioStr)
+		if ratioStr == "" || ratioStr == "null" || ratioStr == "-1" {
+			clone.ChannelRatio = nil
+		} else if rVal, err := strconv.ParseFloat(ratioStr, 64); err == nil && rVal >= 0 {
+			clone.ChannelRatio = &rVal
+		}
+	} else if origin.ChannelRatio != nil {
+		origRatio := *origin.ChannelRatio
+		clone.ChannelRatio = &origRatio
+	}
 	clone.TestTime = 0
 	clone.ResponseTime = 0
 	if resetBalance {
@@ -2591,11 +2663,15 @@ func CopyChannel(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "复制渠道失败，请稍后重试"})
 		return
 	}
+	if clone.ChannelRatio != nil {
+		_ = model.DB.Model(&model.Channel{}).Where("id = ?", clone.Id).Update("channel_ratio", *clone.ChannelRatio).Error
+	}
 	model.InitChannelCache()
 	recordManageAudit(c, "channel.copy", map[string]any{
-		"sourceId": id,
-		"id":       clone.Id,
-		"name":     clone.Name,
+		"sourceId":      id,
+		"id":            clone.Id,
+		"name":          clone.Name,
+		"channel_ratio": clone.ChannelRatio,
 	})
 	// success
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": clone.Id}})

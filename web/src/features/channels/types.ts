@@ -378,6 +378,7 @@ export interface CopyChannelParams {
   suffix?: string
   reset_balance?: boolean
   group?: string
+  channel_ratio?: number | null
 }
 
 export interface MultiKeyManageParams {

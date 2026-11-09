@@ -180,11 +180,30 @@ function resolveChannelGroupCostRatio(
 
   const gRatios = source.group_cost_ratios ?? {}
 
-  // 核心规则：同一来源同一分组下存在多个渠道时，强制使用“最后一个渠道” (Last Channel) 的倍率
+  // 若当前请求命中的渠道自身已显式配置独立渠道倍率或显式覆盖，严格优先采用当前渠道自身倍率
+  const directChOverride =
+    source.channel_cost_ratios &&
+    typeof source.channel_cost_ratios[channelId] === 'number' &&
+    source.channel_cost_ratios[channelId] > 0
+      ? source.channel_cost_ratios[channelId]
+      : null
+  if (directChOverride != null) {
+    return directChOverride
+  }
+
+  const directChRatio =
+    channelBrief &&
+    typeof channelBrief.channel_ratio === 'number' &&
+    channelBrief.channel_ratio > 0 &&
+    channelBrief.channel_ratio !== 1
+      ? channelBrief.channel_ratio
+      : null
+
+  // 核心规则：同一来源同一分组下存在多个渠道时，若当前渠道未独立设置倍率，回退参考同组“最后一个渠道” (Last Channel)
   let effectiveChannelBrief = channelBrief
   let effectiveChannelId = channelId
 
-  if (source.channels && source.channels.length > 0) {
+  if (!directChRatio && source.channels && source.channels.length > 0) {
     const matchingChannels = group
       ? source.channels.filter((c) => {
           const cGroups = (c.group || '').split(',').map((s) => s.trim())
@@ -201,24 +220,39 @@ function resolveChannelGroupCostRatio(
     }
   }
 
-  // 1. Channel-specific group ratio key for the effective last channel: e.g. "ch#465-cc反重力按次"
+  const chOverrideVal =
+    source.channel_cost_ratios &&
+    typeof source.channel_cost_ratios[effectiveChannelId] === 'number' &&
+    source.channel_cost_ratios[effectiveChannelId] > 0
+      ? source.channel_cost_ratios[effectiveChannelId]
+      : null
+
+  // 优先级纠正 1：渠道侧显式覆盖倍率最优先
+  if (chOverrideVal != null) {
+    return chOverrideVal
+  }
+
+  // 1. 渠道+分组专属倍率键（如 "ch#465-cc反重力按次"）
+  let chGroupSpecificVal: number | null = null
   if (group) {
     const directChGroupKey = `ch#${effectiveChannelId}-${group}`
     if (
       typeof gRatios[directChGroupKey] === 'number' &&
       gRatios[directChGroupKey] > 0
     ) {
-      return gRatios[directChGroupKey]
-    }
-    const chPrefix = `ch#${effectiveChannelId}-`
-    for (const [k, v] of Object.entries(gRatios)) {
-      if (k.startsWith(chPrefix) && typeof v === 'number' && v > 0) {
-        const gList = k
-          .slice(chPrefix.length)
-          .split(',')
-          .map((s) => s.trim())
-        if (gList.includes(group)) {
-          return v
+      chGroupSpecificVal = gRatios[directChGroupKey]
+    } else {
+      const chPrefix = `ch#${effectiveChannelId}-`
+      for (const [k, v] of Object.entries(gRatios)) {
+        if (k.startsWith(chPrefix) && typeof v === 'number' && v > 0) {
+          const gList = k
+            .slice(chPrefix.length)
+            .split(',')
+            .map((s) => s.trim())
+          if (gList.includes(group)) {
+            chGroupSpecificVal = v
+            break
+          }
         }
       }
     }
@@ -229,16 +263,40 @@ function resolveChannelGroupCostRatio(
       ? gRatios[group]
       : null
 
-  const chOverrideVal =
-    source.channel_cost_ratios &&
-    typeof source.channel_cost_ratios[effectiveChannelId] === 'number' &&
-    source.channel_cost_ratios[effectiveChannelId] > 0
-      ? source.channel_cost_ratios[effectiveChannelId]
+  const chRatio =
+    effectiveChannelBrief &&
+    typeof effectiveChannelBrief.channel_ratio === 'number' &&
+    effectiveChannelBrief.channel_ratio > 0 &&
+    effectiveChannelBrief.channel_ratio !== 1
+      ? effectiveChannelBrief.channel_ratio
       : null
 
-  // 优先级纠正：渠道专属倍率（渠道测设置的倍率，如 0.038x）优先于上游泛化分组倍率（0.25x）
-  if (chOverrideVal != null) {
-    return chOverrideVal
+  // 判断渠道自身倍率是否仅仅继承了站点级默认倍率（尚未同步分组倍率）
+  const isChRatioInheritedDefault =
+    chRatio != null &&
+    ((typeof source.default_cost_ratio === 'number' &&
+      source.default_cost_ratio > 0 &&
+      Math.abs(chRatio - source.default_cost_ratio) < 1e-6) ||
+      (typeof source.channel_ratio === 'number' &&
+        source.channel_ratio > 0 &&
+        Math.abs(chRatio - source.channel_ratio) < 1e-6))
+
+  // 若分组倍率已明确同步为有效折算倍率（<1），且渠道自身倍率仅是站点默认兜底值，优先采用分组实际倍率
+  if (isChRatioInheritedDefault && groupRatioVal != null && groupRatioVal < 1) {
+    return groupRatioVal
+  }
+
+  // 若存在渠道自身设置的独立非默认倍率（不等于站点默认兜底值），优先采用渠道自身倍率
+  if (chRatio != null && !isChRatioInheritedDefault) {
+    return chRatio
+  }
+
+  if (chGroupSpecificVal != null) {
+    return chGroupSpecificVal
+  }
+
+  if (groupRatioVal != null) {
+    return groupRatioVal
   }
 
   if (
@@ -246,14 +304,7 @@ function resolveChannelGroupCostRatio(
     typeof effectiveChannelBrief.channel_ratio === 'number' &&
     effectiveChannelBrief.channel_ratio > 0
   ) {
-    // 渠道侧专属倍率明确设置时（如 0.038x，不等于默认 1.0 时）优先于泛化分组倍率
-    if (groupRatioVal == null || effectiveChannelBrief.channel_ratio !== 1) {
-      return effectiveChannelBrief.channel_ratio
-    }
-  }
-
-  if (groupRatioVal != null) {
-    return groupRatioVal
+    return effectiveChannelBrief.channel_ratio
   }
 
   // 自有号池/本地代理集群若未明确设置专属倍率与分组倍率，禁止向下继承来源泛化默认倍率
@@ -369,8 +420,21 @@ export function resolveLogChannelCost(
     matchedRule?.mode === 'per_token' &&
     ((matchedRule.input_price ?? 0) > 0 || (matchedRule.output_price ?? 0) > 0)
   ) {
-    const inP = matchedRule.input_price ?? 0
-    const outP = matchedRule.output_price ?? 0
+    const isWildcardRule =
+      !matchedRule.group || matchedRule.group.trim() === '*'
+    const ruleRatioScale =
+      isWildcardRule &&
+      typeof matchedRule.cost_ratio === 'number' &&
+      matchedRule.cost_ratio > 0 &&
+      costRatio != null &&
+      costRatio > 0 &&
+      Math.abs(matchedRule.cost_ratio - costRatio) > 1e-6
+        ? costRatio / matchedRule.cost_ratio
+        : 1
+    const inP =
+      Math.round((matchedRule.input_price ?? 0) * ruleRatioScale * 1e6) / 1e6
+    const outP =
+      Math.round((matchedRule.output_price ?? 0) * ruleRatioScale * 1e6) / 1e6
     const cacheRead = other?.cache_tokens ?? 0
     const cacheWrite =
       (other?.cache_creation_tokens_5m || 0) +
@@ -407,6 +471,8 @@ export function resolveLogChannelCost(
     let effectiveRatio: number | null = null
     if (baseQuotaUSD > 0 && tokenCostUSD > 0) {
       effectiveRatio = tokenCostUSD / baseQuotaUSD
+    } else if (isWildcardRule && costRatio != null && costRatio > 0) {
+      effectiveRatio = costRatio
     } else if (
       typeof matchedRule.cost_ratio === 'number' &&
       matchedRule.cost_ratio > 0

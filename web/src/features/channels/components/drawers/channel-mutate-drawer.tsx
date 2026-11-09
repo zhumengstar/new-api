@@ -521,6 +521,15 @@ export function ChannelMutateDrawer({
   // Watch values once for conditional fields and configuration indicators.
   const formValues = form.watch()
 
+  // 渠道名称直接使用 API 地址，禁止/无需用户手动输入
+  useEffect(() => {
+    const rawUrl = formValues?.base_url
+    const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+    if (trimmed && formValues?.name !== trimmed) {
+      form.setValue('name', trimmed, { shouldValidate: true })
+    }
+  }, [formValues?.base_url, formValues?.name, form])
+
   const [userSearchKeyword, setUserSearchKeyword] = useState('')
   const debouncedUserSearch = useDebounce(userSearchKeyword, 300)
 
@@ -1526,13 +1535,11 @@ export function ChannelMutateDrawer({
     [currentModelsArray, form]
   )
 
-  // Ordinary edits use the saved channel. Advanced Custom retains its existing
-  // preview path, which reuses the saved credential on the server.
-  const previewModels =
-    !isEditing ||
-    (currentType === CHANNEL_TYPE_ADVANCED_CUSTOM && canEditSensitive)
+  // 支持按新值拉取：无论是新建还是编辑现有渠道，只要具备敏感配置编辑权限，
+  // 均优先采用当前表单填写的实时 API 地址、API 密钥、代理等进行上游探测拉取，无需先更新到服务器
+  const previewModels = !isEditing || canEditSensitive
   const canDiscoverModels = previewModels ? canEditSensitive : canOperateChannel
-  const previewKey = isEditing ? undefined : currentKey
+  const previewKey = currentKey?.trim() ? currentKey.trim() : undefined
   const previewRequest = useMemo<ChannelModelDiscoveryRequest>(
     () => ({
       kind: 'preview',
@@ -1738,6 +1745,13 @@ export function ChannelMutateDrawer({
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
       if (isEditing && !channelData?.data) return
+
+      // 渠道名称直接使用 API 地址，不要自己输入
+      if (data.base_url?.trim()) {
+        data.name = data.base_url.trim()
+      } else if (!data.name?.trim()) {
+        data.name = 'Channel-' + String(data.type)
+      }
       if (!isEditing && (!providerTarget || !canEditSensitive)) return
       // Validate key is required when creating
       if (!isEditing && !data.key?.trim()) {
@@ -2871,15 +2885,26 @@ export function ChannelMutateDrawer({
   const basicSection = (
     <div className='scroll-mt-4'>
       <ChannelBasicSection>
-        <div className='grid gap-4 sm:grid-cols-2'>
+        <div className='grid gap-4 sm:grid-cols-3'>
           <FormField
             control={form.control}
             name='name'
             render={({ field }) => (
               <FormItem>
-                <FormLabel required>{t('Name')}</FormLabel>
+                <FormLabel required className='flex items-center gap-1.5'>
+                  <span>{t('Name')}</span>
+                  <span className='text-xs font-normal text-muted-foreground'>
+                    ({t('直接使用 API 地址', '自动使用 API 地址')})
+                  </span>
+                </FormLabel>
                 <FormControl>
-                  <Input placeholder={t(FIELD_PLACEHOLDERS.NAME)} {...field} />
+                  <Input
+                    placeholder={t('自动跟随 API 地址')}
+                    readOnly
+                    className='bg-muted/50 text-muted-foreground cursor-not-allowed font-mono text-xs'
+                    {...field}
+                    value={((typeof formValues?.base_url === 'string' ? formValues.base_url : '') || field.value || '').trim()}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -2902,6 +2927,35 @@ export function ChannelMutateDrawer({
                     )}
                     {...field}
                     value={field.value ?? ''}
+                  />
+                </FormControl>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='channel_ratio'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel className='flex items-center gap-1.5'>
+                  <span>{t('Channel Ratio', '渠道倍率')}</span>
+                  <span className='text-xs font-normal text-muted-foreground'>
+                    ({t('如 0.1、0.07、2，留空默认')})
+                  </span>
+                </FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    step='any'
+                    min='0'
+                    placeholder={t('留空使用默认倍率')}
+                    value={field.value ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value.trim()
+                      field.onChange(val === '' ? null : Number(val))
+                    }}
                   />
                 </FormControl>
                 <FormMessage />
@@ -3609,10 +3663,31 @@ export function ChannelMutateDrawer({
                       redirectSourceModels={redirectModelKeyList}
                     />
                   )}
-                {isEditing && !previewModels && (
-                  <p className='text-muted-foreground text-xs'>
-                    {t(
-                      'Model discovery uses the saved channel connection settings.'
+                {isEditing && (
+                  <p className='text-xs'>
+                    {currentKey?.trim() ||
+                    (channelData?.data &&
+                      (currentBaseUrl || '') !== (channelData.data.base_url || '')) ? (
+                      <span className='inline-flex items-center gap-1.5 font-medium text-blue-600 dark:text-blue-400'>
+                        <span>✨</span>
+                        <span>
+                          {t(
+                            '拉取模型将优先使用当前输入的新配置（API 地址/密钥），无需先更新到服务器。'
+                          )}
+                        </span>
+                      </span>
+                    ) : previewModels ? (
+                      <span className='text-muted-foreground'>
+                        {t(
+                          '获取模型使用当前渠道配置（如在左侧修改 API 地址或输入新密钥，将直接按新值拉取）。'
+                        )}
+                      </span>
+                    ) : (
+                      <span className='text-muted-foreground'>
+                        {t(
+                          'Model discovery uses the saved channel connection settings.'
+                        )}
+                      </span>
                     )}
                   </p>
                 )}

@@ -102,3 +102,61 @@ func TestUpdateChannelRatioOnlyDoesNotRebuildAbilities(t *testing.T) {
 	require.NoError(t, model.DB.Callback().Delete().Remove(callbackName))
 	callbackRegistered = false
 }
+
+func TestCopyChannelPreservesAndOverridesChannelRatio(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	ratio := 0.07
+	channel := model.Channel{
+		Type:         1,
+		Status:       common.ChannelStatusEnabled,
+		Name:         "ratio-source",
+		Key:          "key-source",
+		Models:       "model-a",
+		Group:        "default",
+		ChannelRatio: &ratio,
+	}
+	require.NoError(t, channel.Insert())
+	_ = model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("channel_ratio", ratio).Error
+
+	gin.SetMode(gin.TestMode)
+
+	// Case 1: Default copy retains source channel ratio
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", 1)
+	ctx.Set("role", common.RoleRootUser)
+	ctx.Params = []gin.Param{{Key: "id", Value: fmt.Sprintf("%d", channel.Id)}}
+	ctx.Request = httptest.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("/api/channel/copy/%d?name=clone-default", channel.Id),
+		nil,
+	)
+	CopyChannel(ctx)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+
+	var cloneDefault model.Channel
+	require.NoError(t, model.DB.Where("name = ?", "clone-default").First(&cloneDefault).Error)
+	require.NotNil(t, cloneDefault.ChannelRatio)
+	assert.InDelta(t, 0.07, *cloneDefault.ChannelRatio, 1e-12)
+
+	// Case 2: Custom channel_ratio specified in query override
+	recorder2 := httptest.NewRecorder()
+	ctx2, _ := gin.CreateTestContext(recorder2)
+	ctx2.Set("id", 1)
+	ctx2.Set("role", common.RoleRootUser)
+	ctx2.Params = []gin.Param{{Key: "id", Value: fmt.Sprintf("%d", channel.Id)}}
+	ctx2.Request = httptest.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("/api/channel/copy/%d?name=clone-custom&channel_ratio=0.35", channel.Id),
+		nil,
+	)
+	CopyChannel(ctx2)
+	require.Equal(t, http.StatusOK, recorder2.Code)
+	assert.Contains(t, recorder2.Body.String(), `"success":true`)
+
+	var cloneCustom model.Channel
+	require.NoError(t, model.DB.Where("name = ?", "clone-custom").First(&cloneCustom).Error)
+	require.NotNil(t, cloneCustom.ChannelRatio)
+	assert.InDelta(t, 0.35, *cloneCustom.ChannelRatio, 1e-12)
+}

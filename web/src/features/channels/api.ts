@@ -427,10 +427,14 @@ export async function copyChannel(
   id: number,
   params: CopyChannelParams = {}
 ): Promise<CopyChannelResponse> {
+  const queryParams: Record<string, unknown> = { ...params }
+  if (params.channel_ratio === null) {
+    queryParams.channel_ratio = 'null'
+  }
   const res = await api.post(
     `/api/channel/copy/${id}`,
     null,
-    channelActionConfig({ params })
+    channelActionConfig({ params: queryParams })
   )
   return res.data
 }

@@ -201,6 +201,7 @@ export const channelFormSchema = z
   .object({
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
     contact: z.string().max(255).optional(),
+    channel_ratio: z.union([z.number(), z.null()]).optional(),
     type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
     site_type: z.enum(['', 'newapi', 'sub2api', 'unknown']).optional(),
     base_url: z.string().optional(),
@@ -446,6 +447,7 @@ export type ChannelFormValues = z.infer<typeof channelFormSchema>
 export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   name: '',
   contact: '',
+  channel_ratio: null,
   type: 1,
   site_type: '',
   base_url: '',
@@ -625,6 +627,7 @@ export function transformChannelToFormDefaults(
   return {
     name: channel.name || '',
     contact: channel.contact || '',
+    channel_ratio: typeof channel.channel_ratio === 'number' ? channel.channel_ratio : null,
     type: channel.type,
     site_type: channel.site_type || '',
     base_url: channel.base_url || '',
@@ -885,6 +888,7 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
   const channel: Partial<Channel> = {
     name: formData.name,
     contact: formData.contact ? formData.contact.trim() : null,
+    channel_ratio: formData.channel_ratio !== undefined ? formData.channel_ratio : null,
     type: formData.type,
     site_type: formData.site_type || null,
     base_url: normalizeBaseUrl(formData.base_url) || null,
@@ -945,6 +949,7 @@ export function transformFormDataToUpdatePayload(
     id: channelId,
     name: formData.name,
     contact: formData.contact !== undefined ? formData.contact.trim() : '',
+    channel_ratio: formData.channel_ratio !== undefined ? formData.channel_ratio : null,
     type: formData.type,
     site_type: formData.site_type || null,
     base_url: normalizeBaseUrl(formData.base_url) || null,
