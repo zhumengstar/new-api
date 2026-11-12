@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -216,7 +218,7 @@ func TestIsClientCanceled(t *testing.T) {
 func TestShouldSettleClientCanceled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	t.Run("Client canceled should settle even if non-stream", func(t *testing.T) {
+	t.Run("Client canceled with zero upstream response should NOT settle", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -224,6 +226,20 @@ func TestShouldSettleClientCanceled(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
 		info := &relaycommon.RelayInfo{
 			IsStream: false,
+		}
+
+		assert.False(t, ShouldSettleClientCanceled(c, info, nil))
+	})
+
+	t.Run("Client canceled with upstream response MUST settle", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+		info := &relaycommon.RelayInfo{
+			IsStream:          false,
+			FirstResponseTime: time.Now(),
 		}
 
 		assert.True(t, ShouldSettleClientCanceled(c, info, nil))
@@ -299,7 +315,7 @@ func TestShouldSettleClientCanceled(t *testing.T) {
 		assert.True(t, ShouldSettleClientCanceled(c, info, nil))
 	})
 
-	t.Run("Per-call model canceled rapidly (5s < 30s) MUST settle to prevent rapid spam", func(t *testing.T) {
+	t.Run("Per-call model canceled rapidly with zero upstream response should NOT settle", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -314,7 +330,7 @@ func TestShouldSettleClientCanceled(t *testing.T) {
 			},
 		}
 
-		assert.True(t, ShouldSettleClientCanceled(c, info, nil))
+		assert.False(t, ShouldSettleClientCanceled(c, info, nil))
 	})
 }
 
@@ -344,7 +360,29 @@ func TestSettleClientCanceled(t *testing.T) {
 func TestSettleInterruptedRequestIfNeeded(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	t.Run("settles client canceled request", func(t *testing.T) {
+	t.Run("settles client canceled request when upstream has responded", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set("token_name", "test-token")
+
+		info := &relaycommon.RelayInfo{
+			IsStream:          false,
+			UserId:            1,
+			ChannelMeta:       &relaycommon.ChannelMeta{ChannelId: 1},
+			OriginModelName:   "claude-opus-4-6",
+			StartTime:         time.Now().Add(-5 * time.Second),
+			FirstResponseTime: time.Now().Add(-2 * time.Second),
+		}
+		info.SetEstimatePromptTokens(100)
+
+		apiErr := types.NewErrorWithStatusCode(context.Canceled, types.ErrorCodeDoRequestFailed, 499)
+		ok := SettleInterruptedRequestIfNeeded(c, info, nil, apiErr)
+		assert.True(t, ok)
+		assert.True(t, c.GetBool("partial_stream_settled"))
+	})
+
+	t.Run("does NOT settle client canceled request when upstream has zero response", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -361,8 +399,29 @@ func TestSettleInterruptedRequestIfNeeded(t *testing.T) {
 
 		apiErr := types.NewErrorWithStatusCode(context.Canceled, types.ErrorCodeDoRequestFailed, 499)
 		ok := SettleInterruptedRequestIfNeeded(c, info, nil, apiErr)
-		assert.True(t, ok)
-		assert.True(t, c.GetBool("partial_stream_settled"))
+		assert.False(t, ok)
+		assert.False(t, c.GetBool("partial_stream_settled"))
+	})
+
+	t.Run("does NOT settle on upstream timeout error (504)", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set("token_name", "test-token")
+
+		info := &relaycommon.RelayInfo{
+			IsStream:        false,
+			UserId:          1,
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 1},
+			OriginModelName: "claude-opus-4-6",
+			StartTime:       time.Now().Add(-35 * time.Second),
+		}
+		info.SetEstimatePromptTokens(100)
+
+		apiErr := types.NewErrorWithStatusCode(errors.New("upstream gateway timeout"), types.ErrorCodeBadResponse, 504)
+		ok := SettleInterruptedRequestIfNeeded(c, info, nil, apiErr)
+		assert.False(t, ok)
+		assert.False(t, c.GetBool("partial_stream_settled"))
 	})
 
 	t.Run("settles partial stream output request", func(t *testing.T) {
@@ -402,7 +461,7 @@ func TestSettleInterruptedRequestIfNeeded(t *testing.T) {
 		assert.False(t, c.GetBool("partial_stream_settled"))
 	})
 
-	t.Run("Scenario 2: settles client canceled before first stream chunk by actual tokens (customer pays)", func(t *testing.T) {
+	t.Run("Scenario 2: does NOT settle client canceled before first stream chunk when zero upstream response", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -426,7 +485,39 @@ func TestSettleInterruptedRequestIfNeeded(t *testing.T) {
 
 		apiErr := types.NewErrorWithStatusCode(context.Canceled, types.ErrorCodeDoRequestFailed, 499)
 		ok := SettleInterruptedRequestIfNeeded(c, info, nil, apiErr)
-		assert.True(t, ok) // 客户中断，由客户买单，按实际已消耗Prompt结算
+		assert.False(t, ok) // 上游零返回超时，按配置不扣费并全额退款
+		assert.False(t, c.GetBool("partial_stream_settled"))
+	})
+
+	t.Run("Scenario 3: sensitive words billing control", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set("token_name", "test-token")
+
+		info := &relaycommon.RelayInfo{
+			IsStream:        false,
+			UserId:          1,
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 1},
+			OriginModelName: "gemini-1.5-pro",
+			StartTime:       time.Now().Add(-2 * time.Second),
+		}
+		info.SetEstimatePromptTokens(180)
+
+		apiErr := types.NewErrorWithStatusCode(fmt.Errorf("user sensitive words detected"), types.ErrorCodeSensitiveWordsDetected, 400)
+
+		// 1. 当开关关闭时，不扣费
+		setting.ChargeSensitiveWordsPromptEnabled = false
+		ok := SettleInterruptedRequestIfNeeded(c, info, nil, apiErr)
+		assert.False(t, ok)
+		assert.False(t, c.GetBool("partial_stream_settled"))
+
+		// 2. 当开关开启时，执行按 Prompt Tokens 结算
+		setting.ChargeSensitiveWordsPromptEnabled = true
+		defer func() { setting.ChargeSensitiveWordsPromptEnabled = false }()
+
+		ok = SettleInterruptedRequestIfNeeded(c, info, nil, apiErr)
+		assert.True(t, ok)
 		assert.True(t, c.GetBool("partial_stream_settled"))
 	})
 }

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -13,6 +12,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -90,6 +90,32 @@ func ShouldSettlePartialStream(c *gin.Context, info *relaycommon.RelayInfo, usag
 	return false
 }
 
+// HasUpstreamDeliveredContent 检查上游是否已交付有效内容（出字、返回响应头或返回有效 Chunk）
+func HasUpstreamDeliveredContent(info *relaycommon.RelayInfo) bool {
+	if info == nil {
+		return false
+	}
+	return !info.FirstResponseTime.IsZero() || info.ReceivedResponseCount > 0 || info.StreamContentSent || info.HasStreamContentSent()
+}
+
+// IsTimeoutError 判定错误是否为超时错误（包括网关超时、上游连接/读取超时、首字超时等）
+func IsTimeoutError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	if err.StatusCode == 504 || err.StatusCode == 408 {
+		return true
+	}
+	errStr := strings.ToLower(err.Error())
+	oaiMsg := strings.ToLower(err.ToOpenAIError().Message)
+	combined := errStr + " " + oaiMsg
+	return strings.Contains(combined, "timeout") ||
+		strings.Contains(combined, "deadline exceeded") ||
+		strings.Contains(combined, "client_timeout") ||
+		strings.Contains(combined, "gateway timeout") ||
+		strings.Contains(combined, "first-byte timeout")
+}
+
 // ShouldSettleClientCanceled 检查是否是客户端主动断连且需要进行计费结算
 func ShouldSettleClientCanceled(c *gin.Context, info *relaycommon.RelayInfo, err error) bool {
 	if info == nil {
@@ -101,6 +127,15 @@ func ShouldSettleClientCanceled(c *gin.Context, info *relaycommon.RelayInfo, err
 	if info.Billing != nil && info.Billing.IsSettled() {
 		return false
 	}
+
+	// 核心安全与防误扣原则：如果非敏感词拦截，且上游尚未返回任何有效内容（未吐字/零字节/零Chunk/上游未响应），
+	// 无论是因为客户端等待超时主动断连，还是上游超时/卡死，一律不扣费并退款给用户
+	if !HasUpstreamDeliveredContent(info) {
+		logger.LogWarn(c, fmt.Sprintf("超时或客户端断开但上游零返回: userId=%d, channelId=%d, model=%s, 按配置不予扣费并全额退款",
+			info.UserId, info.GetChannelID(), info.GetOriginModelName()))
+		return false
+	}
+
 	if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return true
 	}
@@ -108,29 +143,155 @@ func ShouldSettleClientCanceled(c *gin.Context, info *relaycommon.RelayInfo, err
 		return false
 	}
 
-	// 针对按次固定计费模型（如出图、MJ等固定价格模型，info.PriceData.UsePrice 或 info.PriceData.ModelPrice > 0）：
-	// 严格防作弊与防误扣原则：
-	// 1. 若上游已产生返回（FirstResponseTime > 0 或 ReceivedResponseCount > 0 或 StreamContentSent），说明上游已交付内容，必须坚决扣费防白嫖；
-	// 2. 若上游毫无返回（零字节/零响应头/零Chunk），且客户端等待耗时达到超时级别（>= 30秒），
-	//    确认为上游假死/排队超时导致的客户端被迫超时断开，绝不扣除整次费用，应退款给客户端并判定为上游超时；
-	// 3. 若等待时间极短（< 30秒）秒断，不属于超时断开，按原有规则结算防恶意秒断滥刷。
-	if info.PriceData.UsePrice || info.PriceData.ModelPrice > 0 {
-		hasUpstreamResponse := !info.FirstResponseTime.IsZero() || info.ReceivedResponseCount > 0 || info.StreamContentSent
-		if !hasUpstreamResponse && !info.StartTime.IsZero() && time.Since(info.StartTime) >= 30*time.Second {
-			logger.LogWarn(c, fmt.Sprintf("按次模型客户端超时断开但上游零返回(等待%v): userId=%d, channelId=%d, model=%s, 判定为上游超时不予扣费并退款",
-				time.Since(info.StartTime), info.UserId, info.GetChannelID(), info.GetOriginModelName()))
-			return false
-		}
+	return true
+}
+
+// IsUpstreamContentFilterError 判定错误是否为上游渠道的内容风控、敏感词拦截或安全策略拒绝
+func IsUpstreamContentFilterError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	// HTTP 451 (Unavailable For Legal Reasons) 均来自上游渠道端的内容/合规风控（如 prompt or image unsafe）
+	if err.StatusCode == 451 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	oaiMsg := strings.ToLower(err.ToOpenAIError().Message)
+	combined := msg + " " + oaiMsg
+	code := strings.ToLower(string(err.GetErrorCode()))
+	oaiCode := strings.ToLower(fmt.Sprintf("%v", err.ToOpenAIError().Code))
+
+	if code == "sensitive_words_detected" || code == "prompt_blocked" || code == "content_filter" ||
+		code == "prompt or image unsafe" || code == "unsafe_prompt" || code == "image_unsafe" ||
+		code == "prohibited_content" || code == "image_safety" ||
+		oaiCode == "sensitive_words_detected" || oaiCode == "prompt_blocked" || oaiCode == "content_filter" {
+		return true
 	}
 
-	return true
+	for _, marker := range []string{
+		"sensitive_words_detected",
+		"sensitive words",
+		"prompt or image unsafe",
+		"image unsafe",
+		"prompt unsafe",
+		"prompt was blocked",
+		"blocked by safety",
+		"blocked by content filter",
+		"content filter",
+		"safety filter",
+		"content policy",
+		"prohibited_content",
+		"image_safety",
+		"empty-content refusal",
+		"declined this image request",
+		"moderation",
+		"sensitive content",
+		"prompt rejected",
+		"security policy",
+		"prohibited or sensitive content",
+		"prohibited content",
+		"content violates usage guidelines",
+		"content violates our safety guidelines",
+		"violates safety policy",
+		"gemini safety block",
+		"gemini_block_reason",
+		"sensitive_detected",
+		"敏感词",
+		"内容安全",
+		"违规",
+		"安全审查",
+		"安全策略",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldSettleSensitiveWords 检查是否为敏感词/安全审查拦截并且启用了敏感词收取输入费用
+func ShouldSettleSensitiveWords(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) bool {
+	if !setting.ChargeSensitiveWordsPromptEnabled {
+		return false
+	}
+	if info == nil {
+		return false
+	}
+	if c != nil {
+		adminReason := common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)
+		if strings.Contains(adminReason, "PROHIBITED_CONTENT") ||
+			strings.Contains(adminReason, "SAFETY") ||
+			strings.Contains(adminReason, "content_filter") ||
+			strings.Contains(adminReason, "sensitive") ||
+			strings.Contains(adminReason, "gemini_block_reason") ||
+			strings.Contains(adminReason, "违规") ||
+			strings.Contains(adminReason, "安全策略拦截") ||
+			strings.Contains(adminReason, "prompt_blocked") {
+			return true
+		}
+	}
+	if apiErr == nil {
+		return false
+	}
+	if IsUpstreamContentFilterError(apiErr) {
+		return true
+	}
+	code := apiErr.GetErrorCode()
+	if code == types.ErrorCodeSensitiveWordsDetected || code == types.ErrorCodePromptBlocked {
+		return true
+	}
+	return false
+}
+
+// SettleSensitiveWords 对触发敏感词或上游安全审查的请求按输入（Prompt）Token 进行结算
+func SettleSensitiveWords(c *gin.Context, info *relaycommon.RelayInfo, usage any, apiErr *types.NewAPIError) bool {
+	if info == nil {
+		return false
+	}
+	reason := "敏感词拦截"
+	if c != nil {
+		adminReason := common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)
+		if adminReason != "" {
+			reason = adminReason
+		}
+	}
+	if apiErr != nil && reason == "敏感词拦截" {
+		reason = apiErr.Error()
+	}
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, reason)
+	}
+	logMsg := fmt.Sprintf("触发敏感词/安全策略拦截，按配置扣除输入(Prompt)费用: userId=%d, channelId=%d, model=%s, reason=%s",
+		info.UserId, info.GetChannelID(), info.GetOriginModelName(), common.LocalLogPreview(reason))
+	extraContent := []string{"触发敏感词/安全策略拦截，仅结算输入 Token"}
+	return settleInterruptedRequestWithMode(c, info, usage, logMsg, extraContent, true)
 }
 
 // SettleInterruptedRequestIfNeeded 统一检查并结算因客户端断连或流式中途中断的请求
 func SettleInterruptedRequestIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, usage any, apiErr *types.NewAPIError) bool {
+	// 1. 敏感词/安全策略拦截：按配置正常扣除输入 Token 费用
+	if ShouldSettleSensitiveWords(c, info, apiErr) {
+		return SettleSensitiveWords(c, info, usage, apiErr)
+	}
+
+	// 2. 非敏感词的超时场景（网关超时 504/408、上游连接读取超时等）：坚决不扣费并全额退款
+	if IsTimeoutError(apiErr) {
+		logger.LogWarn(c, fmt.Sprintf("捕获到超时错误且非敏感词拦截: userId=%d, channelId=%d, model=%s, err=%v, 按配置不予扣费并全额退款",
+			info.UserId, info.GetChannelID(), info.GetOriginModelName(), apiErr))
+		return false
+	}
+
+	// 3. 上游未产生任何有效返回（未吐字/零字节/零Chunk）：坚决不扣费并全额退款
+	if !HasUpstreamDeliveredContent(info) {
+		return false
+	}
+
+	// 4. 客户端中断但上游已交付有效内容：按实际交付结算防白嫖
 	if ShouldSettleClientCanceled(c, info, apiErr) {
 		return SettleClientCanceled(c, info, usage, apiErr)
 	}
+
+	// 5. 流式中途中断但已输出内容：按实际输出结算
 	if ShouldSettlePartialStream(c, info, usage) {
 		return SettlePartialStream(c, info, usage, apiErr)
 	}
@@ -139,6 +300,10 @@ func SettleInterruptedRequestIfNeeded(c *gin.Context, info *relaycommon.RelayInf
 
 // settleInterruptedRequest 统一执行中断请求的扣费结算与日志记录（客户中断由客户按实际消耗买单）
 func settleInterruptedRequest(c *gin.Context, info *relaycommon.RelayInfo, usage any, logMsg string, extraContent []string) bool {
+	return settleInterruptedRequestWithMode(c, info, usage, logMsg, extraContent, false)
+}
+
+func settleInterruptedRequestWithMode(c *gin.Context, info *relaycommon.RelayInfo, usage any, logMsg string, extraContent []string, isSensitive bool) bool {
 	if info == nil {
 		return false
 	}
@@ -162,8 +327,11 @@ func settleInterruptedRequest(c *gin.Context, info *relaycommon.RelayInfo, usage
 	if u.PromptTokens == 0 {
 		u.PromptTokens = max(0, info.GetEstimatePromptTokens())
 	}
-	// 如果经过流式传输但未统计到 completion tokens，按接收到的 chunk 数进行保底统计（每个 chunk 估算 15 tokens），并防止溢出
-	if u.CompletionTokens == 0 && info.ReceivedResponseCount > 0 {
+	// 敏感词/安全审查场景：若未吐字给客户端，输出 tokens 严格计为 0，仅正常扣除输入 Prompt Token 费用
+	if isSensitive && !info.HasStreamContentSent() {
+		u.CompletionTokens = 0
+	} else if u.CompletionTokens == 0 && info.ReceivedResponseCount > 0 {
+		// 如果经过流式传输但未统计到 completion tokens，按接收到的 chunk 数进行保底统计（每个 chunk 估算 15 tokens），并防止溢出
 		u.CompletionTokens = max(1, min(info.ReceivedResponseCount*15, 1<<30))
 	}
 	if u.TotalTokens == 0 || u.TotalTokens < u.PromptTokens+u.CompletionTokens {

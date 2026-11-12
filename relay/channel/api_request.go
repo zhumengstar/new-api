@@ -530,7 +530,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	var cancelAttempt context.CancelFunc
 	var firstByteTimer *time.Timer
 	var firstByteTimeout time.Duration
-	if info != nil && info.IsStream && c != nil && c.Request != nil {
+	if info != nil && c != nil && c.Request != nil {
 		channelID := info.GetChannelID()
 		model := info.GetUpstreamModelName()
 		if model == "" {
@@ -560,8 +560,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 
 		info.DisarmFirstByteTimer = disarmTimer
 
-		// 默认遵从上游物理连接状态进行超时处理，不主动强行掐断正在正常通信的上游长连接；
-		// 仅在明确配置开启时才启动网关层首字截断定时器。
+		// 默认关闭网关层首字/响应头截断定时器（根据用户要求关闭该功能，交由下游客户端自行控制超时）
 		enableFirstByteTimer := common2.GetEnvOrDefaultBool("ENABLE_STREAMING_FIRST_BYTE_TIMEOUT", false)
 		if override := os.Getenv("STREAMING_FIRST_BYTE_TIMEOUT_OVERRIDE"); override != "" {
 			if sec, err := strconv.Atoi(override); err == nil && sec > 0 {
@@ -634,6 +633,11 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			info.DisarmFirstByteTimer = nil
 		}
 		return nil, errors.New("resp is nil")
+	}
+
+	if info != nil && !info.IsStream && info.DisarmFirstByteTimer != nil {
+		info.DisarmFirstByteTimer()
+		info.DisarmFirstByteTimer = nil
 	}
 	if common2.DebugEnabled {
 		policy := service.NormalizeHTTPTransportPolicyWithStream(info.ChannelSetting, info.IsStream)
