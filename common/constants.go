@@ -152,7 +152,19 @@ var AutomaticEnableChannelEnabled = false
 var QuotaRemindThreshold = 1000
 var PreConsumedQuota = 500
 
+const MaxRetryTimes = 3
+
 var RetryTimes = 0
+
+func NormalizeRetryTimes(retryTimes int) int {
+	if retryTimes < 0 {
+		return 0
+	}
+	if retryTimes > MaxRetryTimes {
+		return MaxRetryTimes
+	}
+	return retryTimes
+}
 
 //var RootUserEmail = ""
 

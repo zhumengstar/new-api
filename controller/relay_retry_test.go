@@ -166,7 +166,7 @@ func TestShouldRetryKeepsNonRecoverableUpstreamFailuresOnCurrentChannel(t *testi
 func TestShouldRecordFinalRelayError(t *testing.T) {
 	err := types.NewOpenAIError(errors.New("upstream failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
 	require.False(t, shouldRecordFinalRelayError(true, nil))
-	require.False(t, shouldRecordFinalRelayError(false, err))
+	require.True(t, shouldRecordFinalRelayError(false, err))
 	require.True(t, shouldRecordFinalRelayError(true, err))
 }
 

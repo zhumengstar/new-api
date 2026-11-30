@@ -17,6 +17,7 @@ type RetryParam struct {
 	ModelName         string
 	RequestPath       string
 	Retry             *int
+	Attempt           *int
 	TriedChannelIds   map[int]bool
 	ExhaustedPriority map[int]bool
 	resetNextTry      bool
@@ -42,6 +43,25 @@ func (p *RetryParam) IncreaseRetry() {
 		p.Retry = new(int)
 	}
 	*p.Retry++
+}
+
+func (p *RetryParam) GetAttempt() int {
+	if p.Attempt == nil {
+		return 0
+	}
+	return *p.Attempt
+}
+
+func (p *RetryParam) IncreaseAttempt() {
+	if p.Attempt == nil {
+		p.Attempt = new(int)
+	}
+	*p.Attempt++
+}
+
+func (p *RetryParam) AdvanceAttempt() {
+	p.IncreaseAttempt()
+	p.IncreaseRetry()
 }
 
 func (p *RetryParam) ResetRetryNextTry() {
@@ -86,30 +106,31 @@ func getRandomSatisfiedChannelWithExclusion(group string, modelName string, para
 //   - Uses ContextKeyAutoGroupIndex to track current group index.
 //     使用 ContextKeyAutoGroupIndex 跟踪当前分组索引。
 //
-//   - Uses ContextKeyAutoGroupRetryIndex to track the global Retry count when current group started.
-//     使用 ContextKeyAutoGroupRetryIndex 跟踪当前分组开始时的全局重试次数。
+//   - Uses RetryParam.Attempt for the request-wide attempt budget and Retry for the current group's priority cursor.
+//     使用 RetryParam.Attempt 跟踪整条请求的尝试次数，Retry 跟踪当前分组内的优先级游标。
 //
-//   - priorityRetry = Retry - startRetryIndex, represents the priority level within current group.
-//     priorityRetry = Retry - startRetryIndex，表示当前分组内的优先级级别。
+//   - The per-group priority cursor is reset on a group switch, while Attempt remains monotonic.
+//     切换分组时只重置分组优先级游标，Attempt 保持单调递增。
 //
 //   - When GetRandomSatisfiedChannel returns nil (priorities exhausted), moves to next group.
 //     当 GetRandomSatisfiedChannel 返回 nil（优先级用完）时，切换到下一个分组。
 //
-// Example flow (2 groups, each with 2 priorities, RetryTimes=3):
-// 示例流程（2个分组，每个有2个优先级，RetryTimes=3）：
+// Example flow (2 groups, each with 2 priorities, max retries=3):
+// 示例流程（2个分组，每个有2个优先级，最大重试次数=3）：
 //
-//	Retry=0: GroupA, priority0 (startRetryIndex=0, priorityRetry=0)
+//	Attempt=0: GroupA, priority0
 //	         分组A, 优先级0
 //
-//	Retry=1: GroupA, priority1 (startRetryIndex=0, priorityRetry=1)
+//	Attempt=1: GroupA, priority1
 //	         分组A, 优先级1
 //
-//	Retry=2: GroupA exhausted → GroupB, priority0 (startRetryIndex=2, priorityRetry=0)
+//	Attempt=2: GroupA用完 → GroupB, priority0
 //	         分组A用完 → 分组B, 优先级0
 //
-//	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
+//	Attempt=3: GroupB, priority1
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
+	retryTimes := common.NormalizeRetryTimes(common.RetryTimes)
 	var channel *model.Channel
 	var err error
 	selectGroup := param.TokenGroup
@@ -137,8 +158,9 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			// Calculate priorityRetry for current group
 			// 计算当前分组的 priorityRetry
 			priorityRetry := param.GetRetry()
-			// If moved to a new group, reset priorityRetry and update startRetryIndex
-			// 如果切换到新分组，重置 priorityRetry 并更新 startRetryIndex
+			// When switching groups, reset only the group's priority cursor. The
+			// global attempt budget is owned by relay.go and must remain unchanged.
+			// 切换分组时只重置当前分组的优先级游标，全局尝试预算由 relay.go 管理且不能重置。
 			if i > startGroupIndex {
 				priorityRetry = 0
 			}
@@ -156,9 +178,10 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				// 重置状态以尝试下一个分组
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
-				// Reset retry counter so outer loop can continue for next group
-				// 重置重试计数器，以便外层循环可以为下一个分组继续
+				// Reset only the group's priority cursor. The global attempt budget
+				// is tracked separately and must remain monotonic.
 				param.SetRetry(0)
+				param.ResetRetryNextTry()
 				continue
 			}
 			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
@@ -167,15 +190,15 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 
 			// Prepare state for next retry
 			// 为下一次重试准备状态
-			if crossGroupRetry && priorityRetry >= common.RetryTimes {
+			if crossGroupRetry && priorityRetry >= retryTimes {
 				// Current group has exhausted all retries, prepare to switch to next group
 				// This request still uses current group, but next retry will use next group
 				// 当前分组已用完所有重试次数，准备切换到下一个分组
 				// 本次请求仍使用当前分组，但下次重试将使用下一个分组
-				logger.LogDebug(param.Ctx, "Current group %s retries exhausted (priorityRetry=%d >= RetryTimes=%d), preparing switch to next group for next retry", autoGroup, priorityRetry, common.RetryTimes)
+				logger.LogDebug(param.Ctx, "Current group %s retries exhausted (priorityRetry=%d >= RetryTimes=%d), preparing switch to next group for next retry", autoGroup, priorityRetry, retryTimes)
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
-				// Reset retry counter so outer loop can continue for next group
-				// 重置重试计数器，以便外层循环可以为下一个分组继续
+				// Reset only the group's priority cursor. The global attempt budget
+				// is tracked separately and must remain monotonic.
 				param.SetRetry(0)
 				param.ResetRetryNextTry()
 			} else {

@@ -36,3 +36,10 @@ data/
 token_estimator_test.go
 skills-lock.json
 .playwright-mcp
+
+__pycache__/
+*.py[cod]
+.playwright-mcp/
+.playwright-cli/
+
+tmp_clip_stats/

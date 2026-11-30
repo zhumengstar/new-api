@@ -381,7 +381,7 @@ func filterChannelsByBillingType(channels []*model.Channel, billingType string) 
 
 func GetChannelOps(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
-		"retry_times": common.RetryTimes,
+		"retry_times": common.NormalizeRetryTimes(common.RetryTimes),
 	})
 }
 

@@ -177,3 +177,18 @@ func TestGetRandomSatisfiedChannelWithExclusionNilParam(t *testing.T) {
 	require.NotNil(t, channel)
 	require.Equal(t, 1, channel.Id)
 }
+
+func TestRetryParamAdvanceAttemptAndGroupReset(t *testing.T) {
+	attempt := 0
+	priority := 1
+	param := &RetryParam{Attempt: &attempt, Retry: &priority}
+
+	param.AdvanceAttempt()
+
+	require.Equal(t, 1, param.GetAttempt())
+	require.Equal(t, 2, param.GetRetry())
+
+	param.SetRetry(0)
+	require.Equal(t, 1, param.GetAttempt())
+	require.Equal(t, 0, param.GetRetry())
+}

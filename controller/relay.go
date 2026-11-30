@@ -65,6 +65,13 @@ func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 	return err
 }
 
+func logRelayRetry(c *gin.Context, attempt, retryTimes, channelID, statusCode int, errorType types.ErrorType, errorCode types.ErrorCode) {
+	logger.LogInfo(c, fmt.Sprintf(
+		"重试决策：当前尝试 %d/%d，失败渠道 %d，状态码 %d，错误类型 %s，错误码 %s",
+		attempt+1, retryTimes+1, channelID, statusCode, errorType, errorCode,
+	))
+}
+
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	requestId := c.GetString(common.RequestIdKey)
@@ -105,6 +112,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				c.JSON(newAPIError.StatusCode, gin.H{
 					"error": newAPIError.ToOpenAIError(),
 				})
+			}
+			if !common.GetContextKeyBool(c, constant.ContextKeyErrorLogRecorded) {
+				recordChannelErrorLog(c, newAPIError)
 			}
 		}
 	}()
@@ -194,13 +204,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		ModelName:   relayInfo.OriginModelName,
 		RequestPath: c.Request.URL.Path,
 		Retry:       common.GetPointer(0),
+		Attempt:     common.GetPointer(0),
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 	hasUpstreamAttempt := false
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
-		relayInfo.RetryIndex = retryParam.GetRetry()
+	retryTimes := common.NormalizeRetryTimes(common.RetryTimes)
+	for ; retryParam.GetAttempt() <= retryTimes; retryParam.AdvanceAttempt() {
+		relayInfo.RetryIndex = retryParam.GetAttempt()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
@@ -265,9 +277,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 
-		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
+		if !shouldRetry(c, newAPIError, retryTimes-retryParam.GetAttempt()) {
 			break
 		}
+		logRelayRetry(c, retryParam.GetAttempt(), retryTimes, channel.Id, newAPIError.StatusCode, newAPIError.GetErrorType(), newAPIError.GetErrorCode())
 		retryParam.MarkChannelTried(channel.Id)
 	}
 
@@ -423,6 +436,13 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if _, ok := c.Get("specific_channel_id"); ok {
 		return false
 	}
+	// Some Gemini-compatible upstreams collapse channel/protocol incompatibility
+	// into a generic 400. This response is distinct from Gemini's detailed JSON
+	// validation errors; allow the normal channel selector to try another Gemini
+	// channel without rewriting the caller's payload.
+	if isRetryableGeminiGenericBadRequest(c, openaiErr) {
+		return true
+	}
 	// Capacity exhaustion is a channel-local failure. Some GPM-compatible
 	// upstreams mark it skip-retry, but another channel may still have capacity.
 	if isCapacityUnavailableError(openaiErr) || isChannelBalanceExhaustedError(openaiErr) || isRetryableUpstreamError(openaiErr) {
@@ -445,6 +465,14 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 		return false
 	}
 	return operation_setting.ShouldRetryByStatusCode(code)
+}
+
+func isRetryableGeminiGenericBadRequest(c *gin.Context, err *types.NewAPIError) bool {
+	return c != nil && err != nil &&
+		c.GetInt("channel_type") == constant.ChannelTypeGemini &&
+		err.StatusCode == http.StatusBadRequest &&
+		err.GetErrorCode() == types.ErrorCodeBadResponseStatusCode &&
+		strings.Contains(strings.ToLower(err.Error()), "the request was invalid")
 }
 
 func isRetryableUpstreamError(err *types.NewAPIError) bool {
@@ -506,7 +534,7 @@ func isChannelBalanceExhaustedError(err *types.NewAPIError) bool {
 }
 
 func shouldRecordFinalRelayError(hasUpstreamAttempt bool, err *types.NewAPIError) bool {
-	return hasUpstreamAttempt && err != nil
+	return err != nil
 }
 
 func isCapacityUnavailableError(err *types.NewAPIError) bool {
@@ -552,9 +580,21 @@ func recordChannelErrorLog(c *gin.Context, err *types.NewAPIError) {
 	if !constant.ErrorLogEnabled || !types.IsRecordErrorLog(err) {
 		return
 	}
+	if common.GetContextKeyBool(c, constant.ContextKeyErrorLogRecorded) {
+		return
+	}
 	userId := c.GetInt("id")
 	tokenName := c.GetString("token_name")
 	modelName := c.GetString("original_model")
+	if modelName == "" {
+		modelName = c.GetString("model")
+	}
+	if modelName == "" && c.Request != nil && c.Request.URL != nil {
+		path := c.Request.URL.Path
+		if strings.HasPrefix(path, "/v1beta/models/") {
+			modelName = extractModelNameFromPath(path)
+		}
+	}
 	tokenId := c.GetInt("token_id")
 	userGroup := c.GetString("group")
 	channelId := c.GetInt("channel_id")
@@ -583,6 +623,24 @@ func recordChannelErrorLog(c *gin.Context, err *types.NewAPIError) {
 	}
 	useTimeSeconds := int(time.Since(startTime).Seconds())
 	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
+	common.SetContextKey(c, constant.ContextKeyErrorLogRecorded, true)
+}
+
+func extractModelNameFromPath(path string) string {
+	modelsPrefix := "/models/"
+	modelsIndex := strings.Index(path, modelsPrefix)
+	if modelsIndex == -1 {
+		return ""
+	}
+	start := modelsIndex + len(modelsPrefix)
+	if start >= len(path) {
+		return ""
+	}
+	colonIndex := strings.Index(path[start:], ":")
+	if colonIndex == -1 {
+		return path[start:]
+	}
+	return path[start : start+colonIndex]
 }
 
 func RelayMidjourney(c *gin.Context) {
@@ -697,9 +755,11 @@ func RelayTask(c *gin.Context) {
 		ModelName:   relayInfo.OriginModelName,
 		RequestPath: c.Request.URL.Path,
 		Retry:       common.GetPointer(0),
+		Attempt:     common.GetPointer(0),
 	}
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+	retryTimes := common.NormalizeRetryTimes(common.RetryTimes)
+	for ; retryParam.GetAttempt() <= retryTimes; retryParam.AdvanceAttempt() {
 		var channel *model.Channel
 
 		if lockedCh, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedCh != nil {
@@ -744,9 +804,10 @@ func RelayTask(c *gin.Context) {
 				types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode), true)
 		}
 
-		if !shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry()) {
+		if !shouldRetryTaskRelay(c, channel.Id, taskErr, retryTimes-retryParam.GetAttempt()) {
 			break
 		}
+		logRelayRetry(c, retryParam.GetAttempt(), retryTimes, channel.Id, taskErr.StatusCode, "", types.ErrorCodeBadResponseStatusCode)
 		retryParam.MarkChannelTried(channel.Id)
 	}
 

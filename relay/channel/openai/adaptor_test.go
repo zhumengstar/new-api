@@ -190,6 +190,26 @@ func TestGeminiImageCompatibilityUsesChatCompletions(t *testing.T) {
 	}
 }
 
+func TestAsyncImageGenerationPreservesRequestPath(t *testing.T) {
+	info := &relaycommon.RelayInfo{
+		RelayMode:      relayconstant.RelayModeImagesGenerations,
+		RequestURLPath: "/v1/images/generations/async",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:       constant.ChannelTypeOpenAI,
+			ChannelBaseUrl:    "https://provider.example",
+			UpstreamModelName: "gpt-image-2",
+		},
+	}
+
+	url, err := (&Adaptor{}).GetRequestURL(info)
+	if err != nil {
+		t.Fatalf("GetRequestURL returned error: %v", err)
+	}
+	if url != "https://provider.example/v1/images/generations/async" {
+		t.Fatalf("url = %q, want async image generation endpoint", url)
+	}
+}
+
 func TestConvertImageRequestAppendsRequestConstraintsForOpenAIImage(t *testing.T) {
 	n := uint(1)
 	info := &relaycommon.RelayInfo{
