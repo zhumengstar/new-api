@@ -43,3 +43,12 @@ __pycache__/
 .playwright-cli/
 
 tmp_clip_stats/
+
+*.jpg
+*.png
+.tmp-*.json
+.merge-backups
+backups
+tmp/
+antigravity-stats-dashboard/
+generated-tests/

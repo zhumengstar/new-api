@@ -63,10 +63,16 @@ const numericString = z.string().refine((value) => {
 
 const channelTestModes = ['scheduled_all', 'passive_recovery'] as const
 type ChannelTestMode = (typeof channelTestModes)[number]
+const MAX_RETRY_TIMES = 3
+
+function clampRetryTimes(value?: number) {
+  if (!Number.isFinite(value)) return 0
+  return Math.min(MAX_RETRY_TIMES, Math.max(0, Math.trunc(value as number)))
+}
 
 const routingReliabilitySchema = z
   .object({
-    RetryTimes: z.coerce.number().min(0).max(10),
+    RetryTimes: z.coerce.number().int().min(0).max(MAX_RETRY_TIMES),
     ChannelDisableThreshold: numericString,
     AutomaticDisableChannelEnabled: z.boolean(),
     AutomaticEnableChannelEnabled: z.boolean(),
@@ -152,7 +158,7 @@ function normalizeChannelTestMode(value?: string): ChannelTestMode {
 const buildFormDefaults = (
   defaults: RoutingReliabilitySectionProps['defaultValues']
 ): RoutingReliabilityFormInput => ({
-  RetryTimes: defaults.RetryTimes ?? 0,
+  RetryTimes: clampRetryTimes(defaults.RetryTimes),
   ChannelDisableThreshold: defaults.ChannelDisableThreshold ?? '',
   AutomaticDisableChannelEnabled: defaults.AutomaticDisableChannelEnabled,
   AutomaticEnableChannelEnabled: defaults.AutomaticEnableChannelEnabled,
@@ -175,7 +181,7 @@ const buildFormDefaults = (
 const normalizeDefaults = (
   defaults: RoutingReliabilitySectionProps['defaultValues']
 ): NormalizedRoutingReliabilityValues => ({
-  RetryTimes: defaults.RetryTimes ?? 0,
+  RetryTimes: clampRetryTimes(defaults.RetryTimes),
   ChannelDisableThreshold: (defaults.ChannelDisableThreshold ?? '').trim(),
   AutomaticDisableChannelEnabled: defaults.AutomaticDisableChannelEnabled,
   AutomaticEnableChannelEnabled: defaults.AutomaticEnableChannelEnabled,
@@ -302,13 +308,14 @@ export function RoutingReliabilitySection({
                     <FormControl>
                       <Input
                         type='number'
-                        min='0'
-                        max='10'
                         {...safeNumberFieldProps(field)}
+                        min={0}
+                        max={MAX_RETRY_TIMES}
+                        step={1}
                       />
                     </FormControl>
                     <FormDescription>
-                      {t('Number of times to retry failed requests (0-10)')}
+                      {t('Number of times to retry failed requests (0-3)')}
                     </FormDescription>
                     <FormMessage />
                   </FormItem>

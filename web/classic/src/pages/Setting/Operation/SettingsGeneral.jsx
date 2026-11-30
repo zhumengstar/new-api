@@ -269,6 +269,10 @@ export default function GeneralSettings(props) {
                   label={t('失败重试次数')}
                   initValue={''}
                   placeholder={t('失败重试次数')}
+                  type={'number'}
+                  min={0}
+                  max={3}
+                  step={1}
                   onChange={handleFieldChange('RetryTimes')}
                   showClear
                 />
