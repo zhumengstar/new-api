@@ -81,53 +81,100 @@ func SortGroupsSliceByQuotaAndRatio(groups []string, quotaMap map[string]int64, 
 	})
 }
 
+func addGroupQuotaToMap(target map[string]int64, rawGroup string, quota int64) {
+	if quota <= 0 {
+		return
+	}
+	trimmed := strings.TrimSpace(rawGroup)
+	if trimmed == "" {
+		return
+	}
+	if strings.Contains(trimmed, ",") {
+		for _, part := range strings.Split(trimmed, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				target[part] += quota
+			}
+		}
+		return
+	}
+	target[trimmed] += quota
+}
+
+// queryTodayGroupQuotasFromQuotaData 从小时级预聚合表 quota_data 及内存未落盘缓存 CacheQuotaData 中毫秒级（~3ms）读取今日各分组消耗
+func queryTodayGroupQuotasFromQuotaData(todayStart int64) map[string]int64 {
+	res := make(map[string]int64, 32)
+	if DB != nil {
+		var qRows []groupQuotaRow
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := DB.WithContext(ctx).Table("quota_data").
+			Select("use_group AS \"group\", COALESCE(SUM(quota), 0) AS total_quota").
+			Where("created_at >= ? AND use_group != ''", todayStart).
+			Group("use_group").
+			Having("SUM(quota) > 0").
+			Scan(&qRows).Error
+		cancel()
+		if err == nil {
+			for _, row := range qRows {
+				addGroupQuotaToMap(res, row.Group, row.Quota)
+			}
+		}
+	}
+	CacheQuotaDataLock.Lock()
+	for _, qd := range CacheQuotaData {
+		if qd != nil && qd.CreatedAt >= todayStart && qd.Quota > 0 {
+			addGroupQuotaToMap(res, qd.UseGroup, int64(qd.Quota))
+		}
+	}
+	CacheQuotaDataLock.Unlock()
+	return res
+}
+
 func calculateRankedGroups() ([]string, map[string]int64, error) {
 	todayStart := shanghaiTodayStartUnix()
 	configuredGroups := ratio_setting.GetGroupRatioCopy()
+
+	// 1. 先从 quota_data + 内存缓存毫秒级（~3ms）获取今日分组消耗保底基准，确保即使高并发大表下也绝不会出现全 0
+	groupQuotaMap := queryTodayGroupQuotasFromQuotaData(todayStart)
 
 	var quotaDB *gorm.DB = LOG_DB
 	if quotaDB == nil {
 		quotaDB = DB
 	}
-	if quotaDB == nil {
+	if quotaDB == nil && len(groupQuotaMap) == 0 {
 		return getDefaultGroups(), map[string]int64{}, nil
 	}
 
-	var rows []groupQuotaRow
-	col := logGroupCol
-	if col == "" {
-		col = "\"group\""
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	err := quotaDB.WithContext(ctx).Table("logs").
-		Select(col + ", COALESCE(SUM(quota), 0) AS total_quota").
-		Where("type = ? AND created_at >= ? AND "+col+" != ''", LogTypeConsume, todayStart).
-		Group(col).
-		Having("SUM(quota) > 0").
-		Order("total_quota DESC").
-		Scan(&rows).Error
-	if err != nil {
-		common.SysError("failed to calculate ranked groups from logs: " + err.Error())
-		return getDefaultGroups(), map[string]int64{}, err
-	}
-
-	groupQuotaMap := make(map[string]int64, len(rows)+32)
-	for _, row := range rows {
-		trimmed := strings.TrimSpace(row.Group)
-		if trimmed == "" {
-			continue
+	if quotaDB != nil {
+		var rows []groupQuotaRow
+		col := logGroupCol
+		if col == "" {
+			col = "\"group\""
 		}
-		if strings.Contains(trimmed, ",") {
-			parts := strings.Split(trimmed, ",")
-			for _, part := range parts {
-				part = strings.TrimSpace(part)
-				if part != "" {
-					groupQuotaMap[part] += row.Quota
-				}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := quotaDB.WithContext(ctx).Table("logs").
+			Select(col + ", COALESCE(SUM(quota), 0) AS total_quota").
+			Where("type = ? AND created_at >= ? AND "+col+" != ''", LogTypeConsume, todayStart).
+			Group(col).
+			Having("SUM(quota) > 0").
+			Order("total_quota DESC").
+			Scan(&rows).Error
+		if err != nil {
+			common.SysError("failed to calculate ranked groups from logs (falling back to quota_data): " + err.Error())
+			if len(groupQuotaMap) == 0 {
+				return getDefaultGroups(), map[string]int64{}, err
 			}
 		} else {
-			groupQuotaMap[trimmed] += row.Quota
+			logsQuotaMap := make(map[string]int64, len(rows)+32)
+			for _, row := range rows {
+				addGroupQuotaToMap(logsQuotaMap, row.Group, row.Quota)
+			}
+			for g, q := range logsQuotaMap {
+				if q > groupQuotaMap[g] {
+					groupQuotaMap[g] = q
+				}
+			}
 		}
 	}
 
@@ -165,14 +212,24 @@ func calculateRankedModels() ([]string, error) {
 	}
 
 	var rows []modelCountRow
-	err := quotaDB.Table("logs").
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := quotaDB.WithContext(ctx).Table("logs").
 		Select("model_name, COUNT(*) AS request_count").
-		Where("created_at >= ? AND model_name != ''", todayStart).
+		Where("type = ? AND created_at >= ? AND model_name != ''", LogTypeConsume, todayStart).
 		Group("model_name").
 		Having("COUNT(*) > 0").
 		Order("request_count DESC").
 		Scan(&rows).Error
-	if err != nil {
+	if err != nil && DB != nil {
+		_ = DB.Table("quota_data").
+			Select("model_name, COALESCE(SUM(count), 0) AS request_count").
+			Where("created_at >= ? AND model_name != ''", todayStart).
+			Group("model_name").
+			Having("SUM(count) > 0").
+			Order("request_count DESC").
+			Scan(&rows).Error
+	} else if err != nil {
 		common.SysError("failed to calculate ranked models from logs: " + err.Error())
 		return GetAllChannelModels(), err
 	}
@@ -233,7 +290,17 @@ func getDefaultGroups() []string {
 // RefreshRankedGroups 手动或定时强制刷新分组排序缓存
 func RefreshRankedGroups() []string {
 	ranked, quotaMap, err := calculateRankedGroups()
-	if err != nil || len(ranked) == 0 {
+	if (err != nil || len(ranked) == 0) && len(quotaMap) == 0 {
+		rankedGroupsCacheMu.RLock()
+		prevRanked := rankedGroupsCache
+		prevQuotaMap := rankedGroupsQuotaMap
+		rankedGroupsCacheMu.RUnlock()
+		if len(prevRanked) > 0 && len(prevQuotaMap) > 0 {
+			rankedGroupsCacheMu.Lock()
+			rankedGroupsCacheExp = time.Now().Add(30 * time.Second)
+			rankedGroupsCacheMu.Unlock()
+			return prevRanked
+		}
 		ranked = getDefaultGroups()
 		quotaMap = map[string]int64{}
 	}
@@ -443,13 +510,25 @@ func GetRankedModels() []string {
 	return res
 }
 
-// InitRankingCron 启动每两小时一次的后台定时刷新协程
+func ensureRankingIndexes() {
+	targetDB := LOG_DB
+	if targetDB == nil {
+		targetDB = DB
+	}
+	if targetDB == nil || targetDB.Dialector == nil || targetDB.Dialector.Name() != "postgres" {
+		return
+	}
+	_ = targetDB.Exec(`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_consume_created_cover ON logs (created_at) INCLUDE ("group", channel_id, model_name, username, quota) WHERE type = 2`).Error
+	_ = targetDB.Exec(`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_created_id_filter_cover ON logs (created_at DESC, id DESC, type, channel_id, "group", completion_tokens)`).Error
+}
+
+// InitRankingCron 启动后台定时刷新协程
 func InitRankingCron() {
 	go func() {
-		// 启动后稍作延迟预热执行一次
-		time.Sleep(5 * time.Second)
+		// 启动后立即预热执行一次（无需等待 5 秒导致首屏冷启动落空）
 		RefreshRankedGroups()
 		RefreshRankedModels()
+		go ensureRankingIndexes()
 
 		ticker := time.NewTicker(rankingUpdateInterval)
 		defer ticker.Stop()

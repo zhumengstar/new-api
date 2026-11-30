@@ -73,23 +73,33 @@ func UpdateGroupGlobal(oldGroup, newGroup string, ratio float64, desc string) er
 
 	if isRename {
 		err := DB.Transaction(func(tx *gorm.DB) error {
-			// A. Channels 表: 更新逗号分隔的 group 字段
+			// A. Channels 表: 更新逗号分隔的 group 字段与渠道名称(Name)同步
 			var channels []Channel
 			if err := tx.Find(&channels).Error; err != nil {
 				return err
 			}
 			for _, ch := range channels {
 				parts := strings.Split(ch.Group, ",")
-				changed := false
+				groupChanged := false
 				for i, p := range parts {
 					if strings.TrimSpace(p) == oldGroup {
 						parts[i] = newGroup
-						changed = true
+						groupChanged = true
 					}
 				}
-				if changed {
-					newGroupStr := strings.Join(parts, ",")
-					if err := tx.Model(&Channel{}).Where("id = ?", ch.Id).Update(commonGroupCol, newGroupStr).Error; err != nil {
+				updates := map[string]any{}
+				if groupChanged {
+					updates[commonGroupCol] = strings.Join(parts, ",")
+				}
+				// 同步更新渠道名称：如果渠道名称中包含旧分组名称，替换为新分组名称
+				if strings.Contains(ch.Name, oldGroup) {
+					newName := strings.ReplaceAll(ch.Name, oldGroup, newGroup)
+					if newName != ch.Name {
+						updates["name"] = newName
+					}
+				}
+				if len(updates) > 0 {
+					if err := tx.Model(&Channel{}).Where("id = ?", ch.Id).Updates(updates).Error; err != nil {
 						return err
 					}
 				}
@@ -196,27 +206,46 @@ func UpdateGroupGlobal(oldGroup, newGroup string, ratio float64, desc string) er
 				_ = invalidateUserCache(u.Id)
 			}
 
-			// D. Tokens 表: group 与 auto_groups
-			if err := tx.Model(&Token{}).Where(commonGroupCol+" = ?", oldGroup).Update(commonGroupCol, newGroup).Error; err != nil {
-				return err
-			}
+			// D. Tokens 表: group, auto_groups 与令牌/API密钥名称(Name)同步更新
 			var tokens []Token
-			if err := tx.Where("auto_groups LIKE ?", "%"+oldGroup+"%").Find(&tokens).Error; err == nil {
+			if err := tx.Where(commonGroupCol+" = ? OR auto_groups LIKE ? OR name LIKE ?", oldGroup, "%"+oldGroup+"%", "%"+oldGroup+"%").Find(&tokens).Error; err == nil {
 				for _, tok := range tokens {
-					var ag []string
-					if err := json.Unmarshal([]byte(tok.AutoGroups), &ag); err == nil {
-						tokChanged := false
-						for i, g := range ag {
-							if g == oldGroup {
-								ag[i] = newGroup
-								tokChanged = true
-							}
-						}
-						if tokChanged {
-							newBytes, _ := json.Marshal(ag)
-							_ = tx.Model(&Token{}).Where("id = ?", tok.Id).Update("auto_groups", string(newBytes)).Error
+					tokUpdates := map[string]any{}
+					// 1. group 字段
+					if tok.Group == oldGroup {
+						tokUpdates[commonGroupCol] = newGroup
+					}
+					// 2. 令牌/API密钥名称(Name)同步更新
+					if strings.Contains(tok.Name, oldGroup) {
+						newName := strings.ReplaceAll(tok.Name, oldGroup, newGroup)
+						if newName != tok.Name {
+							tokUpdates["name"] = newName
 						}
 					}
+					// 3. auto_groups JSON
+					if strings.Contains(tok.AutoGroups, oldGroup) {
+						var ag []string
+						if err := json.Unmarshal([]byte(tok.AutoGroups), &ag); err == nil {
+							tokChanged := false
+							for i, g := range ag {
+								if g == oldGroup {
+									ag[i] = newGroup
+									tokChanged = true
+								}
+							}
+							if tokChanged {
+								newBytes, _ := json.Marshal(ag)
+								tokUpdates["auto_groups"] = string(newBytes)
+							}
+						}
+					}
+					if len(tokUpdates) > 0 {
+						if err := tx.Model(&Token{}).Where("id = ?", tok.Id).Updates(tokUpdates).Error; err != nil {
+							return err
+						}
+					}
+					// 4. 清理受影响 Token 的 Redis 缓存
+					_ = invalidateTokenCacheForMutation(tok.Key)
 				}
 			}
 

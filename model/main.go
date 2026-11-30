@@ -402,12 +402,16 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserConsumptionDailyStat{},
+		&UpstreamSource{},
 	)
 	if err != nil {
 		return err
 	}
 	if err := MigrateChannelNameRatiosIfRequested(DB); err != nil {
 		return err
+	}
+	if err := MigrateUpstreamSourcesFromOptionIfNeeded(DB); err != nil {
+		common.SysError("failed to migrate upstream sources from option: " + err.Error())
 	}
 	if err := MigrateChannelNameContactsIfRequested(DB); err != nil {
 		return err
@@ -518,6 +522,7 @@ func migrateDBFast() error {
 		{&ChannelControlMetric{}, "ChannelControlMetric"},
 		{&UserPricingRule{}, "UserPricingRule"},
 		{&UserGroupMembership{}, "UserGroupMembership"},
+		{&UpstreamSource{}, "UpstreamSource"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))
@@ -544,6 +549,9 @@ func migrateDBFast() error {
 	}
 	if err := MigrateChannelNameRatiosIfRequested(DB); err != nil {
 		return err
+	}
+	if err := MigrateUpstreamSourcesFromOptionIfNeeded(DB); err != nil {
+		common.SysError("failed to migrate upstream sources from option: " + err.Error())
 	}
 	if err := MigrateChannelNameContactsIfRequested(DB); err != nil {
 		return err

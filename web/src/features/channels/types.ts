@@ -161,6 +161,7 @@ export interface ChannelOtherSettings {
   allowed_user_ids?: number[]
   allow_bind_users_other_channels?: boolean
   allow_other_users?: boolean
+  direct_empty_response_enabled?: boolean
 }
 
 export interface AdvancedCustomConfig {
@@ -374,6 +375,7 @@ export interface ChannelTestParams {
 
 export interface CopyChannelParams {
   name?: string
+  base_url?: string
   contact?: string
   suffix?: string
   reset_balance?: boolean

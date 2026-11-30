@@ -127,6 +127,9 @@ func main() {
 	// Codex credential auto-refresh check every 10 minutes, refresh when expires within 1 day
 	service.StartCodexCredentialAutoRefreshTask()
 
+	// Upstream source real-time balance auto-refresh task (direct login if no CF, Access Token fallback if CF)
+	controller.StartUpstreamSourceBalanceAutoRefreshTask()
+
 	// Subscription quota reset task (daily/weekly/monthly/custom)
 	service.StartSubscriptionQuotaResetTask()
 

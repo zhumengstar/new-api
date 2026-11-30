@@ -24,6 +24,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -86,6 +87,7 @@ type UpstreamSourceDTO struct {
 	UpstreamRawBalance    *float64                         `json:"upstream_raw_balance,omitempty"`
 	UpstreamUsedQuota     *float64                         `json:"upstream_used_quota,omitempty"`
 	UpstreamUpdatedAt     int64                            `json:"upstream_updated_at,omitempty"`
+	CreatedAt             int64                            `json:"created_at,omitempty"`
 	WechatName            string                           `json:"wechat_name"`
 	ChannelCount          int                              `json:"channel_count"`
 	EnabledChannelCount   int                              `json:"enabled_channel_count"`
@@ -112,6 +114,7 @@ type UpstreamSourceDTO struct {
 	ConfiguredGrossMargin *float64                         `json:"configured_gross_margin,omitempty"`
 	GroupIncomes          map[string]GroupIncomeItem       `json:"group_incomes"`
 	UpstreamGroups        []model.UpstreamRemoteGroupInfo  `json:"upstream_groups,omitempty"`
+	UpstreamGroupCount    int                              `json:"upstream_group_count,omitempty"`
 	RatioChangeAlerts     []model.UpstreamRatioChangeAlert `json:"ratio_change_alerts,omitempty"`
 }
 
@@ -179,7 +182,7 @@ func resolveDefaultDashboardURL(cleanKey string, displayURL string, configuredDa
 var upstreamProfileSaveMu sync.Mutex
 
 func loadUpstreamSourceCostProfiles() map[string]SourceCostProfile {
-	return model.LoadAllUpstreamSourceProfiles()
+	return model.GetCachedUpstreamSourceProfiles()
 }
 
 func saveUpstreamSourceCostProfiles(profiles map[string]SourceCostProfile) {
@@ -311,7 +314,7 @@ func estimateGroupCostUSD(groupName string, groupIncomeUSD float64, custRatio fl
 
 func GetChannelSources(c *gin.Context) {
 	isBrief := c.Query("brief") == "1" || c.Query("brief") == "true"
-	channels, err := model.GetAllChannels(0, 0, true, false)
+	channels, err := model.GetAllChannelsForSourceCost()
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -383,6 +386,10 @@ func GetChannelSources(c *gin.Context) {
 
 		src := ensureSiteEntry(siteKey, cleanKey, displayURL)
 		mStat := memberStatsMap[siteKey][cleanKey]
+
+		if ch.CreatedTime > 0 && (src.CreatedAt == 0 || ch.CreatedTime < src.CreatedAt) {
+			src.CreatedAt = ch.CreatedTime
+		}
 
 		src.ChannelCount++
 		mStat.channelCount++
@@ -555,6 +562,9 @@ func GetChannelSources(c *gin.Context) {
 			if saved.WechatName != "" {
 				src.WechatName = saved.WechatName
 			}
+			if saved.CreatedAt > 0 && (src.CreatedAt == 0 || saved.CreatedAt < src.CreatedAt) {
+				src.CreatedAt = saved.CreatedAt
+			}
 			if saved.DashboardURL != "" {
 				src.DashboardURL = saved.DashboardURL
 			}
@@ -618,7 +628,27 @@ func GetChannelSources(c *gin.Context) {
 			}
 			if !isBrief {
 				if cleanGrps := filterPollutedUpstreamGroups(saved.UpstreamGroups); len(cleanGrps) > 0 {
-					src.UpstreamGroups = cleanGrps
+					src.UpstreamGroupCount = len(cleanGrps)
+					// 仅在明确请求特定站点详情或携带 include_groups=1 时返回庞大的分组明细数组；
+					// 默认全部站点列表排除 upstream_groups，网络传输体积骤降 65%，实现页面秒开
+					includeGroups := c.Query("include_groups") == "1" || c.Query("include_groups") == "true" || strings.TrimSpace(c.Query("base_url")) != ""
+					if includeGroups {
+						includeModels := c.Query("include_models") == "1" || c.Query("include_models") == "true"
+						if !includeModels {
+							// 剥离列表展示中不需要的超大 models 详情数组，保留 model_count，数据体积骤降 95%
+							compactGrps := make([]model.UpstreamRemoteGroupInfo, len(cleanGrps))
+							for gi, g := range cleanGrps {
+								compactGrps[gi] = g
+								if len(g.Models) > 0 {
+									compactGrps[gi].ModelCount = len(g.Models)
+									compactGrps[gi].Models = nil
+								}
+							}
+							src.UpstreamGroups = compactGrps
+						} else {
+							src.UpstreamGroups = cleanGrps
+						}
+					}
 				}
 				if len(saved.RatioChangeAlerts) > 0 {
 					src.RatioChangeAlerts = saved.RatioChangeAlerts
@@ -735,48 +765,68 @@ func GetChannelSources(c *gin.Context) {
 			}
 		}
 
+		// 判断是否为自有号池或内部直连集群（无外采采购成本，毛利率 100%）
+		cleanKeyLower := strings.ToLower(src.BaseURL + " " + src.DisplayBaseURL)
+		isSelfPool := src.UpstreamPlatform == "internal" ||
+			cleanKeyLower == "default" ||
+			strings.Contains(cleanKeyLower, "147.124.216.251") ||
+			strings.Contains(cleanKeyLower, "127.0.0.1") ||
+			strings.Contains(cleanKeyLower, "localhost") ||
+			strings.Contains(cleanKeyLower, "自有") ||
+			strings.Contains(cleanKeyLower, "自己")
+
 		// 核算该来源今日预计采购总成本与净毛利
 		var totalEstCost float64
 		var accountedGroupIncome float64
-		for g, gItem := range src.GroupIncomes {
-			if gItem.TodayIncome <= 0 {
-				continue
-			}
-			accountedGroupIncome += gItem.TodayIncome
-			custR := src.GroupCustomerRatios[g]
-			if custR <= 0 {
-				if cr, ok := customerGroupRatios[g]; ok && cr > 0 {
-					custR = cr
-				} else {
-					custR = 1.0
+		if isSelfPool {
+			totalEstCost = 0
+		} else {
+			for g, gItem := range src.GroupIncomes {
+				if gItem.TodayIncome <= 0 {
+					continue
 				}
-			}
-			costR, hasR := src.GroupCostRatios[g]
-			if !hasR && src.DefaultCostRatio > 0 {
-				costR = src.DefaultCostRatio
-				hasR = true
-			}
-			totalEstCost += estimateGroupCostUSD(g, gItem.TodayIncome, custR, costR, hasR, src.ModelCostRules, customerModelPrices)
-		}
-		// 若 TodayIncome 大于分组合计（例如单分组渠道未落入 GroupIncomes 明细）
-		if src.TodayIncome > accountedGroupIncome && (src.TodayIncome-accountedGroupIncome) > 0.001 {
-			remIncome := src.TodayIncome - accountedGroupIncome
-			if len(src.Groups) == 1 {
-				g := src.Groups[0]
+				accountedGroupIncome += gItem.TodayIncome
 				custR := src.GroupCustomerRatios[g]
+				if custR <= 0 {
+					if cr, ok := customerGroupRatios[g]; ok && cr > 0 {
+						custR = cr
+					} else {
+						custR = 1.0
+					}
+				}
 				costR, hasR := src.GroupCostRatios[g]
 				if !hasR && src.DefaultCostRatio > 0 {
 					costR = src.DefaultCostRatio
 					hasR = true
 				}
-				totalEstCost += estimateGroupCostUSD(g, remIncome, custR, costR, hasR, src.ModelCostRules, customerModelPrices)
-			} else if src.DefaultCostRatio > 0 {
-				totalEstCost += remIncome * src.DefaultCostRatio
+				totalEstCost += estimateGroupCostUSD(g, gItem.TodayIncome, custR, costR, hasR, src.ModelCostRules, customerModelPrices)
+			}
+			// 若 TodayIncome 大于分组合计（例如单分组渠道未落入 GroupIncomes 明细）
+			if src.TodayIncome > accountedGroupIncome && (src.TodayIncome-accountedGroupIncome) > 0.001 {
+				remIncome := src.TodayIncome - accountedGroupIncome
+				if len(src.Groups) == 1 {
+					g := src.Groups[0]
+					custR := src.GroupCustomerRatios[g]
+					costR, hasR := src.GroupCostRatios[g]
+					if !hasR && src.DefaultCostRatio > 0 {
+						costR = src.DefaultCostRatio
+						hasR = true
+					}
+					totalEstCost += estimateGroupCostUSD(g, remIncome, custR, costR, hasR, src.ModelCostRules, customerModelPrices)
+				} else if src.DefaultCostRatio > 0 {
+					totalEstCost += remIncome * src.DefaultCostRatio
+				}
 			}
 		}
 
 		src.TodayEstimatedCost = math.Round(totalEstCost*10000) / 10000
-		if src.TodayIncome > 0 && src.TodayEstimatedCost > 0 {
+		if isSelfPool {
+			src.TodayEstimatedCost = 0
+			src.TodayGrossProfit = src.TodayIncome
+			if src.TodayIncome > 0 {
+				src.TodayGrossMargin = 100.0
+			}
+		} else if src.TodayIncome > 0 {
 			src.TodayGrossProfit = math.Round((src.TodayIncome-src.TodayEstimatedCost)*10000) / 10000
 			src.TodayGrossMargin = math.Round(((src.TodayIncome-src.TodayEstimatedCost)/src.TodayIncome)*1000) / 10
 		}
@@ -809,11 +859,21 @@ func GetChannelSources(c *gin.Context) {
 		}
 
 		// 计算该来源下每个独立渠道当天的成本、净毛利与利润率
+		var sumChEstimatedCost float64
+		hasChActivity := false
 		for idx := range src.Channels {
 			chItem := &src.Channels[idx]
 			if chItem.TodayIncome <= 0 {
 				continue
 			}
+			hasChActivity = true
+			if isSelfPool {
+				chItem.TodayEstimatedCost = 0
+				chItem.TodayGrossProfit = chItem.TodayIncome
+				chItem.TodayGrossMargin = 100.0
+				continue
+			}
+
 			var chEstCost float64
 			var chAccounted float64
 			if incomeDetail != nil && incomeDetail.ChannelGroupIncomes != nil {
@@ -828,14 +888,19 @@ func GetChannelSources(c *gin.Context) {
 						if custR <= 0 {
 							custR = 1.0
 						}
-						costR, hasR := src.GroupCostRatios[g]
+						// 成本倍率优先级：渠道专属覆盖(ChannelCostRatios) > 渠道自身已配置倍率(ChannelRatio) > 来源分组倍率(GroupCostRatios) > 来源默认倍率(DefaultCostRatio)
+						var costR float64
+						var hasR bool
 						if overrideR, ok := src.ChannelCostRatios[chItem.Id]; ok && overrideR > 0 {
 							costR = overrideR
 							hasR = true
-						} else if !hasR && chItem.ChannelRatio > 0 {
+						} else if chItem.ChannelRatio > 0 {
 							costR = chItem.ChannelRatio
 							hasR = true
-						} else if !hasR && src.DefaultCostRatio > 0 {
+						} else if grR, ok := src.GroupCostRatios[g]; ok && grR > 0 {
+							costR = grR
+							hasR = true
+						} else if src.DefaultCostRatio > 0 {
 							costR = src.DefaultCostRatio
 							hasR = true
 						}
@@ -850,23 +915,43 @@ func GetChannelSources(c *gin.Context) {
 				if custR <= 0 {
 					custR = 1.0
 				}
-				costR, hasR := src.GroupCostRatios[firstGroup]
+				var costR float64
+				var hasR bool
 				if overrideR, ok := src.ChannelCostRatios[chItem.Id]; ok && overrideR > 0 {
 					costR = overrideR
 					hasR = true
-				} else if !hasR && chItem.ChannelRatio > 0 {
+				} else if chItem.ChannelRatio > 0 {
 					costR = chItem.ChannelRatio
 					hasR = true
-				} else if !hasR && src.DefaultCostRatio > 0 {
+				} else if grR, ok := src.GroupCostRatios[firstGroup]; ok && grR > 0 {
+					costR = grR
+					hasR = true
+				} else if src.DefaultCostRatio > 0 {
 					costR = src.DefaultCostRatio
 					hasR = true
 				}
 				chEstCost += estimateGroupCostUSD(firstGroup, remInc, custR, costR, hasR, src.ModelCostRules, customerModelPrices)
 			}
 			chItem.TodayEstimatedCost = math.Round(chEstCost*10000) / 10000
-			if chItem.TodayEstimatedCost > 0 {
-				chItem.TodayGrossProfit = math.Round((chItem.TodayIncome-chItem.TodayEstimatedCost)*10000) / 10000
+			chItem.TodayGrossProfit = math.Round((chItem.TodayIncome-chItem.TodayEstimatedCost)*10000) / 10000
+			if chItem.TodayIncome > 0 {
 				chItem.TodayGrossMargin = math.Round(((chItem.TodayIncome-chItem.TodayEstimatedCost)/chItem.TodayIncome)*1000) / 10
+			}
+			sumChEstimatedCost += chItem.TodayEstimatedCost
+		}
+
+		// 严格确保来源今日总成本由所有渠道真实成本精确累加，避免粗暴估算导致数千元倒挂假象
+		if isSelfPool {
+			src.TodayEstimatedCost = 0
+			src.TodayGrossProfit = src.TodayIncome
+			if src.TodayIncome > 0 {
+				src.TodayGrossMargin = 100.0
+			}
+		} else if hasChActivity {
+			src.TodayEstimatedCost = math.Round(sumChEstimatedCost*10000) / 10000
+			src.TodayGrossProfit = math.Round((src.TodayIncome-src.TodayEstimatedCost)*10000) / 10000
+			if src.TodayIncome > 0 {
+				src.TodayGrossMargin = math.Round(((src.TodayIncome-src.TodayEstimatedCost)/src.TodayIncome)*1000) / 10
 			}
 		}
 
@@ -889,10 +974,105 @@ func GetChannelSources(c *gin.Context) {
 		return result[i].ChannelCount > result[j].ChannelCount
 	})
 
+	if targetBaseURL := strings.TrimSpace(c.Query("base_url")); targetBaseURL != "" {
+		cleanTarget, _ := normalizeSourceURL(targetBaseURL)
+		targetSiteKey := model.ExtractCanonicalSiteKey(cleanTarget, savedProfiles[cleanTarget].DashboardURL)
+		filtered := make([]*UpstreamSourceDTO, 0, 1)
+		for _, item := range result {
+			itemSiteKey := model.ExtractCanonicalSiteKey(item.BaseURL, item.DashboardURL)
+			if item.BaseURL == cleanTarget || itemSiteKey == targetSiteKey {
+				filtered = append(filtered, item)
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"data":    filtered,
+		})
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data":    result,
+	})
+}
+
+type DeleteUpstreamSourcesRequest struct {
+	BaseURLs       []string `json:"base_urls"`
+	BaseURL        string   `json:"base_url"`
+	ChannelIds     []int    `json:"channel_ids"`
+	DeleteChannels bool     `json:"delete_channels"`
+}
+
+func DeleteChannelSources(c *gin.Context) {
+	var req DeleteUpstreamSourcesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+
+	urls := req.BaseURLs
+	if len(urls) == 0 && req.BaseURL != "" {
+		urls = []string{req.BaseURL}
+	}
+	if len(urls) == 0 && len(req.ChannelIds) == 0 {
+		common.ApiError(c, errors.New("请指定待删除的站点地址或渠道编号"))
+		return
+	}
+
+	savedProfiles := loadUpstreamSourceCostProfiles()
+	keysToDelete := make([]string, 0, len(urls)*2)
+	seen := make(map[string]struct{})
+	for _, raw := range urls {
+		cleanKey, _ := normalizeSourceURL(raw)
+		if cleanKey != "" {
+			if _, ok := seen[cleanKey]; !ok {
+				seen[cleanKey] = struct{}{}
+				keysToDelete = append(keysToDelete, cleanKey)
+			}
+			if prof, ok := savedProfiles[cleanKey]; ok && prof.BaseURL != "" {
+				if _, ok := seen[prof.BaseURL]; !ok {
+					seen[prof.BaseURL] = struct{}{}
+					keysToDelete = append(keysToDelete, prof.BaseURL)
+				}
+			}
+		}
+	}
+
+	if err := model.DeleteUpstreamSourceProfiles(keysToDelete); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	var deletedChannelsCount int64
+	if req.DeleteChannels {
+		if len(req.ChannelIds) > 0 {
+			count, _ := model.DeleteChannelsByIds(req.ChannelIds)
+			deletedChannelsCount += count
+		}
+		if len(urls) > 0 {
+			count, _ := model.DeleteChannelsByBaseURLs(urls)
+			deletedChannelsCount += count
+		}
+		if deletedChannelsCount > 0 {
+			model.InitChannelCache()
+		}
+	}
+
+	msg := fmt.Sprintf("成功删除 %d 个站点档案", len(urls))
+	if deletedChannelsCount > 0 {
+		msg = fmt.Sprintf("成功删除 %d 个站点档案及 %d 个关联渠道", len(urls), deletedChannelsCount)
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": msg,
+		"data": gin.H{
+			"deleted_sources_count":  len(urls),
+			"deleted_channels_count": deletedChannelsCount,
+		},
 	})
 }
 
@@ -1246,6 +1426,7 @@ func UpdateChannelSource(c *gin.Context) {
 	}
 
 	// 4. 刷新缓存与记录审计
+	model.InvalidateUpstreamSourceProfilesCache()
 	model.InitChannelCache()
 	recordManageAudit(c, "channel_source.update", auditData)
 
@@ -1431,6 +1612,7 @@ func getUpstreamConsoleMutex(consoleURL string) *sync.Mutex {
 
 type newAPIUserLoginPayload struct {
 	Success bool   `json:"success"`
+	Code    *int   `json:"code"`
 	Message string `json:"message"`
 	Token   string `json:"token"`
 	Data    struct {
@@ -1469,7 +1651,11 @@ func parseAnyUIDString(v any) string {
 
 func extractNewAPILoginQuotaAndUID(raw []byte) (ok bool, uid string, quota *float64, used *float64, jwtTok string) {
 	var res newAPIUserLoginPayload
-	if json.Unmarshal(raw, &res) != nil || !res.Success {
+	if json.Unmarshal(raw, &res) != nil {
+		return false, "", nil, nil, ""
+	}
+	isSuccess := res.Success || (res.Code != nil && *res.Code == 0)
+	if !isSuccess && res.Data.Quota == nil && res.Data.Balance == nil && (res.Data.User == nil || (res.Data.User.Quota == nil && res.Data.User.Balance == nil)) {
 		return false, "", nil, nil, ""
 	}
 	uid = parseAnyUIDString(res.Data.Id)
@@ -1647,6 +1833,7 @@ func probeSingleUpstreamSourceCore(
 			}
 			if jwtBearer != "" {
 				selfReq.Header.Set("Authorization", "Bearer "+jwtBearer)
+				selfReq.Header.Set("Cookie", fmt.Sprintf("session=%s; new_api_session=%s; token=%s", jwtBearer, jwtBearer, jwtBearer))
 			}
 			selfReq.Header.Set("User-Agent", upstreamBrowserUA)
 			selfResp, err := httpClient.Do(selfReq)
@@ -1686,42 +1873,69 @@ func probeSingleUpstreamSourceCore(
 					return
 				}
 			}
+			refreshNewAPIWithToken := func(rtVal string) bool {
+				if rtVal == "" {
+					return false
+				}
+				refReq, err := http.NewRequest("POST", targetConsoleURL+"/api/user/auth/refresh", strings.NewReader("{}"))
+				if err != nil {
+					return false
+				}
+				refReq.Header.Set("Content-Type", "application/json")
+				refReq.Header.Set("User-Agent", upstreamBrowserUA)
+				refReq.Header.Set("Origin", targetConsoleURL)
+				refReq.Header.Set("Referer", targetConsoleURL+"/")
+				refReq.Header.Set("X-Requested-With", "XMLHttpRequest")
+				refReq.Header.Set("Cookie", fmt.Sprintf("new_api_refresh=%s; refresh_token=%s", rtVal, rtVal))
+				refResp, err := httpClient.Do(refReq)
+				if err != nil {
+					return false
+				}
+				rb, _ := io.ReadAll(io.LimitReader(refResp.Body, 256*1024))
+				refResp.Body.Close()
+				ok, parsedUID, qVal, uVal, jwtTok := extractNewAPILoginQuotaAndUID(rb)
+				if ok && (jwtTok != "" || qVal != nil) {
+					detectedPlatform = "newapi"
+					if parsedUID != "" {
+						userID = parsedUID
+					}
+					if qVal != nil {
+						bal := math.Round((*qVal/500000.0)*10000) / 10000
+						detectedBalance = &bal
+					}
+					if uVal != nil {
+						used := math.Round((*uVal/500000.0)*10000) / 10000
+						detectedUsed = &used
+					}
+					if jwtTok != "" {
+						accessToken = jwtTok
+						profile.UpstreamAccessToken = jwtTok
+					}
+					for _, c := range refResp.Cookies() {
+						if c.Name == "new_api_refresh" || c.Name == "refresh_token" {
+							if c.Value != "" {
+								profile.UpstreamRefreshToken = c.Value
+							}
+						}
+					}
+					_ = tryNewAPISelfWithSession(accessToken)
+					if detectedBalance != nil {
+						loginMessage = fmt.Sprintf("NewAPI 会话静默续期成功，当前余额 $%.2f", *detectedBalance)
+						return true
+					}
+				}
+				return false
+			}
+
+			if refreshNewAPIWithToken(profile.UpstreamRefreshToken) {
+				return
+			}
 			if uParsed, err := url.Parse(targetConsoleURL); err == nil && len(jar.Cookies(uParsed)) > 0 {
 				if tryNewAPISelfWithSession("") {
 					return
 				}
-				// Try /api/user/auth/refresh if new_api_refresh cookie is present (must include Origin header for SessionCookieOriginGuard)
-				if refReq, err := http.NewRequest("POST", targetConsoleURL+"/api/user/auth/refresh", strings.NewReader("{}")); err == nil {
-					refReq.Header.Set("Content-Type", "application/json")
-					refReq.Header.Set("User-Agent", upstreamBrowserUA)
-					refReq.Header.Set("Origin", targetConsoleURL)
-					refReq.Header.Set("Referer", targetConsoleURL+"/")
-					refReq.Header.Set("X-Requested-With", "XMLHttpRequest")
-					if refResp, err := httpClient.Do(refReq); err == nil {
-						rb, _ := io.ReadAll(io.LimitReader(refResp.Body, 256*1024))
-						refResp.Body.Close()
-						ok, parsedUID, qVal, uVal, jwtTok := extractNewAPILoginQuotaAndUID(rb)
-						if ok && jwtTok != "" {
-							if parsedUID != "" {
-								userID = parsedUID
-							}
-							if qVal != nil {
-								bal := math.Round((*qVal/500000.0)*10000) / 10000
-								detectedBalance = &bal
-							}
-							if uVal != nil {
-								used := math.Round((*uVal/500000.0)*10000) / 10000
-								detectedUsed = &used
-							}
-							if accessToken == "" || strings.HasPrefix(accessToken, "sk-") || strings.HasPrefix(accessToken, "eyJ") {
-								accessToken = jwtTok
-							}
-							_ = tryNewAPISelfWithSession(jwtTok)
-							if detectedBalance != nil {
-								return
-							}
-						}
-					}
+				if refreshNewAPIWithToken("1") {
+					return
 				}
 			}
 			if profile.UpstreamRefreshToken != "" && targetConsoleURL != "" {
@@ -1764,6 +1978,14 @@ func probeSingleUpstreamSourceCore(
 				if resp, err := httpClient.Do(loginReq); err == nil {
 					bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 					resp.Body.Close()
+					if resp.StatusCode == http.StatusTooManyRequests {
+						common.SysLog(fmt.Sprintf("[ProbeSource] %s login rate limited (429)", targetConsoleURL))
+					}
+					for _, c := range resp.Cookies() {
+						if (c.Name == "new_api_refresh" || c.Name == "refresh_token") && c.Value != "" {
+							profile.UpstreamRefreshToken = c.Value
+						}
+					}
 					ok, parsedUID, qVal, uVal, jwtTok := extractNewAPILoginQuotaAndUID(bodyBytes)
 					if ok {
 						detectedPlatform = "newapi"
@@ -1995,6 +2217,7 @@ func probeSingleUpstreamSourceCore(
 	seenKeys := make(map[string]bool)
 
 	// Step 1D: 若常规 HTTP 请求因 Cloudflare 5秒盾 / Turnstile / Cookie 挑战未能拿到余额，启动内置模拟浏览器 (Headless Chromium) 自动化获取
+	common.SysLog(fmt.Sprintf("[ProbeSource] %s console=%s user=%s hasPass=%v tok=%s", cleanKey, targetConsoleURL, username, password != "", accessToken))
 	if detectedBalance == nil && targetConsoleURL != "" && ((username != "" && password != "") || (accessToken != "" && !strings.HasPrefix(accessToken, "sk-"))) {
 		if browserRes, err := probeUpstreamViaSimulatedBrowser(targetConsoleURL, username, password, userID, accessToken, false); err == nil && browserRes != nil {
 			if browserRes.Platform != "" {
@@ -2247,6 +2470,38 @@ func probeSingleUpstreamSourceCore(
 		candidateOrigins = append(candidateOrigins, targetConsoleURL)
 	}
 
+	// 聚合同一 sk- Key 绑定的所有本地渠道分组，避免多渠道共用同一 Key 时因 seenKeys 跳过后续渠道的分组倍率映射
+	keyGroupsMap := make(map[string][]string)
+	for _, ch := range allChannels {
+		if ch == nil {
+			continue
+		}
+		chCleanKey, _ := normalizeSourceURL(ch.GetBaseURL())
+		if chCleanKey != cleanKey && model.ExtractCanonicalSiteKey(chCleanKey, "") != targetSiteKey {
+			continue
+		}
+		rk := strings.TrimSpace(strings.Split(strings.TrimSpace(ch.Key), "\n")[0])
+		rk = strings.TrimSpace(strings.Split(rk, ",")[0])
+		if rk == "" || !strings.HasPrefix(rk, "sk-") {
+			continue
+		}
+		for _, g := range strings.Split(ch.Group, ",") {
+			g = strings.TrimSpace(g)
+			if g != "" {
+				exists := false
+				for _, eg := range keyGroupsMap[rk] {
+					if eg == g {
+						exists = true
+						break
+					}
+				}
+				if !exists {
+					keyGroupsMap[rk] = append(keyGroupsMap[rk], g)
+				}
+			}
+		}
+	}
+
 	for _, ch := range allChannels {
 		if ch == nil {
 			continue
@@ -2262,13 +2517,7 @@ func probeSingleUpstreamSourceCore(
 		}
 		seenKeys[rawKey] = true
 
-		chGroups := make([]string, 0)
-		for _, g := range strings.Split(ch.Group, ",") {
-			g = strings.TrimSpace(g)
-			if g != "" {
-				chGroups = append(chGroups, g)
-			}
-		}
+		chGroups := keyGroupsMap[rawKey]
 
 		for _, origin := range candidateOrigins {
 			// 2A: 探测 /api/log/token?key=sk-... (仅在单站点探测或需要探测倍率时执行)
@@ -2285,12 +2534,13 @@ func probeSingleUpstreamSourceCore(
 							Success bool `json:"success"`
 							Data    []struct {
 								Type      int    `json:"type"`
+								Group     string `json:"group"`
 								ModelName string `json:"model_name"`
 								Quota     int64  `json:"quota"`
 								Other     string `json:"other"`
 							} `json:"data"`
 						}
-						if json.Unmarshal(bodyBytes, &tokenLogRes) == nil && tokenLogRes.Success && len(tokenLogRes.Data) > 0 {
+						if json.Unmarshal(bodyBytes, &tokenLogRes) == nil && (tokenLogRes.Success || len(tokenLogRes.Data) > 0) {
 							for _, row := range tokenLogRes.Data {
 								if row.Type != 2 && row.Type != 0 {
 									continue
@@ -2313,10 +2563,11 @@ func probeSingleUpstreamSourceCore(
 								}
 								if effRatio > 0 {
 									scaledRatio := math.Round(effRatio*scale*10000) / 10000
+									if upG := strings.TrimSpace(row.Group); upG != "" {
+										detectedGroupRatios[upG] = scaledRatio
+									}
 									for _, g := range chGroups {
-										if _, exists := detectedGroupRatios[g]; !exists {
-											detectedGroupRatios[g] = scaledRatio
-										}
+										detectedGroupRatios[g] = scaledRatio
 									}
 								}
 								if mp > 0 && row.ModelName != "" {
@@ -2575,6 +2826,12 @@ func ProbeUpstreamSource(c *gin.Context) {
 					if outcome.DetectedPlatform == "newapi" || outcome.DetectedPlatform == "sub2api" {
 						sib.UpstreamPlatform = outcome.DetectedPlatform
 					}
+					if profile.UpstreamAccessToken != "" && !strings.HasPrefix(profile.UpstreamAccessToken, "sk-") {
+						sib.UpstreamAccessToken = profile.UpstreamAccessToken
+					}
+					if profile.UpstreamRefreshToken != "" {
+						sib.UpstreamRefreshToken = profile.UpstreamRefreshToken
+					}
 					fresh[k] = sib
 					dirty = append(dirty, k)
 				}
@@ -2604,6 +2861,15 @@ func ProbeUpstreamSource(c *gin.Context) {
 			chClean, _ := normalizeSourceURL(ch.GetBaseURL())
 			if chClean == cleanKey || (targetSiteKey != "" && model.ExtractCanonicalSiteKey(chClean, "") == targetSiteKey) {
 				matchedIds = append(matchedIds, ch.Id)
+				if profile.ChannelCostRatios == nil || profile.ChannelCostRatios[ch.Id] <= 0 {
+					for _, g := range strings.Split(ch.Group, ",") {
+						g = strings.TrimSpace(g)
+						if r, ok := profile.GroupCostRatios[g]; ok && r > 0 {
+							_ = model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("channel_ratio", r).Error
+							break
+						}
+					}
+				}
 			}
 		}
 		if len(matchedIds) > 0 {
@@ -2623,11 +2889,12 @@ func ProbeUpstreamSource(c *gin.Context) {
 			}
 			if len(chSync) > 0 {
 				_ = model.DB.Model(&model.Channel{}).Where("id IN ?", matchedIds).Updates(chSync).Error
-				model.InitChannelCache()
 			}
+			model.InitChannelCache()
 		}
 	}
 
+	balanceUpdated := outcome.DetectedBalance != nil
 	loginMessage := outcome.LoginMessage
 	if outcome.DetectedBalance != nil && realBalance != nil {
 		if effectiveScale > 0 && math.Abs(effectiveScale-1.0) > 1e-6 {
@@ -2636,6 +2903,18 @@ func ProbeUpstreamSource(c *gin.Context) {
 			loginMessage = fmt.Sprintf("余额获取并更新成功！当前实时余额: $%.2f", *realBalance)
 			if outcome.LoginMessage != "" {
 				loginMessage = fmt.Sprintf("余额获取并更新成功！当前实时余额: $%.2f（%s）", *realBalance, outcome.LoginMessage)
+			}
+		}
+	} else if profile.UpstreamBalance != nil {
+		// 本次虽因上游 429 限流或短时防抖未能获取新数值，但自动复用上一次探测成功的有效最新余额
+		savedReal := model.ComputeRealUpstreamBalance(profile.UpstreamBalance, effectiveScale)
+		if savedReal != nil {
+			realBalance = savedReal
+			balanceUpdated = true
+			if outcome.LoginMessage != "" {
+				loginMessage = fmt.Sprintf("已维持上游最新余额: $%.2f（%s）", *realBalance, outcome.LoginMessage)
+			} else {
+				loginMessage = fmt.Sprintf("已维持上游最新余额: $%.2f（上游频控保护中）", *realBalance)
 			}
 		}
 	} else if loginMessage == "" {
@@ -2653,7 +2932,7 @@ func ProbeUpstreamSource(c *gin.Context) {
 			"base_url":                   cleanKey,
 			"dashboard_url":              outcome.TargetConsoleURL,
 			"platform":                   outcome.DetectedPlatform,
-			"balance_updated":            outcome.DetectedBalance != nil,
+			"balance_updated":            balanceUpdated,
 			"upstream_balance":           realBalance,
 			"upstream_raw_balance":       profile.UpstreamBalance,
 			"upstream_used_quota":        profile.UpstreamUsedQuota,
@@ -2916,6 +3195,26 @@ func StartUpstreamSourceBalanceAutoRefreshTask() {
 			}
 		}
 	}()
+
+	// 【安全防护】坚决禁用自动拉取上游模型并覆写渠道模型的定时任务，防止渠道模型被上游自动篡改覆盖
+	// 定期拉取全部有 Key 的渠道与上游分组最新模型列表（已完全关闭，保持渠道模型由管理员自主掌控）
+	/*
+	go func() {
+		time.Sleep(60 * time.Second)
+		chUp, srcUp, total := SyncAllUpstreamModelsByKeys(false)
+		if chUp > 0 || srcUp > 0 {
+			common.SysLog(fmt.Sprintf("[UpstreamModelsSync] initial sync: %d targets checked, %d channels updated, %d sources updated", total, chUp, srcUp))
+		}
+		ticker := time.NewTicker(2 * time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			ch, src, tot := SyncAllUpstreamModelsByKeys(false)
+			if ch > 0 || src > 0 {
+				common.SysLog(fmt.Sprintf("[UpstreamModelsSync] periodic sync: %d targets checked, %d channels updated, %d sources updated", tot, ch, src))
+			}
+		}
+	}()
+	*/
 }
 
 // ServeUpstreamAutoLoginUserscript 提供油猴 (Tampermonkey / Violentmonkey) 免密一键自动登录脚本

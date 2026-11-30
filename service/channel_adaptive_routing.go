@@ -21,7 +21,7 @@ import (
 const (
 	adaptiveRoutingDefaultWindow   = 300
 	adaptiveRoutingMaxWindow       = 3600
-	adaptiveRoutingDefaultSamples  = 5
+	adaptiveRoutingDefaultSamples  = 30
 	adaptiveRoutingDefaultSlowMs   = 4000
 	adaptiveRoutingDefaultMin      = 1
 	adaptiveRoutingDefaultMax      = 1000
@@ -662,6 +662,26 @@ func adaptiveChannelCostScore(channel model.Channel) float64 {
 	if channel.ChannelRatio != nil && *channel.ChannelRatio > 0 && !math.IsNaN(*channel.ChannelRatio) && !math.IsInf(*channel.ChannelRatio, 0) {
 		return *channel.ChannelRatio
 	}
+	baseURL := strings.TrimRight(strings.ToLower(strings.TrimSpace(channel.GetBaseURL())), "/")
+	if baseURL != "" {
+		if strings.Contains(baseURL, "127.0.0.1") || strings.Contains(baseURL, "localhost") || strings.Contains(baseURL, "147.124.216.251") {
+			return 0.001
+		}
+		profiles := model.GetCachedUpstreamSourceProfiles()
+		if prof, ok := profiles[baseURL]; ok {
+			if r, exists := prof.ChannelCostRatios[channel.Id]; exists && r > 0 {
+				return r
+			}
+			for _, g := range channel.GetGroups() {
+				if r, exists := prof.GroupCostRatios[g]; exists && r > 0 {
+					return r
+				}
+			}
+			if prof.DefaultCostRatio > 0 {
+				return prof.DefaultCostRatio
+			}
+		}
+	}
 	return 0
 }
 
@@ -841,7 +861,7 @@ func normalizeAdaptiveWindow(value int) int {
 }
 
 func normalizeAdaptiveMinSamples(value int) int {
-	if value <= 0 {
+	if value <= 5 {
 		return adaptiveRoutingDefaultSamples
 	}
 	if value > adaptiveRoutingMaxSamples {

@@ -56,7 +56,7 @@ const emptyPolicy = (): ChannelControlPolicyInput => ({
   enabled: true,
   adaptive_enabled: true,
   adaptive_window_seconds: 300,
-  adaptive_min_samples: 5,
+  adaptive_min_samples: 30,
   adaptive_slow_threshold_ms: 4000,
   adaptive_min_weight: 1,
   adaptive_max_weight: 1000,

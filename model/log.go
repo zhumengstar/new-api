@@ -94,7 +94,7 @@ func compactLogsForList(logs []*Log) {
 }
 
 func compactLogOtherForList(log *Log) {
-	if log == nil || log.Other == "" || len(log.Other) <= maxListRequestBodyPreviewBytes {
+	if log == nil || log.Other == "" || len(log.Other) <= maxListRequestBodyPreviewBytes || !strings.Contains(log.Other, `"request_body"`) {
 		return
 	}
 	var other map[string]interface{}
@@ -569,6 +569,7 @@ func getChannelIdsByBaseURL(baseURL string) ([]int, error) {
 	cleanURL = strings.TrimRight(cleanURL, "/")
 	lowerClean := strings.ToLower(cleanURL)
 	lowerTrimmed := strings.ToLower(trimmedURL)
+	targetSiteKey := ExtractCanonicalSiteKey(trimmedURL, "")
 
 	if common.MemoryCacheEnabled && lowerClean != "" {
 		channelSyncLock.RLock()
@@ -581,10 +582,12 @@ func getChannelIdsByBaseURL(baseURL string) ([]int, error) {
 				raw := strings.TrimSpace(ch.GetBaseURL())
 				lowerRaw := strings.ToLower(strings.TrimRight(raw, "/"))
 				lowerName := strings.ToLower(ch.Name)
+				chSiteKey := ExtractCanonicalSiteKey(raw, "")
 				if lowerRaw == lowerTrimmed ||
 					strings.HasPrefix(lowerRaw, lowerTrimmed+"/") ||
 					strings.Contains(lowerRaw, lowerClean) ||
-					strings.Contains(lowerName, lowerClean) {
+					strings.Contains(lowerName, lowerClean) ||
+					(targetSiteKey != "" && chSiteKey == targetSiteKey) {
 					ids = append(ids, id)
 				}
 			}
@@ -596,9 +599,13 @@ func getChannelIdsByBaseURL(baseURL string) ([]int, error) {
 
 	var ids []int
 	pattern := "%" + cleanURL + "%"
+	sitePattern := pattern
+	if targetSiteKey != "" && !strings.HasPrefix(targetSiteKey, "http") {
+		sitePattern = "%" + targetSiteKey + "%"
+	}
 	err := DB.Model(&Channel{}).
-		Where("base_url = ? OR base_url = ? OR base_url LIKE ? OR base_url LIKE ? OR name LIKE ?",
-			baseURL, trimmedURL, trimmedURL+"/%", pattern, pattern).
+		Where("base_url = ? OR base_url = ? OR base_url LIKE ? OR base_url LIKE ? OR base_url LIKE ? OR name LIKE ?",
+			baseURL, trimmedURL, trimmedURL+"/%", pattern, sitePattern, pattern).
 		Pluck("id", &ids).Error
 	return ids, err
 }
@@ -645,6 +652,9 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 		code = strings.TrimSpace(extra[0])
 	}
 	if code != "" {
+		if logType == LogTypeUnknown {
+			tx = tx.Where("logs.type = ?", LogTypeError)
+		}
 		statusPattern := "%status_code=" + code + "%"
 		otherPattern := "%\"status_code\":" + code + "%"
 		tx = tx.Where("(logs.content LIKE ? OR logs.other LIKE ?)", statusPattern, otherPattern)
@@ -675,40 +685,38 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 	)
 	countTx := tx.Session(&gorm.Session{})
 	listTx := tx.Session(&gorm.Session{})
-	if num > 0 && startIdx == 0 {
-		if err = listTx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error; err != nil {
-			return nil, 0, err
-		}
-		if len(logs) < num {
-			total = int64(len(logs))
-			setCachedLogCount(countKey, total)
-		} else {
-			total, err = getCachedLogCount(countKey, func() (int64, error) {
-				var count int64
-				countErr := countTx.Model(&Log{}).Count(&count).Error
-				return count, countErr
-			})
-			if err != nil {
-				return nil, 0, err
+	fetchLogsList := func() error {
+		if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) && code == "" && num > 0 {
+			var pageIDs []int
+			if err := listTx.Model(&Log{}).Select("logs.id").Order(order).Limit(num).Offset(startIdx).Pluck("logs.id", &pageIDs).Error; err != nil {
+				return err
 			}
+			if len(pageIDs) == 0 {
+				logs = []*Log{}
+				return nil
+			}
+			return LOG_DB.Where("logs.id IN ?", pageIDs).Order(order).Find(&logs).Error
 		}
-	} else {
-		queryGroup := new(errgroup.Group)
-		queryGroup.Go(func() error {
-			var countErr error
-			total, countErr = getCachedLogCount(countKey, func() (int64, error) {
-				var count int64
-				countErr := countTx.Model(&Log{}).Count(&count).Error
-				return count, countErr
-			})
-			return countErr
+		return listTx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	}
+
+	queryGroup := new(errgroup.Group)
+	queryGroup.Go(func() error {
+		var countErr error
+		total, countErr = getCachedLogCount(countKey, func() (int64, error) {
+			var count int64
+			countErr := countTx.Model(&Log{}).Count(&count).Error
+			return count, countErr
 		})
-		queryGroup.Go(func() error {
-			return listTx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
-		})
-		if err = queryGroup.Wait(); err != nil {
-			return nil, 0, err
-		}
+		return countErr
+	})
+	queryGroup.Go(fetchLogsList)
+	if err = queryGroup.Wait(); err != nil {
+		return nil, 0, err
+	}
+	if num > 0 && startIdx == 0 && int64(len(logs)) < int64(num) {
+		total = int64(len(logs))
+		setCachedLogCount(countKey, total)
 	}
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		assignDisplayLogIds(logs, startIdx)
@@ -796,6 +804,9 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		code = strings.TrimSpace(statusCode[0])
 	}
 	if code != "" {
+		if logType == LogTypeUnknown {
+			tx = tx.Where("logs.type = ?", LogTypeError)
+		}
 		statusPattern := "%status_code=" + code + "%"
 		otherPattern := "%\"status_code\":" + code + "%"
 		tx = tx.Where("(logs.content LIKE ? OR logs.other LIKE ?)", statusPattern, otherPattern)
@@ -842,8 +853,9 @@ type Stat struct {
 }
 
 type logStatCacheItem struct {
-	stat      Stat
-	expiresAt time.Time
+	stat       Stat
+	expiresAt  time.Time
+	staleUntil time.Time
 }
 
 var (
@@ -860,22 +872,25 @@ func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, end
 		}
 
 		now := time.Now()
-		ttl := 1 * time.Second
+		ttl := 3 * time.Second
+		staleTTL := 30 * time.Second
 		if endTimestamp > 0 && endTimestamp < now.Unix()-60 {
 			ttl = 30 * time.Second
+			staleTTL = 120 * time.Second
 		}
 
 		logStatCacheMu.Lock()
 		if len(logStatCache) > 512 {
 			for k, v := range logStatCache {
-				if now.After(v.expiresAt) {
+				if now.After(v.staleUntil) {
 					delete(logStatCache, k)
 				}
 			}
 		}
 		logStatCache[cacheKey] = logStatCacheItem{
-			stat:      res,
-			expiresAt: now.Add(ttl),
+			stat:       res,
+			expiresAt:  now.Add(ttl),
+			staleUntil: now.Add(staleTTL),
 		}
 		logStatCacheMu.Unlock()
 
@@ -900,8 +915,16 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	logStatCacheMu.RLock()
 	item, found := logStatCache[cacheKey]
 	logStatCacheMu.RUnlock()
-	if found && now.Before(item.expiresAt) {
-		return item.stat, nil
+	if found {
+		if now.Before(item.expiresAt) {
+			return item.stat, nil
+		}
+		if now.Before(item.staleUntil) {
+			go func() {
+				_, _ = refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL)
+			}()
+			return item.stat, nil
+		}
 	}
 
 	return refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL)
@@ -1214,7 +1237,7 @@ func refreshChannelTodayIncomeDetail(force bool) (*ChannelTodayIncomeDetail, tim
 			TodayQuota int64  `gorm:"column:today_quota"`
 		}
 		var rows []channelGroupQuotaRow
-		ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		err := quotaDB.WithContext(ctx).Table("logs").
@@ -1222,6 +1245,18 @@ func refreshChannelTodayIncomeDetail(force bool) (*ChannelTodayIncomeDetail, tim
 			Where("type = ? AND created_at >= ? AND channel_id > 0", LogTypeConsume, todayStart).
 			Group("channel_id, \"group\"").
 			Scan(&rows).Error
+		if err != nil && DB != nil {
+			qCtx, qCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			qErr := DB.WithContext(qCtx).Table("quota_data").
+				Select("channel_id, COALESCE(use_group, 'default') AS \"group\", COALESCE(SUM(quota), 0) AS today_quota").
+				Where("created_at >= ? AND channel_id > 0", todayStart).
+				Group("channel_id, use_group").
+				Scan(&rows).Error
+			qCancel()
+			if qErr == nil {
+				err = nil
+			}
+		}
 		if err != nil {
 			return nil, err
 		}

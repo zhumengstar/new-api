@@ -30,15 +30,18 @@ func TestDeduplicateChannelGuardEventsPrefersSuccessfulTerminalLog(t *testing.T)
 func TestFindChannelGuardCandidatesUsesHardRuleAndIgnoresNonChannelErrors(t *testing.T) {
 	events := []channelGuardEvent{
 		{ID: 1, CreatedAt: 100, ChannelID: 9, Type: model.LogTypeError, Status: 413, Content: "payload too large"},
-		{ID: 2, CreatedAt: 101, ChannelID: 9, Type: model.LogTypeError, Status: 403, Content: "insufficient quota"},
-		{ID: 3, CreatedAt: 102, ChannelID: 9, Type: model.LogTypeError, Status: 403, Content: "insufficient quota"},
-		{ID: 4, CreatedAt: 103, ChannelID: 9, Type: model.LogTypeError, Status: 403, Content: "insufficient quota"},
+	}
+	for i := 0; i < channelErrorGuardHardThreshold; i++ {
+		events = append(events, channelGuardEvent{
+			ID: i + 2, CreatedAt: int64(101 + i), ChannelID: 9,
+			Type: model.LogTypeError, Status: 403, Content: "insufficient quota",
+		})
 	}
 
-	candidates := findChannelGuardCandidates(events, 110)
+	candidates := findChannelGuardCandidates(events, 120)
 	require.Len(t, candidates, 1)
 	assert.Equal(t, "http_403:quota", candidates[0].Signature)
-	assert.Equal(t, 3, candidates[0].Count)
+	assert.Equal(t, channelErrorGuardHardThreshold, candidates[0].Count)
 	assert.True(t, candidates[0].Hard)
 }
 

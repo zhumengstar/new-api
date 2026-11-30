@@ -17,69 +17,27 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { useNavigate, useSearch } from '@tanstack/react-router'
+import { useNavigate } from '@tanstack/react-router'
 import {
+  BadgeDollarSign,
+  Coins,
   ExternalLink,
-  Globe,
-  Layers,
-  Loader2,
-  RefreshCw,
   ShieldCheck,
-  UserCheck,
+  TrendingUp,
 } from 'lucide-react'
-import { useState, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
 
 import { SectionPageLayout } from '@/components/layout'
 import { Button } from '@/components/ui/button'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { getChannels } from '@/features/channels/api'
-import type { Channel } from '@/features/channels/types'
-import { getGroups, getUser } from '@/features/users/api'
-import type { User } from '@/features/users/types'
+import { getGroups } from '@/features/users/api'
+import { cn } from '@/lib/utils'
 
-import { getChannelTodayIncome, getChannelSources } from './api'
-import { ExclusiveChannelsTable } from './components/exclusive-channels-table'
-import { ExclusiveSummaryCards } from './components/exclusive-summary-cards'
-import { QuickExclusiveDialog } from './components/quick-exclusive-dialog'
+import { getChannelSources, getChannelTodayIncome } from './api'
 import { UpstreamSourcesView } from './components/upstream-sources-view'
-import { UserExclusiveView } from './components/user-exclusive-view'
-import type { EnrichedChannel } from './types'
 
 export function ExclusiveChannels() {
   const { t } = useTranslation()
   const navigate = useNavigate()
-
-  // 尝试读取 URL 中的 channel_id 查询参数
-  const searchParams = useSearch({ strict: false }) as Record<string, any>
-  const targetChannelId = searchParams?.channel_id
-    ? Number(searchParams.channel_id)
-    : searchParams?.search
-      ? Number(searchParams.search)
-      : null
-
-  // 弹窗状态
-  const [editingChannel, setEditingChannel] = useState<EnrichedChannel | null>(null)
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const [activeTab, setActiveTab] = useState<'sources' | 'channels' | 'users'>(
-    targetChannelId ? 'channels' : 'sources'
-  )
-
-  // 拉取所有渠道列表
-  const {
-    data: channelsRawData,
-    isLoading: isLoadingChannels,
-    refetch: refetchChannels,
-    isRefetching,
-  } = useQuery({
-    queryKey: ['exclusive-channels-list'],
-    queryFn: async () => {
-      const res = await getChannels({ page_size: 1000 })
-      return res?.data?.items || []
-    },
-    staleTime: 60 * 1000,
-  })
 
   // 拉取全量分组列表
   const { data: groupsData } = useQuery({
@@ -91,272 +49,115 @@ export function ExclusiveChannels() {
     staleTime: 5 * 60 * 1000,
   })
 
-  // 拉取今日渠道收入统计（严格30分钟缓存与自动刷新）
-  const {
-    data: todayIncomeData,
-    refetch: refetchIncome,
-    isRefetching: isRefetchingIncome,
-  } = useQuery({
+  // 拉取今日渠道收入统计（30分钟缓存）
+  const { data: todayIncomeData } = useQuery({
     queryKey: ['exclusive-channels-today-income'],
     queryFn: async () => {
       return await getChannelTodayIncome()
     },
-    refetchInterval: 30 * 60 * 1000, // 每30分钟自动更新
+    refetchInterval: 30 * 60 * 1000,
     staleTime: 5 * 60 * 1000,
   })
 
-  // 拉取来源数据用于顶部统计唯一地址数与微信供应商数
+  // 拉取来源数据（与子组件共享同一 queryKey，零重复请求）
   const { data: sourcesData } = useQuery({
     queryKey: ['channel-sources-list'],
     queryFn: async () => {
       const data = await getChannelSources()
       return data || []
     },
-    staleTime: 30 * 1000,
+    staleTime: 60 * 1000,
   })
 
-  const totalSourcesCount = sourcesData?.length || 0
-  const wechatConfiguredCount = sourcesData?.filter((s) => !!s.wechat_name)?.length || 0
-
-  const handleForceRefreshIncome = async () => {
-    try {
-      await getChannelTodayIncome(true)
-      await refetchIncome()
-      toast.success(t('Today revenue updated', '今日收入已成功更新'))
-    } catch (err: any) {
-      toast.error(err?.message || t('Failed to refresh revenue', '刷新今日收入失败'))
-    }
-  }
+  const sourceList = Array.isArray(sourcesData) ? sourcesData : []
+  const sumSourceIncome = sourceList.reduce(
+    (acc, s) => acc + (s.today_income || 0),
+    0
+  )
+  const sumSourceCost = sourceList.reduce(
+    (acc, s) => acc + (s.today_estimated_cost || 0),
+    0
+  )
+  const totalIncome =
+    todayIncomeData?.total_income && todayIncomeData.total_income > 0
+      ? todayIncomeData.total_income
+      : sumSourceIncome
+  const totalProfit = totalIncome - sumSourceCost
+  const grossMargin =
+    totalIncome > 0 ? Math.round((totalProfit / totalIncome) * 1000) / 10 : 0
 
   const allGroups = groupsData || ['default']
 
-  // 将渠道丰富化
-  const enrichedChannels: EnrichedChannel[] = useMemo(() => {
-    if (!channelsRawData) return []
-    return channelsRawData.map((c: Channel) => {
-      let allowedUserIds: number[] = []
-      let allowBindUsersOtherChannels = false
-      let allowOtherUsers = false
-      if (c.settings) {
-        try {
-          const parsed = JSON.parse(c.settings)
-          if (Array.isArray(parsed.allowed_user_ids)) {
-            allowedUserIds = parsed.allowed_user_ids
-              .map(Number)
-              .filter((n: number) => Number.isFinite(n) && n > 0)
-          }
-          allowBindUsersOtherChannels =
-            parsed.allow_bind_users_other_channels === true
-          allowOtherUsers = parsed.allow_other_users === true
-        } catch {
-          // ignore error
-        }
-      }
-
-      const groupsList = (c.group || 'default')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-
-      return {
-        ...c,
-        allowedUserIds,
-        allowBindUsersOtherChannels,
-        allowOtherUsers,
-        groupsList,
-        isExclusive: allowedUserIds.length > 0,
-      }
-    })
-  }, [channelsRawData])
-
-  // 收集所有专属渠道涉及的客户 ID
-  const allBoundUserIds = useMemo(() => {
-    const ids = new Set<number>()
-    for (const c of enrichedChannels) {
-      for (const uid of c.allowedUserIds) {
-        ids.add(uid)
-      }
-    }
-    return Array.from(ids)
-  }, [enrichedChannels])
-
-  // 批量拉取已绑定的客户信息
-  const { data: boundUsersList } = useQuery({
-    queryKey: ['exclusive_all_bound_users', allBoundUserIds.sort().join(',')],
-    queryFn: async () => {
-      if (allBoundUserIds.length === 0) return []
-      const results = await Promise.all(
-        allBoundUserIds.map(async (id) => {
-          try {
-            const res = await getUser(id)
-            return res?.data || null
-          } catch {
-            return null
-          }
-        })
-      )
-      return results.filter(Boolean) as User[]
-    },
-    enabled: allBoundUserIds.length > 0,
-    staleTime: 5 * 60 * 1000,
-  })
-
-  // 缓存用户 Map
-  const userMap = useMemo(() => {
-    const map = new Map<number, User>()
-    if (boundUsersList) {
-      for (const u of boundUsersList) {
-        map.set(u.id, u)
-      }
-    }
-    return map
-  }, [boundUsersList])
-
-  const handleOpenEdit = (channel: EnrichedChannel) => {
-    setEditingChannel(channel)
-    setDialogOpen(true)
-  }
-
-  // 双向联动：跳转到原渠道管理界面
-  const handleNavigateToChannelConfig = (channelId: number) => {
-    navigate({
-      to: '/channels',
-      search: {
-        filter: String(channelId),
-      },
-    })
-  }
-
   return (
     <SectionPageLayout fixedContent>
-      {/* 顶部标题栏与操作 */}
+      {/* 顶部标题栏：标题 + 核心经营指标内联展示（省去独立汇总卡片行） */}
       <SectionPageLayout.Title>
-        <div className='flex items-center gap-2'>
-          <ShieldCheck className='size-5 text-primary' />
-          <span>{t('Exclusive Channels', '专属渠道管理')}</span>
+        <div className='flex flex-wrap items-center gap-3'>
+          <div className='flex items-center gap-2'>
+            <ShieldCheck className='size-5 text-primary' />
+            <span>{t('Exclusive & Cost', '来源成本')}</span>
+          </div>
+
+          <div className='flex flex-wrap items-center gap-2 text-xs font-normal'>
+            <span className='inline-flex items-center gap-1 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-emerald-700 dark:text-emerald-300'>
+              <BadgeDollarSign className='size-3.5' />
+              <span className='font-sans text-[11px] opacity-85'>今日收入</span>
+              <span className='font-bold'>${totalIncome.toFixed(2)}</span>
+            </span>
+
+            <span className='inline-flex items-center gap-1 rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 font-mono text-indigo-700 dark:text-indigo-300'>
+              <Coins className='size-3.5' />
+              <span className='font-sans text-[11px] opacity-85'>预计成本</span>
+              <span className='font-bold'>~${sumSourceCost.toFixed(2)}</span>
+            </span>
+
+            <span
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono font-semibold',
+                totalProfit >= 0
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+              )}
+            >
+              <TrendingUp className='size-3.5' />
+              <span>
+                {totalProfit >= 0
+                  ? `毛利 +$${totalProfit.toFixed(2)} (${grossMargin}%)`
+                  : `倒挂 -$${Math.abs(totalProfit).toFixed(2)}`}
+              </span>
+            </span>
+          </div>
         </div>
       </SectionPageLayout.Title>
 
       <SectionPageLayout.Actions>
-        <div className='flex items-center gap-2'>
-          <Button
-            variant='outline'
-            size='sm'
-            onClick={() => refetchChannels()}
-            disabled={isLoadingChannels || isRefetching}
-            className='h-8 text-xs'
-          >
-            <RefreshCw
-              className={`size-3.5 mr-1.5 ${isRefetching ? 'animate-spin' : ''}`}
-            />
-            {t('Refresh', '刷新数据')}
-          </Button>
-
-          {/* 联动按钮：前往标准渠道管理 */}
-          <Button
-            variant='secondary'
-            size='sm'
-            onClick={() => navigate({ to: '/channels' })}
-            className='h-8 text-xs'
-          >
-            <ExternalLink className='size-3.5 mr-1.5' />
-            {t('All Channels Configuration', '标准渠道管理')}
-          </Button>
-        </div>
+        <Button
+          variant='secondary'
+          size='sm'
+          onClick={() => navigate({ to: '/channels' })}
+          className='h-8 text-xs'
+        >
+          <ExternalLink className='size-3.5 mr-1.5' />
+          {t('All Channels Configuration', '标准渠道管理')}
+        </Button>
       </SectionPageLayout.Actions>
 
       {/* 主体内容 */}
       <SectionPageLayout.Content>
-        <div className='flex h-full min-h-0 flex-col gap-4 overflow-y-auto pb-6'>
-          {/* 统计指标卡片 (紧凑小巧、全局唯一不重复) */}
-          <ExclusiveSummaryCards
-            channels={enrichedChannels}
-            todayIncomeData={todayIncomeData}
-            isRefreshingIncome={isRefetchingIncome}
-            onRefreshIncome={handleForceRefreshIncome}
-            totalSourcesCount={totalSourcesCount}
-            wechatConfiguredCount={wechatConfiguredCount}
+        <div className='flex h-full min-h-0 flex-col overflow-hidden pb-1'>
+          <UpstreamSourcesView
+            allGroups={allGroups}
+            onNavigateToChannelsWithFilter={(filterText) => {
+              navigate({
+                to: '/channels',
+                search: {
+                  filter: filterText,
+                },
+              })
+            }}
           />
-
-          {/* 视图切换 Tabs */}
-          <Tabs
-            value={activeTab}
-            onValueChange={(v) => setActiveTab(v as 'sources' | 'channels' | 'users')}
-            className='w-full'
-          >
-            <div className='flex items-center justify-between pb-2 border-b'>
-              <TabsList className='h-8'>
-                <TabsTrigger value='sources' className='text-xs px-3 gap-1.5'>
-                  <Globe className='size-3.5 text-blue-500' />
-                  <span>{t('Address Sources & Cost', '地址来源与成本管理')}</span>
-                </TabsTrigger>
-                <TabsTrigger value='channels' className='text-xs px-3 gap-1.5'>
-                  <Layers className='size-3.5' />
-                  <span>{t('Channel Perspective', '渠道与分组视角')}</span>
-                </TabsTrigger>
-                <TabsTrigger value='users' className='text-xs px-3 gap-1.5'>
-                  <UserCheck className='size-3.5' />
-                  <span>{t('Client Dedicated Perspective', '客户专属透视')}</span>
-                </TabsTrigger>
-              </TabsList>
-            </div>
-
-            {isLoadingChannels ? (
-              <div className='flex flex-col items-center justify-center py-20 text-xs text-muted-foreground'>
-                <Loader2 className='size-8 animate-spin text-primary opacity-80 mb-2' />
-                <span>{t('Loading channel and routing data...', '正在加载渠道与分组数据...')}</span>
-              </div>
-            ) : (
-              <>
-                <TabsContent value='sources' className='mt-3 space-y-4'>
-                  <UpstreamSourcesView
-                    allGroups={allGroups}
-                    onNavigateToChannelsWithFilter={(filterText) => {
-                      navigate({
-                        to: '/channels',
-                        search: {
-                          filter: filterText,
-                        },
-                      })
-                    }}
-                  />
-                </TabsContent>
-
-                <TabsContent value='channels' className='mt-3 space-y-4'>
-                  <ExclusiveChannelsTable
-                    channels={enrichedChannels}
-                    allGroups={allGroups}
-                    userMap={userMap}
-                    incomeMap={todayIncomeData?.incomes}
-                    channelGroupIncomes={todayIncomeData?.channel_group_incomes}
-                    onOpenEditDialog={handleOpenEdit}
-                    onNavigateToChannelConfig={handleNavigateToChannelConfig}
-                    highlightChannelId={Number.isFinite(targetChannelId) ? targetChannelId : null}
-                  />
-                </TabsContent>
-
-                <TabsContent value='users' className='mt-3 space-y-4'>
-                  <UserExclusiveView
-                    channels={enrichedChannels}
-                    userMap={userMap}
-                    onOpenEditDialog={handleOpenEdit}
-                    onNavigateToChannelConfig={handleNavigateToChannelConfig}
-                  />
-                </TabsContent>
-              </>
-            )}
-          </Tabs>
         </div>
       </SectionPageLayout.Content>
-
-      {/* 快捷配置弹窗 */}
-      <QuickExclusiveDialog
-        channel={editingChannel}
-        allGroups={allGroups}
-        open={dialogOpen}
-        onOpenChange={setDialogOpen}
-        onNavigateToChannelConfig={handleNavigateToChannelConfig}
-      />
     </SectionPageLayout>
   )
 }

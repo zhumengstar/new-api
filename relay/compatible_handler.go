@@ -41,7 +41,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 
 	err = helper.ModelMappedHelper(c, info, request)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+		return types.NewError(err, types.ErrorCodeChannelModelMappedError)
 	}
 	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
 		return newConvertRequestFailedError(c, info, err)
@@ -195,6 +195,23 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
 
+	settleCompatibleResponse := func(targetResp *http.Response) *types.NewAPIError {
+		usage, resErr := adaptor.DoResponse(c, targetResp, info)
+		if resErr != nil {
+			service.ResetStatusCode(resErr, statusCodeMappingStr)
+			service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
+			return resErr
+		}
+		containAudioTokens := usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
+		containsAudioRatios := ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
+		if containAudioTokens && containsAudioRatios {
+			service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), "")
+		} else {
+			service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+		}
+		return nil
+	}
+
 	if resp != nil {
 		httpResp = resp.(*http.Response)
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
@@ -202,6 +219,29 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			newApiErr := service.RelayErrorHandler(c.Request.Context(), httpResp, false)
 			// reset status code 重置状态码
 			service.ResetStatusCode(newApiErr, statusCodeMappingStr)
+
+			retryInPlace := func(payload []byte, okLog string, updatePruned bool) (bool, *types.NewAPIError) {
+				if updatePruned {
+					_ = relaycommon.UpdatePrunedRequestBody(c, info)
+				}
+				newBody, closer, bErr := relaycommon.NewOutboundJSONBody(payload)
+				if bErr != nil {
+					return false, nil
+				}
+				defer closer.Close()
+				retryResp, rErr := adaptor.DoRequest(c, info, newBody)
+				if rErr != nil || retryResp == nil {
+					return false, nil
+				}
+				retryHttpResp := retryResp.(*http.Response)
+				if retryHttpResp.StatusCode == http.StatusOK {
+					logger.LogInfo(c, okLog)
+					return true, settleCompatibleResponse(retryHttpResp)
+				}
+				newApiErr = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
+				service.ResetStatusCode(newApiErr, statusCodeMappingStr)
+				return false, nil
+			}
 
 			// 只要出现 Token 超限报错，则就进行智能裁剪重试请求（通用自愈，覆盖 OpenAI、Gemini、Claude、DeepSeek 等所有模型）！
 			if !c.GetBool("universal_token_limit_retried") {
@@ -229,8 +269,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 						if targetReq == nil {
 							targetReq = request
 						}
-						newJsonData, mErr := common.Marshal(targetReq)
-						if mErr == nil {
+						if newJsonData, mErr := common.Marshal(targetReq); mErr == nil {
 							newJsonData, _ = relaycommon.RemoveDisabledFields(newJsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
 							if len(info.ParamOverride) > 0 {
 								newJsonData, _ = relaycommon.ApplyParamOverrideWithRelayInfo(newJsonData, info)
@@ -238,33 +277,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 							if repaired, repErr := relaycommon.EnsureClaudeToolIDs(newJsonData); repErr == nil && len(repaired) > 0 {
 								newJsonData = repaired
 							}
-							_ = relaycommon.UpdatePrunedRequestBody(c, info)
-							newBody, closer, bErr := relaycommon.NewOutboundJSONBody(newJsonData)
-							if bErr == nil {
-								defer closer.Close()
-								retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-								if rErr == nil && retryResp != nil {
-									retryHttpResp := retryResp.(*http.Response)
-									if retryHttpResp.StatusCode == http.StatusOK {
-										logger.LogInfo(c, "Token 超限就地通用滑动裁剪重试成功，已拿到上游 200 OK 响应")
-										usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-										if resErr != nil {
-											service.ResetStatusCode(resErr, statusCodeMappingStr)
-											service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-											return resErr
-										}
-										var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-										var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-										if containAudioTokens && containsAudioRatios {
-											service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), "")
-										} else {
-											service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-										}
-										return nil
-									}
-									newApiErr = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-									service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-								}
+							if done, doneErr := retryInPlace(newJsonData, "Token 超限就地通用滑动裁剪重试成功，已拿到上游 200 OK 响应", true); done {
+								return doneErr
 							}
 						}
 					}
@@ -292,8 +306,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 					if targetReq == nil {
 						targetReq = request
 					}
-					newJsonData, mErr := common.Marshal(targetReq)
-					if mErr == nil {
+					if newJsonData, mErr := common.Marshal(targetReq); mErr == nil {
 						newJsonData, _ = relaycommon.RemoveDisabledFields(newJsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
 						if len(info.ParamOverride) > 0 {
 							newJsonData, _ = relaycommon.ApplyParamOverrideWithRelayInfo(newJsonData, info)
@@ -301,33 +314,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 						if repaired, repErr := relaycommon.EnsureClaudeToolIDs(newJsonData); repErr == nil && len(repaired) > 0 {
 							newJsonData = repaired
 						}
-						_ = relaycommon.UpdatePrunedRequestBody(c, info)
-						newBody, closer, bErr := relaycommon.NewOutboundJSONBody(newJsonData)
-						if bErr == nil {
-							defer closer.Close()
-							retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-							if rErr == nil && retryResp != nil {
-								retryHttpResp := retryResp.(*http.Response)
-								if retryHttpResp.StatusCode == http.StatusOK {
-									logger.LogInfo(c, "图片尺寸超限就地缩放重试成功，已拿到上游 200 OK 响应")
-									usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-									if resErr != nil {
-										service.ResetStatusCode(resErr, statusCodeMappingStr)
-										service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-										return resErr
-									}
-									var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-									var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-									if containAudioTokens && containsAudioRatios {
-										service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), "")
-									} else {
-										service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-									}
-									return nil
-								}
-								newApiErr = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-								service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-							}
+						if done, doneErr := retryInPlace(newJsonData, "图片尺寸超限就地缩放重试成功，已拿到上游 200 OK 响应", true); done {
+							return doneErr
 						}
 					}
 				}
@@ -360,33 +348,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				}
 				if repOk {
 					logger.LogWarn(c, fmt.Sprintf("收到上游缺少工具ID或格式报错 (%s)，已自动深度自愈并立即重试...", newApiErr.Error()))
-					_ = relaycommon.UpdatePrunedRequestBody(c, info)
-					newBody, closer, bErr := relaycommon.NewOutboundJSONBody(repaired)
-					if bErr == nil {
-						defer closer.Close()
-						retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-						if rErr == nil && retryResp != nil {
-							retryHttpResp := retryResp.(*http.Response)
-							if retryHttpResp.StatusCode == http.StatusOK {
-								logger.LogInfo(c, "缺少工具ID就地自愈重试成功，已拿到上游 200 OK 响应")
-								usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-								if resErr != nil {
-									service.ResetStatusCode(resErr, statusCodeMappingStr)
-									service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-									return resErr
-								}
-								var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-								var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-								if containAudioTokens && containsAudioRatios {
-									service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), "")
-								} else {
-									service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-								}
-								return nil
-							}
-							newApiErr = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-							service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-						}
+					if done, doneErr := retryInPlace(repaired, "缺少工具ID就地自愈重试成功，已拿到上游 200 OK 响应", true); done {
+						return doneErr
 					}
 				}
 			}
@@ -404,33 +367,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				}
 				if repaired, repOk := relaycommon.StripTrailingAssistantFromRawJSON(rawBytes); repOk {
 					logger.LogWarn(c, fmt.Sprintf("收到上游不支持 assistant prefill 报错 (%s)，已自动剥离末尾 assistant 消息并立即重试...", newApiErr.Error()))
-					_ = relaycommon.UpdatePrunedRequestBody(c, info)
-					newBody, closer, bErr := relaycommon.NewOutboundJSONBody(repaired)
-					if bErr == nil {
-						defer closer.Close()
-						retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-						if rErr == nil && retryResp != nil {
-							retryHttpResp := retryResp.(*http.Response)
-							if retryHttpResp.StatusCode == http.StatusOK {
-								logger.LogInfo(c, "剔除尾部 assistant 就地自愈重试成功，已拿到上游 200 OK 响应")
-								usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-								if resErr != nil {
-									service.ResetStatusCode(resErr, statusCodeMappingStr)
-									service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-									return resErr
-								}
-								var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-								var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-								if containAudioTokens && containsAudioRatios {
-									service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), "")
-								} else {
-									service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-								}
-								return nil
-							}
-							newApiErr = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-							service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-						}
+					if done, doneErr := retryInPlace(repaired, "剔除尾部 assistant 就地自愈重试成功，已拿到上游 200 OK 响应", true); done {
+						return doneErr
 					}
 				}
 			}
@@ -447,32 +385,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				}
 				if healedBytes, ruleID, healedOk := relaycommon.TryAISelfHealRequest(c, info, rawBytes, newApiErr.Error()); healedOk {
 					logger.LogWarn(c, fmt.Sprintf("触发 OpenAI/通用 AI 动态脚本自愈 (rule=%s, err=%s)，正在立即重试请求...", ruleID, newApiErr.Error()))
-					newBody, closer, bErr := relaycommon.NewOutboundJSONBody(healedBytes)
-					if bErr == nil {
-						defer closer.Close()
-						retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-						if rErr == nil && retryResp != nil {
-							retryHttpResp := retryResp.(*http.Response)
-							if retryHttpResp.StatusCode == http.StatusOK {
-								logger.LogInfo(c, fmt.Sprintf("OpenAI/通用 AI 动态脚本自愈重试成功 (rule=%s)，已拿到上游 200 OK 响应", ruleID))
-								usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-								if resErr != nil {
-									service.ResetStatusCode(resErr, statusCodeMappingStr)
-									service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-									return resErr
-								}
-								var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-								var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-								if containAudioTokens && containsAudioRatios {
-									service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), "")
-								} else {
-									service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-								}
-								return nil
-							}
-							newApiErr = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-							service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-						}
+					if done, doneErr := retryInPlace(healedBytes, fmt.Sprintf("OpenAI/通用 AI 动态脚本自愈重试成功 (rule=%s)，已拿到上游 200 OK 响应", ruleID), false); done {
+						return doneErr
 					}
 				}
 			}
@@ -486,21 +400,5 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		return unavailErr
 	}
 
-	usage, newApiErr := adaptor.DoResponse(c, httpResp, info)
-	if newApiErr != nil {
-		// reset status code 重置状态码
-		service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-		service.SettleInterruptedRequestIfNeeded(c, info, usage, newApiErr)
-		return newApiErr
-	}
-
-	var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
-	var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-	if containAudioTokens && containsAudioRatios {
-		service.PostAudioConsumeQuota(c, info, usage.(*dto.Usage), "")
-	} else {
-		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-	}
-	return nil
+	return settleCompatibleResponse(httpResp)
 }

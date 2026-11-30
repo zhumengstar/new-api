@@ -49,4 +49,9 @@ func TestChannelBalanceExhaustionRetryAndMasking(t *testing.T) {
 	require.False(t, shouldRetry(ctx, userQuotaErr, 1))
 	require.False(t, service.IsFastCircuitError(userQuotaErr))
 	require.Equal(t, "用户额度不足, 剩余额度: 0", userQuotaErr.ToOpenAIError().Message)
+
+	// 4. Upstream rate limit and vendor error MUST be masked with default clean message
+	rateLimitErr := types.NewOpenAIError(errors.New("您已达到总请求数限制：1分钟内最多请求30次，包括失败次数，请检查您的请求是否正确 (request id: 202611120749398942939098268d9d6NQjGxXkp)"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable)
+	require.Equal(t, "The service is temporarily unavailable. Please try again shortly. (request id: 202611120749398942939098268d9d6NQjGxXkp)", rateLimitErr.ToOpenAIError().Message)
+	require.Equal(t, "The service is temporarily unavailable. Please try again shortly. (request id: 202611120749398942939098268d9d6NQjGxXkp)", rateLimitErr.ToClaudeError().Message)
 }

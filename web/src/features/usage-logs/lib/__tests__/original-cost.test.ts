@@ -138,7 +138,7 @@ describe('original-cost logic', () => {
     expect(result.originalQuota).toBe(250000)
   })
 
-  it('handles regular ratio-discounted logs using fallback quota / ratio', () => {
+  it('handles regular ratio-discounted logs using fallback quota / ratio when model not in pricing', () => {
     const log: UsageLog = {
       id: 2,
       user_id: 1,
@@ -147,7 +147,7 @@ describe('original-cost logic', () => {
       content: '',
       username: 'test',
       token_name: 'test',
-      model_name: 'gemini-2.5-flash',
+      model_name: 'unknown-model-without-price',
       quota: 1135,
       prompt_tokens: 45151,
       completion_tokens: 257,
@@ -160,7 +160,7 @@ describe('original-cost logic', () => {
 
     const result = computeOriginalCostResult(log, other, mockPricingModels)
     expect(result.isCalculatedFromModel).toBe(false)
-    // 1135 / 0.16 = 7093.75 -> 7093.75
+    // 1135 / 0.16 = 7093.75 -> 7094
     expect(Math.round(result.originalQuota)).toBe(7094)
   })
 
@@ -182,5 +182,50 @@ describe('original-cost logic', () => {
     }
     const result = computeOriginalCostResult(errorLog, null, mockPricingModels)
     expect(result.originalQuota).toBe(0)
+  })
+
+  it('deducts cacheReadTokens from promptTokens for Gemini/OpenAI models to prevent double-charging', () => {
+    // 37,986 prompt tokens with 32,654 cache read
+    // normal prompt: 37,986 - 32,654 = 5,332
+    // gemini-3.8-flash pricing: p * 0.75 + c * 3.75 + cr * 0.075
+    // normal: 5,332 * 0.75 = 3999
+    // cache: 32,654 * 0.075 = 2449.05
+    // completion: 767 * 3.75 = 2876.25
+    // total = 9324.3 / 1,000,000 = $0.0093243 -> 4662 quota
+    const geminiModel: PricingModel = {
+      id: 4,
+      model_name: 'gemini-3.8-flash',
+      quota_type: 0,
+      model_ratio: 0.375,
+      completion_ratio: 5,
+      cache_ratio: 0.1,
+      billing_mode: 'tiered_expr',
+      billing_expr: 'tier("base", p * 0.75 + c * 3.75 + cr * 0.075)',
+      enable_groups: ['Gemini组'],
+    }
+    const log: UsageLog = {
+      id: 45127000,
+      user_id: 1,
+      created_at: 1794208440,
+      type: 2,
+      content: '',
+      username: 'seabandit888',
+      token_name: '反重力',
+      model_name: 'gemini-3.7-flash',
+      quota: 606,
+      prompt_tokens: 37986,
+      completion_tokens: 767,
+      channel: 528,
+      other: '',
+    }
+    const other: LogOtherData = {
+      is_model_mapped: true,
+      upstream_model_name: 'gemini-3.8-flash',
+      cache_tokens: 32654,
+      matched_tier: 'base',
+    }
+
+    const quota = calculateTokensCostQuota(log, other, geminiModel)
+    expect(quota).toBe(4662)
   })
 })

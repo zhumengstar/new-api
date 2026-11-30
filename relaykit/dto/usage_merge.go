@@ -276,7 +276,7 @@ func mergeGeminiTokenDetails(current []GeminiPromptTokensDetails, incoming []Gem
 		}
 		key := normalizeGeminiModality(detail.Modality)
 		if index, ok := indexes[key]; ok {
-			merged[index].TokenCount += detail.TokenCount
+			merged[index].TokenCount = detail.TokenCount
 			continue
 		}
 		indexes[key] = len(merged)

@@ -131,11 +131,11 @@ func parseRequestModelName(name string, opts *convmeta.Options) (parsedModelModi
 	if opts.ShouldPreserveThinkingSuffix(parsed.base) {
 		return parsed, nil
 	}
-	legacyBase, legacyIntent, legacyFound, err := parseHostModelSuffix(parsed.base, opts)
+	_, legacyIntent, legacyFound, err := parseHostModelSuffix(parsed.base, opts)
 	if err != nil {
 		return parsedModelModifiers{}, err
 	}
-	parsed.base = legacyBase
+	// 严禁在代码中将带后缀的原生模型名重写为其他基础模型名（仅提取思考意图参数）
 	if legacyFound && !parsed.hasThinking {
 		parsed.intent = legacyIntent
 		parsed.hasThinking = true

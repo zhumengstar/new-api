@@ -80,8 +80,6 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		return nil, errors.New("request is nil")
 	}
 	if strings.HasSuffix(info.UpstreamModelName, "-search") {
-		info.UpstreamModelName = strings.TrimSuffix(info.UpstreamModelName, "-search")
-		request.Model = info.UpstreamModelName
 		if len(request.WebSearch) == 0 {
 			toMap := request.ToMap()
 			toMap["web_search"] = map[string]any{

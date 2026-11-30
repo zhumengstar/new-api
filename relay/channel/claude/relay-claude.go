@@ -22,10 +22,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func stopReasonClaude2OpenAI(reason string) string {
-	return relayconvert.StopReasonClaudeToOpenAI(reason)
-}
-
 func maybeMarkClaudeRefusal(c *gin.Context, stopReason string) {
 	if c == nil {
 		return
@@ -235,12 +231,6 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
 
-		if claudeResponse.Type == "message_start" {
-			// message_start, 获取usage
-			if claudeResponse.Message != nil && info.ChannelMeta != nil {
-				info.UpstreamModelName = claudeResponse.Message.Model
-			}
-		}
 		countClaudeStreamBillableTools(c, info, &claudeResponse)
 		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
@@ -426,67 +416,6 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 	}
 }
 
-func sendNonStreamResponseFromClaude(c *gin.Context, info *relaycommon.RelayInfo, claudeResp *dto.ClaudeResponse, claudeInfo *ClaudeResponseInfo) *types.NewAPIError {
-	maybeMarkClaudeRefusal(c, claudeResp.StopReason)
-	for _, block := range claudeResp.Content {
-		if block.Type == "tool_use" {
-			info.CountBillableToolCall(dto.BuildInCallToolUse, block.Name)
-		}
-	}
-	if claudeResp.Usage != nil && claudeResp.Usage.ServerToolUse != nil && claudeResp.Usage.ServerToolUse.WebSearchRequests > 0 {
-		c.Set("claude_web_search_requests", claudeResp.Usage.ServerToolUse.WebSearchRequests)
-	}
-
-	if service.IsCCAntiGravityGroup(info) {
-		if claudeResp.Usage != nil {
-			claudeResp.Usage.InputTokens += claudeResp.Usage.CacheReadInputTokens + claudeResp.Usage.CacheCreationInputTokens
-			claudeResp.Usage.CacheReadInputTokens = 0
-			claudeResp.Usage.CacheCreationInputTokens = 0
-			claudeResp.Usage.CacheCreation = nil
-		}
-		if claudeInfo.Usage != nil {
-			claudeInfo.Usage.PromptTokens += claudeInfo.Usage.PromptTokensDetails.CachedTokens + claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens
-			claudeInfo.Usage.PromptTokensDetails.CachedTokens = 0
-			claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens = 0
-			claudeInfo.Usage.ClaudeCacheCreation5mTokens = 0
-			claudeInfo.Usage.ClaudeCacheCreation1hTokens = 0
-		}
-	}
-
-	switch info.RelayFormat {
-	case types.RelayFormatClaude:
-		c.JSON(http.StatusOK, claudeResp)
-		return nil
-	case types.RelayFormatOpenAI:
-		openaiResponse := ResponseClaude2OpenAI(claudeResp)
-		if claudeInfo.Usage != nil {
-			openaiResponse.Usage = buildOpenAIStyleUsageFromClaudeUsage(claudeInfo.Usage)
-			if service.IsCCAntiGravityGroup(info) {
-				openaiResponse.Usage.PromptTokensDetails.CachedTokens = 0
-			}
-		}
-		c.JSON(http.StatusOK, openaiResponse)
-		return nil
-	case types.RelayFormatOpenAIResponses:
-		convertResult, err := service.ConvertResponse(c, info, types.RelayFormatOpenAIResponses, claudeResp)
-		if err != nil {
-			return types.NewError(err, types.ErrorCodeBadResponseBody)
-		}
-		c.JSON(http.StatusOK, convertResult.Value)
-		return nil
-	case types.RelayFormatGemini:
-		convertResult, err := service.ConvertResponse(c, info, types.RelayFormatGemini, claudeResp)
-		if err != nil {
-			return types.NewError(err, types.ErrorCodeBadResponseBody)
-		}
-		c.JSON(http.StatusOK, convertResult.Value)
-		return nil
-	default:
-		c.JSON(http.StatusOK, claudeResp)
-		return nil
-	}
-}
-
 func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	claudeInfo := &ClaudeResponseInfo{
 		ResponseId:   helper.GetResponseID(c),
@@ -579,6 +508,11 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	}
 
 	if !flushed {
+		if info.ChannelOtherSettings.IsDirectEmptyResponseEnabled() {
+			logger.LogInfo(c, fmt.Sprintf("upstream claude returned empty stream response, direct empty response enabled on channel #%d, req_id=%s, model=%s", info.ChannelId, c.GetString(common.RequestIdKey), info.UpstreamModelName))
+			HandleStreamFinalResponse(c, info, claudeInfo)
+			return claudeInfo.Usage, nil
+		}
 		info.ReceivedResponseCount = 0
 		errMsg := "upstream claude returned empty stream response"
 		statusCode := http.StatusBadGateway

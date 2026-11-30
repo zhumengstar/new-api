@@ -604,3 +604,81 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "已有模型更新任务正在运行或等待中")
 }
+
+func TestFetchModelsStandardChannelEditPreviewUsesNewKeyAndNewBaseURL(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	receivedHeaders := make(chan http.Header, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHeaders <- r.Header.Clone()
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-3-7-sonnet"}]}`))
+	}))
+	defer server.Close()
+
+	// 1. 创建原渠道，原 Key 为 saved-secret-key，BaseURL 为 http://dummy
+	dummyURL := "http://dummy-upstream.invalid"
+	savedChannel := &model.Channel{
+		Type:    constant.ChannelTypeOpenAI,
+		Name:    "saved-channel",
+		Key:     "saved-secret-key",
+		BaseURL: &dummyURL,
+	}
+	require.NoError(t, db.Create(savedChannel).Error)
+
+	// 2. 测试编辑模式：传入新的 server.URL 和新的 Key
+	newKey := "new-custom-secret-key"
+	baseURL := server.URL
+	req := fetchModelsRequest{
+		ChannelID: savedChannel.Id,
+		Type:      constant.ChannelTypeOpenAI,
+		BaseURL:   &baseURL,
+		Key:       newKey,
+	}
+	body, err := common.Marshal(req)
+	require.NoError(t, err)
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	FetchModels(ctx)
+
+	var response struct {
+		Success bool     `json:"success"`
+		Message string   `json:"message"`
+		Data    []string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success, response.Message)
+	require.Equal(t, []string{"claude-3-7-sonnet"}, response.Data)
+
+	headers := <-receivedHeaders
+	require.Equal(t, "Bearer new-custom-secret-key", headers.Get("Authorization"))
+
+	// 3. 测试编辑模式：Key 留空，自动复用 saved-secret-key，但使用新 BaseURL
+	reqEmptyKey := fetchModelsRequest{
+		ChannelID: savedChannel.Id,
+		Type:      constant.ChannelTypeOpenAI,
+		BaseURL:   &baseURL,
+		Key:       "",
+	}
+	bodyEmptyKey, err := common.Marshal(reqEmptyKey)
+	require.NoError(t, err)
+
+	recorder2 := httptest.NewRecorder()
+	ctx2, _ := gin.CreateTestContext(recorder2)
+	ctx2.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(bodyEmptyKey))
+	ctx2.Request.Header.Set("Content-Type", "application/json")
+	FetchModels(ctx2)
+
+	var response2 struct {
+		Success bool     `json:"success"`
+		Message string   `json:"message"`
+		Data    []string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder2.Body.Bytes(), &response2))
+	require.True(t, response2.Success, response2.Message)
+
+	headers2 := <-receivedHeaders
+	require.Equal(t, "Bearer saved-secret-key", headers2.Get("Authorization"))
+}
+

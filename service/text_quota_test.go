@@ -1639,6 +1639,49 @@ func TestPostTextConsumeQuota_CCAntiGravityGroup(t *testing.T) {
 		assert.Equal(t, `tier("standard", p * 3 + c * 15)`, cleaned)
 	})
 
+	t.Run("cc opus4.6按量 renamed group also strips all cache and merges prompt tokens", func(t *testing.T) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		relayInfo := &relaycommon.RelayInfo{
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelId: 1,
+			},
+			OriginModelName: "claude-opus-4-6",
+			StartTime:       time.Now().Add(-2 * time.Second),
+			UsingGroup:      "cc opus4.6按量",
+			TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+				BillingMode: "tiered_expr",
+				ExprString:  `tier("base", p * 5 + c * 25 + cr * 5 + cc * 6.25 + cc1h * 10)`,
+				GroupRatio:  0.3,
+			},
+		}
+		relayInfo.PriceData.GroupRatioInfo.GroupRatio = 0.3
+		relayInfo.PriceData.ModelRatio = 1.0
+		relayInfo.PriceData.CompletionRatio = 1.0
+
+		usage := &dto.Usage{
+			PromptTokens:     444,
+			CompletionTokens: 702,
+			TotalTokens:      1146,
+			UsageSemantic:    "anthropic",
+			PromptTokensDetails: dto.InputTokenDetails{
+				CachedTokens:         0,
+				CachedCreationTokens: 30586,
+			},
+		}
+
+		var extraContent []string
+		PostTextConsumeQuota(ctx, relayInfo, usage, extraContent)
+
+		summary := calculateTextQuotaSummary(ctx, relayInfo, usage)
+		assert.Equal(t, 444+30586, summary.PromptTokens)
+		assert.Equal(t, 702, summary.CompletionTokens)
+		assert.Equal(t, 0, summary.CacheTokens)
+		assert.Equal(t, 0, summary.CacheCreationTokens)
+
+		cleaned := cleanExprForNoCache(relayInfo.TieredBillingSnapshot.ExprString)
+		assert.Equal(t, `tier("base", p * 5 + c * 25)`, cleaned)
+	})
+
 	t.Run("non-cc group preserves cache tokens and ratios", func(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		relayInfo := &relaycommon.RelayInfo{

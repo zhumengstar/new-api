@@ -149,22 +149,31 @@ func NewChannelSortOptions(sortBy string, sortOrder string, idSort bool, groupOr
 }
 
 func (options ChannelSortOptions) Apply(query *gorm.DB) *gorm.DB {
-	if (options.SortBy == "" || options.SortBy == "group") && len(options.GroupOrder) > 0 {
-		orderedGroups := options.GroupOrder
-		if options.SortBy == "group" && options.SortOrder == "asc" {
-			orderedGroups = make([]string, len(options.GroupOrder))
-			for i, g := range options.GroupOrder {
-				orderedGroups[len(options.GroupOrder)-1-i] = g
+	orderedGroups := options.GroupOrder
+	if (options.SortBy == "" || options.SortBy == "group") && len(orderedGroups) == 0 {
+		// 如果未指定 group_order，默认获取按照当天消费金额降序（收入最高在前）排好的分组列表
+		if rankedGroups, _, err := GetChannelGroupsWithQuotas(); err == nil && len(rankedGroups) > 0 {
+			orderedGroups = rankedGroups
+		}
+	}
+
+	if (options.SortBy == "" || options.SortBy == "group") && len(orderedGroups) > 0 {
+		finalGroups := orderedGroups
+		// 只有在用户显式在界面点击按分组降序 (desc) 时才反转分组排序，升序 (asc) 及默认排序始终保持金额收入最高的分组在最前
+		if options.SortBy == "group" && options.SortOrder == "desc" {
+			finalGroups = make([]string, len(orderedGroups))
+			for i, g := range orderedGroups {
+				finalGroups[len(orderedGroups)-1-i] = g
 			}
 		}
 		caseSQL := "CASE"
-		args := make([]any, 0, len(orderedGroups)*5+1)
-		for index, group := range orderedGroups {
+		args := make([]any, 0, len(finalGroups)*5+1)
+		for index, group := range finalGroups {
 			caseSQL += " WHEN " + commonGroupCol + " = ? OR " + commonGroupCol + " LIKE ? OR " + commonGroupCol + " LIKE ? OR " + commonGroupCol + " LIKE ? THEN CAST(? AS INTEGER)"
 			args = append(args, group, group+",%", "%,"+group, "%,"+group+",%", index)
 		}
 		caseSQL += " ELSE CAST(? AS INTEGER) END, priority DESC, weight DESC, id"
-		args = append(args, len(orderedGroups))
+		args = append(args, len(finalGroups))
 		// Keep the complete ordering expression in one clause. GORM prepends
 		// columns from subsequent Order calls, which would make priority sort
 		// before the group rank and split groups apart.
@@ -220,9 +229,21 @@ func (options ChannelSortOptions) Apply(query *gorm.DB) *gorm.DB {
 			Desc:   true,
 		})
 	}
-	return query.Order(clause.OrderByColumn{
+	// 默认先按分组排序，同分组内再按优先级从高到低、权重从高到低合理排序
+	query = query.Order(clause.OrderByColumn{
+		Column: clause.Column{Name: commonGroupCol, Raw: true},
+		Desc:   false,
+	})
+	query = query.Order(clause.OrderByColumn{
 		Column: clause.Column{Name: "priority"},
 		Desc:   true,
+	})
+	query = query.Order(clause.OrderByColumn{
+		Column: clause.Column{Name: "weight"},
+		Desc:   true,
+	})
+	return query.Order(clause.OrderByColumn{
+		Column: clause.Column{Name: "id"},
 	})
 }
 
@@ -444,6 +465,43 @@ func (channel *Channel) GetModels() []string {
 	return strings.Split(strings.Trim(channel.Models, ","), ",")
 }
 
+// GetRoutableModels 返回该渠道可用于路由调度的完整模型列表：
+// 包含 channel.Models 中的直接声明模型，以及 channel.ModelMapping 中目标模型已在该渠道 Models 列表内的源模型别名。
+func (channel *Channel) GetRoutableModels() []string {
+	baseModels := channel.GetModels()
+	seen := make(map[string]bool, len(baseModels))
+	res := make([]string, 0, len(baseModels))
+	for _, m := range baseModels {
+		m = strings.TrimSpace(m)
+		if m != "" && !seen[m] {
+			seen[m] = true
+			res = append(res, m)
+		}
+	}
+	mappingJSON := strings.TrimSpace(channel.GetModelMapping())
+	if mappingJSON != "" && mappingJSON != "{}" {
+		modelMap := make(map[string]string)
+		if err := common.UnmarshalJsonStr(mappingJSON, &modelMap); err == nil && len(modelMap) > 0 {
+			for src, dst := range modelMap {
+				src = strings.TrimSpace(src)
+				dst = strings.TrimSpace(dst)
+				if src == "" || dst == "" || seen[src] {
+					continue
+				}
+				tail, cyclic := followChannelModelMapping(modelMap, src)
+				if cyclic || tail == "" {
+					continue
+				}
+				if len(seen) == 0 || seen[tail] || seen[dst] {
+					seen[src] = true
+					res = append(res, src)
+				}
+			}
+		}
+	}
+	return res
+}
+
 func (channel *Channel) GetGroups() []string {
 	if channel.Group == "" {
 		return []string{}
@@ -505,7 +563,7 @@ func GetChannelGroups() ([]string, error) {
 
 func GetGroupModelsMap() (map[string][]string, error) {
 	var channels []Channel
-	if err := DB.Model(&Channel{}).Where("status = ?", common.ChannelStatusEnabled).Select(commonGroupCol, "models").Find(&channels).Error; err != nil {
+	if err := DB.Model(&Channel{}).Where("status = ?", common.ChannelStatusEnabled).Select(commonGroupCol, "models", "model_mapping").Find(&channels).Error; err != nil {
 		return nil, err
 	}
 
@@ -518,7 +576,7 @@ func GetGroupModelsMap() (map[string][]string, error) {
 			if _, ok := groupModels[group]; !ok {
 				groupModels[group] = make(map[string]struct{})
 			}
-			for _, m := range strings.Split(channels[i].Models, ",") {
+			for _, m := range channels[i].GetRoutableModels() {
 				m = strings.TrimSpace(m)
 				if m != "" {
 					groupModels[group][m] = struct{}{}
@@ -758,6 +816,170 @@ func ApplyChannelGroupPriorityOrderWithStep(ctx context.Context, groups []string
 	return updated, err
 }
 
+// SortChannelsPriorityByRatio 按照同组内渠道的实际成本倍率重排优先级：
+// 低倍率优先级数值最大（优先调度，0成本/自有渠道排在最前）；
+// 高倍率优先级数值递减。同倍率档位优先级相同，不同档位递减10点。
+// 重排后写入 channels.priority 和 abilities.priority，并刷新 ChannelCache。
+func SortChannelsPriorityByRatio(targetGroup string) (int, error) {
+	var sources []UpstreamSource
+	_ = DB.Find(&sources).Error
+
+	cleanURL := func(url string) string {
+		url = strings.ToLower(strings.TrimSpace(url))
+		url = strings.TrimPrefix(url, "http://")
+		url = strings.TrimPrefix(url, "https://")
+		return strings.TrimRight(url, "/")
+	}
+
+	sourceMap := make(map[string]map[string]float64)
+	sourceDefaultMap := make(map[string]float64)
+	for _, s := range sources {
+		cURL := cleanURL(s.BaseURL)
+		if cURL == "" {
+			continue
+		}
+		if s.GroupCostRatiosJSON != "" {
+			var gr map[string]float64
+			if err := json.Unmarshal([]byte(s.GroupCostRatiosJSON), &gr); err == nil {
+				sourceMap[cURL] = gr
+			}
+		}
+		if s.DefaultCostRatio > 0 {
+			sourceDefaultMap[cURL] = s.DefaultCostRatio
+		}
+	}
+
+	var groups []string
+	if strings.TrimSpace(targetGroup) != "" {
+		groups = []string{strings.TrimSpace(targetGroup)}
+	} else {
+		distinctGroups, err := GetChannelGroups()
+		if err != nil {
+			return 0, err
+		}
+		groups = distinctGroups
+	}
+
+	totalUpdated := 0
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		for _, grp := range groups {
+			grp = strings.TrimSpace(grp)
+			if grp == "" {
+				continue
+			}
+			var channels []Channel
+			query := ApplyChannelGroupFilter(tx.Model(&Channel{}), grp)
+			if err := query.Find(&channels).Error; err != nil {
+				return err
+			}
+			if len(channels) == 0 {
+				continue
+			}
+
+			type channelWithRatio struct {
+				channel *Channel
+				ratio   float64
+				oldPrio int64
+			}
+
+			getEffectiveRatio := func(c *Channel) float64 {
+				if c.ChannelRatio != nil && *c.ChannelRatio >= 0 {
+					return *c.ChannelRatio
+				}
+				nameOrURL := ""
+				if c.BaseURL != nil && strings.TrimSpace(*c.BaseURL) != "" {
+					nameOrURL = *c.BaseURL
+				} else {
+					nameOrURL = c.Name
+				}
+				if strings.Contains(nameOrURL, "147.124.216.251") ||
+					strings.Contains(nameOrURL, "127.0.0.1") ||
+					strings.Contains(nameOrURL, "localhost") {
+					return 0.0
+				}
+				cURL := cleanURL(nameOrURL)
+				if grMap, ok := sourceMap[cURL]; ok {
+					if r, exists := grMap[grp]; exists && r >= 0 {
+						return r
+					}
+				}
+				if defR, ok := sourceDefaultMap[cURL]; ok && defR >= 0 {
+					return defR
+				}
+				return 1.0
+			}
+
+			items := make([]channelWithRatio, 0, len(channels))
+			maxOldPrio := int64(300)
+			for i := range channels {
+				c := &channels[i]
+				prio := int64(0)
+				if c.Priority != nil {
+					prio = *c.Priority
+				}
+				if prio > maxOldPrio {
+					maxOldPrio = prio
+				}
+				items = append(items, channelWithRatio{
+					channel: c,
+					ratio:   getEffectiveRatio(c),
+					oldPrio: prio,
+				})
+			}
+
+			// 排序：倍率由小到大（低倍率排前）；若倍率相同，原优先级高的排前；若仍相同按 ID 升序
+			sort.Slice(items, func(i, j int) bool {
+				if items[i].ratio != items[j].ratio {
+					return items[i].ratio < items[j].ratio
+				}
+				if items[i].oldPrio != items[j].oldPrio {
+					return items[i].oldPrio > items[j].oldPrio
+				}
+				return items[i].channel.Id < items[j].channel.Id
+			})
+
+			// 提取所有不同的倍率档位并升序
+			uniqueRatios := make([]float64, 0)
+			ratioSeen := make(map[float64]bool)
+			for _, item := range items {
+				if !ratioSeen[item.ratio] {
+					ratioSeen[item.ratio] = true
+					uniqueRatios = append(uniqueRatios, item.ratio)
+				}
+			}
+			sort.Float64s(uniqueRatios)
+
+			// 档位分配：低倍率优先级最大（最高档为 maxOldPrio，随后每档递减10点）
+			prioByRatio := make(map[float64]int64)
+			currP := maxOldPrio
+			for _, r := range uniqueRatios {
+				prioByRatio[r] = currP
+				currP -= 10
+				if currP < 10 {
+					currP = 10
+				}
+			}
+
+			for _, item := range items {
+				newPrio := prioByRatio[item.ratio]
+				if err := tx.Model(&Channel{}).Where("id = ?", item.channel.Id).Update("priority", newPrio).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&Ability{}).Where("channel_id = ?", item.channel.Id).Update("priority", newPrio).Error; err != nil {
+					return err
+				}
+				totalUpdated++
+			}
+		}
+		return nil
+	})
+
+	if err == nil {
+		InitChannelCache()
+	}
+	return totalUpdated, err
+}
+
 // RebalanceChannelWeightsForChannel is a no-op now.
 // Channel weights are independently controlled by administrators and must not be auto-adjusted.
 func RebalanceChannelWeightsForChannel(channelID int) error {
@@ -842,6 +1064,14 @@ func GetAllChannels(startIdx int, num int, selectAll bool, idSort bool, sortOpti
 	return channels, err
 }
 
+// GetAllChannelsForSourceCost 来源成本分析专用极速轻量查询：只投影分析所需字段，跳过 key 等大字段和复杂排序
+func GetAllChannelsForSourceCost() ([]*Channel, error) {
+	var channels []*Channel
+	cols := []string{"id", "name", "base_url", commonGroupCol, "status", "priority", "weight", "channel_ratio", "cost_tier", "balance", "contact", "settings", "models"}
+	err := DB.Model(&Channel{}).Select(cols).Find(&channels).Error
+	return channels, err
+}
+
 func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
 	var channels []*Channel
 	order := resolveChannelSortOptions(idSort, sortOptions)
@@ -859,16 +1089,18 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
 	var channels []*Channel
 	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		modelsCol = `"models"`
 	}
 
 	baseURLCol := "`base_url`"
-	// 如果是 PostgreSQL，使用双引号
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		baseURLCol = `"base_url"`
+	}
+
+	idCastCol := "CAST(id AS CHAR)"
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) || common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		idCastCol = "CAST(id AS TEXT)"
 	}
 
 	order := resolveChannelSortOptions(idSort, sortOptions)
@@ -876,12 +1108,31 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 	// 构造基础查询
 	baseQuery := DB.Model(&Channel{}).Omit("key")
 
-	// 构造WHERE子句
+	trimmedKeyword := strings.TrimSpace(keyword)
 	likeOp := mainLikeOp()
-	whereClause := fmt.Sprintf("(id = ? OR name %s ? OR %s = ? OR %s %s ? OR %s %s ?) AND %s %s ?",
-		likeOp, commonKeyCol, baseURLCol, likeOp, commonGroupCol, likeOp, modelsCol, likeOp)
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
+
+	if trimmedKeyword != "" {
+		intId := common.String2Int(trimmedKeyword)
+		var whereClause string
+		var args []any
+		if strings.TrimSpace(model) != "" {
+			whereClause = fmt.Sprintf("(id = ? OR %s %s ? OR name %s ? OR %s %s ? OR %s %s ? OR %s %s ?) AND %s %s ?",
+				idCastCol, likeOp, likeOp, commonKeyCol, likeOp, baseURLCol, likeOp, commonGroupCol, likeOp, modelsCol, likeOp)
+			args = []any{intId, "%" + trimmedKeyword + "%", "%" + trimmedKeyword + "%", "%" + trimmedKeyword + "%", "%" + trimmedKeyword + "%", "%" + trimmedKeyword + "%", "%" + strings.TrimSpace(model) + "%"}
+		} else {
+			whereClause = fmt.Sprintf("(id = ? OR %s %s ? OR name %s ? OR %s %s ? OR %s %s ? OR %s %s ?)",
+				idCastCol, likeOp, likeOp, commonKeyCol, likeOp, baseURLCol, likeOp, commonGroupCol, likeOp)
+			args = []any{intId, "%" + trimmedKeyword + "%", "%" + trimmedKeyword + "%", "%" + trimmedKeyword + "%", "%" + trimmedKeyword + "%", "%" + trimmedKeyword + "%"}
+		}
+		// 关键词搜索不受分组等其他条件约束，搜索全部渠道
+		baseQuery = baseQuery.Where(whereClause, args...)
+	} else if strings.TrimSpace(model) != "" {
+		whereClause := fmt.Sprintf("%s %s ?", modelsCol, likeOp)
+		baseQuery = baseQuery.Where(whereClause, "%"+strings.TrimSpace(model)+"%")
+		baseQuery = ApplyChannelGroupFilter(baseQuery, group)
+	} else {
+		baseQuery = ApplyChannelGroupFilter(baseQuery, group)
+	}
 
 	// 执行查询
 	err := order.Apply(baseQuery).Find(&channels).Error
@@ -1092,7 +1343,7 @@ func (channel *Channel) Update() error {
 		}
 
 		var ratioValue any
-		if channel.ChannelRatio != nil {
+		if channel.ChannelRatio != nil && *channel.ChannelRatio >= 0 {
 			ratioValue = *channel.ChannelRatio
 		}
 		return tx.Model(&Channel{}).
@@ -1118,7 +1369,7 @@ func (channel *Channel) UpdateChannelRatio() error {
 	}
 
 	var ratioValue any
-	if channel.ChannelRatio != nil {
+	if channel.ChannelRatio != nil && *channel.ChannelRatio >= 0 {
 		ratioValue = *channel.ChannelRatio
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
@@ -1200,6 +1451,62 @@ func (channel *Channel) Delete() error {
 	}
 	err = channel.DeleteAbilities()
 	return err
+}
+
+func DeleteChannelsByIds(ids []int) (int64, error) {
+	if DB == nil || len(ids) == 0 {
+		return 0, nil
+	}
+	var channels []*Channel
+	if err := DB.Where("id IN ?", ids).Find(&channels).Error; err != nil {
+		return 0, err
+	}
+	var deleted int64
+	for _, ch := range channels {
+		if err := ch.Delete(); err == nil {
+			deleted++
+		}
+	}
+	return deleted, nil
+}
+
+func DeleteChannelsByBaseURLs(urls []string) (int64, error) {
+	if DB == nil || len(urls) == 0 {
+		return 0, nil
+	}
+	candidateSet := make(map[string]struct{})
+	for _, u := range urls {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		candidateSet[u] = struct{}{}
+		candidateSet[strings.TrimSuffix(u, "/")] = struct{}{}
+		candidateSet[strings.TrimSuffix(u, "/")+"/"] = struct{}{}
+		candidateSet[strings.TrimSuffix(u, "/v1")] = struct{}{}
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			candidateSet["http://"+u] = struct{}{}
+			candidateSet["https://"+u] = struct{}{}
+			candidateSet["http://"+strings.TrimSuffix(u, "/")] = struct{}{}
+			candidateSet["https://"+strings.TrimSuffix(u, "/")] = struct{}{}
+		}
+	}
+	candidates := make([]string, 0, len(candidateSet))
+	for c := range candidateSet {
+		candidates = append(candidates, c)
+	}
+
+	var channels []*Channel
+	if err := DB.Where("base_url IN ?", candidates).Find(&channels).Error; err != nil {
+		return 0, err
+	}
+	var deleted int64
+	for _, ch := range channels {
+		if err := ch.Delete(); err == nil {
+			deleted++
+		}
+	}
+	return deleted, nil
 }
 
 var channelStatusLock sync.Mutex
@@ -1941,30 +2248,55 @@ func GetChannelApiAddresses(group string, extra ...interface{}) ([]*ChannelApiAd
 		incomeDetail = GetCachedChannelTodayIncomeDetailFast(1500 * time.Millisecond)
 	}
 
+	isFullTodayNoModel := startTimestamp == todayStart &&
+		(endTimestamp == 0 || endTimestamp >= time.Now().Unix()-600) &&
+		modelName == "" &&
+		incomeDetail != nil
+
 	channelQuotaMap := make(map[int]int64)
-	if isShortTimeRange && LOG_DB != nil && len(channelIDs) > 0 {
+	if isShortTimeRange && !isFullTodayNoModel && len(channelIDs) > 0 {
 		type channelQuotaRow struct {
 			ChannelID   int   `gorm:"column:channel_id"`
 			PeriodQuota int64 `gorm:"column:period_quota"`
 		}
 		var rows []channelQuotaRow
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
-
-		logTx := LOG_DB.WithContext(ctx).Table("logs").
-			Select("channel_id, COALESCE(SUM(quota), 0) AS period_quota").
-			Where("channel_id IN (?)", channelIDs).
-			Where("type = ?", LogTypeConsume)
-		if modelName != "" {
-			logTx = logTx.Where("model_name = ?", modelName)
+		var qErr error
+		if DB != nil {
+			qCtx, qCancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
+			qTx := DB.WithContext(qCtx).Table("quota_data").
+				Select("channel_id, COALESCE(SUM(quota), 0) AS period_quota").
+				Where("channel_id IN (?)", channelIDs)
+			if modelName != "" {
+				qTx = qTx.Where("model_name = ?", modelName)
+			}
+			if startTimestamp > 0 {
+				qTx = qTx.Where("created_at >= ?", startTimestamp)
+			}
+			if endTimestamp > 0 {
+				qTx = qTx.Where("created_at <= ?", endTimestamp)
+			}
+			qErr = qTx.Group("channel_id").Having("SUM(quota) > 0").Find(&rows).Error
+			qCancel()
 		}
-		if startTimestamp > 0 {
-			logTx = logTx.Where("created_at >= ?", startTimestamp)
+		if (qErr != nil || len(rows) == 0) && LOG_DB != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			logTx := LOG_DB.WithContext(ctx).Table("logs").
+				Select("channel_id, COALESCE(SUM(quota), 0) AS period_quota").
+				Where("channel_id IN (?)", channelIDs).
+				Where("type = ?", LogTypeConsume)
+			if modelName != "" {
+				logTx = logTx.Where("model_name = ?", modelName)
+			}
+			if startTimestamp > 0 {
+				logTx = logTx.Where("created_at >= ?", startTimestamp)
+			}
+			if endTimestamp > 0 {
+				logTx = logTx.Where("created_at <= ?", endTimestamp)
+			}
+			qErr = logTx.Group("channel_id").Having("SUM(quota) > 0").Find(&rows).Error
+			cancel()
 		}
-		if endTimestamp > 0 {
-			logTx = logTx.Where("created_at <= ?", endTimestamp)
-		}
-		if err := logTx.Group("channel_id").Having("SUM(quota) > 0").Find(&rows).Error; err == nil {
+		if qErr == nil {
 			for _, r := range rows {
 				channelQuotaMap[r.ChannelID] = r.PeriodQuota
 			}

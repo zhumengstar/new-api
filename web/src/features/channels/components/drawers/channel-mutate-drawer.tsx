@@ -285,6 +285,7 @@ const SENSITIVE_FORM_FIELDS = [
   'allow_speed',
   'claude_beta_query',
   'disable_task_polling_sleep',
+  'direct_empty_response_enabled',
   'upstream_model_update_check_enabled',
   'upstream_model_update_auto_sync_enabled',
   'upstream_model_update_ignored_models',
@@ -2071,6 +2072,32 @@ export function ChannelMutateDrawer({
             <FormDescription>
               {t(
                 'Do not wait one second between polling async tasks for this channel'
+              )}
+            </FormDescription>
+          </div>
+          <FormControl>
+            <Switch
+              disabled={sensitiveLocked}
+              checked={field.value}
+              onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  )
+
+  const directEmptyResponseFields = (
+    <FormField
+      control={form.control}
+      name='direct_empty_response_enabled'
+      render={({ field }) => (
+        <FormItem className='flex items-center justify-between px-4 py-3'>
+          <div className='space-y-0.5'>
+            <FormLabel>{t('流式未吐字空回直接响应用户')}</FormLabel>
+            <FormDescription>
+              {t(
+                '开启后，当该渠道返回未生成内容的空流时，直接向客户端正常响应空内容，不自动拦截并换渠道重试。默认关闭（自动拦截换渠道重试）'
               )}
             </FormDescription>
           </div>
@@ -5107,6 +5134,7 @@ export function ChannelMutateDrawer({
                 className='space-y-4 disabled:opacity-60'
               >
                 {taskPollingFields}
+                {directEmptyResponseFields}
                 {proxyFields}
                 {httpProtocolFields}
                 {httpShardsFields}

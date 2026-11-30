@@ -1,15 +1,12 @@
 package helper
 
 import (
-	"errors"
 	"fmt"
+	"strings"
 
 	rootcommon "github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
-	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
 )
 
@@ -18,7 +15,7 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		info.ChannelMeta = &relaycommon.ChannelMeta{}
 	}
 
-	// map model name
+	// map model name (仅当渠道自身显式配置了精确匹配该模型名的 model_mapping 时生效，不做任何基础模型截断或代码级隐式映射)
 	modelMapping := c.GetString("model_mapping")
 	if modelMapping != "" && modelMapping != "{}" {
 		modelMap := make(map[string]string)
@@ -34,23 +31,16 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		}
 		for {
 			mappedModel, exists := modelMap[currentModel]
-			baseModel := hostreasoning.BaseModelName(currentModel)
-			if (!exists || mappedModel == "") && baseModel != currentModel {
-				mappedModel, exists = modelMap[baseModel]
-			}
 			if exists && mappedModel != "" {
 				// 模型重定向循环检测，避免无限循环
 				if visitedModels[mappedModel] {
-					if mappedModel == currentModel {
-						if currentModel == info.OriginModelName {
-							info.IsModelMapped = false
-							return nil
-						}
-
+					// 检测到循环重定向，安全截断循环，坚决不抛 500 错误
+					if currentModel == info.OriginModelName {
+						info.IsModelMapped = false
+					} else {
 						info.IsModelMapped = true
-						break
 					}
-					return errors.New("model_mapping_contains_cycle")
+					break
 				}
 				visitedModels[mappedModel] = true
 				currentModel = mappedModel
@@ -64,17 +54,12 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		}
 	}
 
-	// 若未配置显式 model_mapping（或当前请求模型不在显式映射中），自动识别模型映射：
-	// 1) 命中 404 自愈已探测出的模型映射；
-	// 2) 复用相同 BaseURL 兄弟渠道已配置的 model_mapping；
-	// 3) 基于当前渠道自身 models 列表识别同族真实模型（如去 -c 后缀、图像模型别名等）。
-	if !info.IsModelMapped && info.OriginModelName != "" {
-		channelID := info.ChannelId
-		if channelID <= 0 && c != nil {
-			channelID = rootcommon.GetContextKeyInt(c, constant.ContextKeyChannelId)
-		}
-		if autoTarget, ok := model.ResolveAutoChannelModelMapping(channelID, info.OriginModelName); ok && autoTarget != "" && autoTarget != info.OriginModelName {
-			info.UpstreamModelName = autoTarget
+	// 智能映射兜底：若渠道未显式配置 model_mapping
+	// 自动智能剥离按次计费后缀 "-c" 或特定预览版 "-preview" 后缀对齐上游真实模型，彻底杜绝因漏配 mapping 导致的 404/503 报错
+	if !info.IsModelMapped {
+		smartModel := inferSmartModelName(info.OriginModelName)
+		if smartModel != "" && smartModel != info.OriginModelName {
+			info.UpstreamModelName = smartModel
 			info.IsModelMapped = true
 		}
 	}
@@ -83,4 +68,40 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 		request.SetModelName(info.UpstreamModelName)
 	}
 	return nil
+}
+
+// inferSmartModelName 智能推断按次模型 (-c) 及特定预览版模型对应的上游真实模型名称
+func inferSmartModelName(origin string) string {
+	// 1. 特殊生图模型推断
+	switch origin {
+	case "gemini-3.1-flash-image-preview-c", "gemini-3.1-flash-image-c", "gemini-3.1-flash-image-preview":
+		return "gemini-3.1-flash-image"
+	case "gemini-3-pro-image-preview-c", "gemini-3-pro-image-c", "gemini-3-pro-image-preview":
+		return "gemini-3-pro-image"
+	case "gpt-image-2-c":
+		return "gpt-image-2"
+	case "gpt-image-2-high-c":
+		return "gpt-image-2-high"
+	case "nano-banana-pro-c":
+		return "nano-banana-pro"
+	case "nano-banana2-c":
+		return "nano-banana2"
+	case "gemini-3.1-flash-lite-preview-c", "gemini-3.1-flash-lite-preview":
+		return "gemini-3.1-flash-lite"
+	}
+
+	// 2. 思考模型按次后缀: 如 claude-opus-4-6-thinking-c -> claude-opus-4-6-thinking
+	if strings.HasSuffix(origin, "-thinking-c") {
+		return strings.TrimSuffix(origin, "-c")
+	}
+
+	// 3. 通用按次后缀剥离: 如 claude-opus-4-6-c -> claude-opus-4-6
+	if strings.HasSuffix(origin, "-c") {
+		trimmed := strings.TrimSuffix(origin, "-c")
+		if len(trimmed) > 1 {
+			return trimmed
+		}
+	}
+
+	return origin
 }

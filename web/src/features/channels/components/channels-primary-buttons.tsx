@@ -58,7 +58,10 @@ import {
 } from '@/lib/admin-permissions'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { toast } from 'sonner'
+import { sortChannelsPriorityByRatio } from '../api'
 import {
+  channelsQueryKeys,
   handleDeleteAllDisabled,
   handleFixAbilities,
   handleTestAllChannels,
@@ -87,6 +90,8 @@ export function ChannelsPrimaryButtons() {
   const queryClient = useQueryClient()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const [showConsistencyDialog, setShowConsistencyDialog] = useState(false)
+  const [showSortPriorityDialog, setShowSortPriorityDialog] = useState(false)
+  const [isSortingPriority, setIsSortingPriority] = useState(false)
   const [showControlPoliciesDialog, setShowControlPoliciesDialog] =
     useState(false)
   const [isRepairingConsistency, setIsRepairingConsistency] = useState(false)
@@ -347,6 +352,18 @@ export function ChannelsPrimaryButtons() {
             <DropdownMenuItem
               onSelect={(e) => {
                 e.preventDefault()
+                setShowSortPriorityDialog(true)
+              }}
+            >
+              {t('Sort Priority by Cost Ratio', '按倍率排序优先级')}
+              <DropdownMenuShortcut>
+                <SortAsc className='h-4 w-4' />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+
+            <DropdownMenuItem
+              onSelect={(e) => {
+                e.preventDefault()
                 setShowConsistencyDialog(true)
               }}
             >
@@ -413,6 +430,38 @@ export function ChannelsPrimaryButtons() {
             setShowConsistencyDialog(false)
           } finally {
             setIsRepairingConsistency(false)
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={showSortPriorityDialog}
+        onOpenChange={setShowSortPriorityDialog}
+        title={t('Sort Priority by Cost Ratio', '按倍率排序渠道优先级')}
+        desc={t(
+          '将按照同组渠道的实际成本倍率自动重排调度优先级：0成本/自有渠道与低倍率渠道优先级数值最高（优先调度），高倍率渠道数值递减。重排后数值保存入库，且每行优先级仍可随时手动调整。是否继续？'
+        )}
+        confirmText={t('Confirm Sort', '确定排序')}
+        isLoading={isSortingPriority}
+        handleConfirm={async () => {
+          setIsSortingPriority(true)
+          try {
+            const res = await sortChannelsPriorityByRatio()
+            if (res.success) {
+              toast.success(
+                `渠道优先级已成功按倍率重排 (更新 ${res.data?.updated ?? 0} 个渠道，低倍率优先级最高)`
+              )
+              void queryClient.invalidateQueries({
+                queryKey: channelsQueryKeys.lists(),
+              })
+              setShowSortPriorityDialog(false)
+            } else {
+              toast.error(res.message || '重排优先级失败')
+            }
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : '重排优先级失败')
+          } finally {
+            setIsSortingPriority(false)
           }
         }}
       />

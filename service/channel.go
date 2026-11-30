@@ -91,6 +91,7 @@ func IsFastCircuitError(err *types.NewAPIError) bool {
 		"insufficient quota", "insufficient balance", "余额不足", "额度不足",
 		"proxy_generation_disabled", "generatecontent is not supported", "streamgeneratecontent is not supported",
 		"proxyunarycall", "proxystreamcall",
+		"已达到总请求数限制", "总请求数限制", "最多请求",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
@@ -111,3 +112,78 @@ func ShouldEnableChannel(newAPIError *types.NewAPIError, status int) bool {
 	}
 	return true
 }
+
+// IsChannelWithCost 判定渠道是否为带成本的渠道（即外采/付费商业 API，非本地部署的自有零成本自建号池）
+func IsChannelWithCost(channel *model.Channel, group string, modelName string) bool {
+	if channel == nil {
+		return false
+	}
+
+	baseURL := strings.ToLower(strings.TrimSpace(channel.GetBaseURL()))
+	channelName := strings.ToLower(strings.TrimSpace(channel.Name))
+
+	// 1. 显式渠道成本与价格配置
+	if channel.InputPrice > 0 || channel.OutputPrice > 0 || channel.CostTier > 0 {
+		return true
+	}
+	if channel.ChannelRatio != nil && *channel.ChannelRatio > 0 {
+		return true
+	}
+
+	// 2. 本地自建自有号池特征判定（CLIProxyAPI / GPM 自建号池无外采成本，需重点保护防封号）
+	isSelfHosted := strings.Contains(baseURL, "147.124.216.251") ||
+		strings.Contains(baseURL, "127.0.0.1") ||
+		strings.Contains(baseURL, "localhost") ||
+		strings.Contains(baseURL, "::1") ||
+		strings.Contains(channelName, "自有") ||
+		strings.Contains(channelName, "自己")
+
+	// 3. 关联的来源成本档案 (upstream_sources)
+	profiles := model.GetCachedUpstreamSourceProfiles()
+	if len(profiles) > 0 && baseURL != "" {
+		cleanKey := model.ExtractCanonicalSiteKey(baseURL, "")
+		if prof, ok := profiles[cleanKey]; ok {
+			// 渠道专属倍率
+			if r, exists := prof.ChannelCostRatios[channel.Id]; exists && r > 0 {
+				return true
+			}
+			// 分组专属倍率
+			if group != "" {
+				if r, exists := prof.GroupCostRatios[group]; exists && r > 0 {
+					return true
+				}
+				chGroupKey := fmt.Sprintf("ch#%d-%s", channel.Id, group)
+				if r, exists := prof.GroupCostRatios[chGroupKey]; exists && r > 0 {
+					return true
+				}
+			}
+			// 模型专属规则
+			for _, rule := range prof.ModelCostRules {
+				if (rule.Group == "*" || rule.Group == group) && (rule.CostRatio > 0 || rule.Price > 0 || rule.InputPrice > 0) {
+					for _, m := range rule.Models {
+						if m == "*" || strings.EqualFold(m, modelName) {
+							return true
+						}
+					}
+				}
+			}
+			// 默认成本倍率
+			if prof.DefaultCostRatio > 0 {
+				return true
+			}
+		}
+	}
+
+	// 若判定为自有号池且无任何上述显式正向成本配置，则为不带成本
+	if isSelfHosted {
+		return false
+	}
+
+	// 否则，任何非本机自建的外采第三方商业 API（有独立的外部公网商业域名，如 api.terrakinc.com, aiwenxiu.xyz 等），均属于带成本渠道
+	if baseURL != "" && strings.HasPrefix(baseURL, "http") {
+		return true
+	}
+
+	return false
+}
+

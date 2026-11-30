@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -813,41 +814,108 @@ func TestGetUserPerCallModelPriceCompatibilityAndMapping(t *testing.T) {
 
 func TestModelPriceHelperRejectsOver200kInputForCCAntigravityPerCall(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"claude-opus-4-6-c":0.18}`))
-	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"cc反重力按次":1,"cc反重力按量":0.3}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"claude-opus-4-6-c":1.0}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"cc反重力按次":1,"cc反重力按量":0.33}`))
 
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 
-	// 1) cc反重力按次 <= 200,000 Tokens -> 允许通过
-	infoOk := &relaycommon.RelayInfo{
+	// 1) 单次定价 $1.00，输入 207,297 Tokens（成本约 $0.35 < $1.00）-> 评估有盈利，允许通过
+	info207k := &relaycommon.RelayInfo{
 		OriginModelName: "claude-opus-4-6-c",
 		UserGroup:       "cc反重力按次",
 		UsingGroup:      "cc反重力按次",
 	}
-	priceData, err := ModelPriceHelper(ctx, infoOk, 200000, &types.TokenCountMeta{})
+	priceData, err := ModelPriceHelper(ctx, info207k, 207297, &types.TokenCountMeta{})
 	require.NoError(t, err)
 	assert.True(t, priceData.UsePrice)
-	assert.Equal(t, 0.18, priceData.ModelPrice)
+	assert.Equal(t, 1.0, priceData.ModelPrice)
 
-	// 2) cc反重力按次 > 200,000 Tokens -> 拒绝请求
-	infoOver := &relaycommon.RelayInfo{
+	// 2) 单次定价 $1.00，输入 300,000 Tokens（成本约 $0.50 < $1.00）-> 允许通过
+	info300k := &relaycommon.RelayInfo{
 		OriginModelName: "claude-opus-4-6-c",
 		UserGroup:       "cc反重力按次",
 		UsingGroup:      "cc反重力按次",
 	}
-	_, err = ModelPriceHelper(ctx, infoOver, 200001, &types.TokenCountMeta{})
+	_, err = ModelPriceHelper(ctx, info300k, 300000, &types.TokenCountMeta{})
+	require.NoError(t, err)
+
+	// 3) 超出保本线（输入 700,000 Tokens，预计成本 > $1.00）-> 评估亏本，触发拦截
+	info700k := &relaycommon.RelayInfo{
+		OriginModelName: "claude-opus-4-6-c",
+		UserGroup:       "cc反重力按次",
+		UsingGroup:      "cc反重力按次",
+	}
+	_, err = ModelPriceHelper(ctx, info700k, 700000, &types.TokenCountMeta{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cc反重力按次")
-	assert.Contains(t, err.Error(), "200000")
+	assert.Contains(t, err.Error(), "限制单次请求输入不超过约")
 
-	// 3) 其他分组（如 cc反重力按量）> 200,000 Tokens -> 不受该按次分组限制
+	// 4) 低价按次场景（如定价仅 $0.18），输入 300,000 Tokens（成本 > $0.18）-> 评估亏本，触发拦截
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"claude-opus-4-6-c":0.18}`))
+	infoLowPriceOver := &relaycommon.RelayInfo{
+		OriginModelName: "claude-opus-4-6-c",
+		UserGroup:       "cc反重力按次",
+		UsingGroup:      "cc反重力按次",
+	}
+	_, err = ModelPriceHelper(ctx, infoLowPriceOver, 300000, &types.TokenCountMeta{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "限制单次请求输入不超过约")
+
+	// 5) 低价按次场景输入 100,000 Tokens（成本 < $0.18）-> 允许通过
+	infoLowPriceOk := &relaycommon.RelayInfo{
+		OriginModelName: "claude-opus-4-6-c",
+		UserGroup:       "cc反重力按次",
+		UsingGroup:      "cc反重力按次",
+	}
+	_, err = ModelPriceHelper(ctx, infoLowPriceOk, 100000, &types.TokenCountMeta{})
+	require.NoError(t, err)
+
+	// 6) 其他按量分组（如 cc反重力按量）> 700,000 Tokens -> 不受按次保本拦截限制
 	infoOtherGroup := &relaycommon.RelayInfo{
 		OriginModelName: "claude-opus-4-6-c",
 		UserGroup:       "cc反重力按量",
 		UsingGroup:      "cc反重力按量",
 	}
-	_, err = ModelPriceHelper(ctx, infoOtherGroup, 265000, &types.TokenCountMeta{})
+	_, err = ModelPriceHelper(ctx, infoOtherGroup, 700000, &types.TokenCountMeta{})
 	require.NoError(t, err)
 }
+
+func TestValidateChannelCostLimitWithUpstreamProfiles(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"claude-opus-4-6-c":0.15}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"cc反重力按次":1,"cc反重力按量":0.33}`))
+
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "claude-opus-4-6-c",
+		UserGroup:       "cc反重力按次",
+		UsingGroup:      "cc反重力按次",
+	}
+
+	// 1. 渠道 1 (0.25 成本倍率，如 mysandbox)：输入 90k tokens 成本约 $0.12 < $0.150 -> 允许
+	r25 := 0.25
+	ch25 := &model.Channel{
+		Id:           394,
+		Name:         "mysandbox",
+		ChannelRatio: &r25,
+	}
+	err := ValidateChannelCostLimit(info, ch25, 90000)
+	require.NoError(t, err)
+
+	// 输入 150k tokens，成本约 $0.20 > $0.15 -> 亏本拦截
+	err = ValidateChannelCostLimit(info, ch25, 150000)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "限制单次请求输入不超过约")
+
+	// 2. 渠道 2 (0.15 成本倍率，如 apiloop)：同 150k tokens 下成本约 $0.12 < $0.15 -> 允许通过！
+	r15 := 0.15
+	ch15 := &model.Channel{
+		Id:           464,
+		Name:         "apiloop",
+		ChannelRatio: &r15,
+	}
+	err = ValidateChannelCostLimit(info, ch15, 150000)
+	require.NoError(t, err)
+}
+
 
 

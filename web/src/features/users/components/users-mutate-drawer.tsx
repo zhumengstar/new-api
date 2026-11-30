@@ -20,6 +20,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import {
   AlertCircle,
+  Ban,
   Check,
   CheckCheck,
   ChevronDown,
@@ -34,6 +35,7 @@ import {
   Pencil,
   Plus,
   Search,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -217,6 +219,64 @@ export function UsersMutateDrawer({
   // Rule models inline editing state
   const [editingRuleIndex, setEditingRuleIndex] = useState<number | null>(null)
   const [editingRuleModels, setEditingRuleModels] = useState<string[]>([])
+
+  // User channel model block rules state
+  const [draftBlockChannelId, setDraftBlockChannelId] = useState('')
+  const [draftBlockModels, setDraftBlockModels] = useState<string[]>([])
+  const [draftBlockRemark, setDraftBlockRemark] = useState('')
+
+  const allChannelsMap = useMemo(() => {
+    const map = new Map<number, { id: number; name: string; status: number; models?: string; group?: string }>()
+    for (const [groupName, meta] of Object.entries(groupMeta)) {
+      for (const ch of meta.channels || []) {
+        if (!map.has(ch.id)) {
+          map.set(ch.id, { ...ch, group: groupName })
+        }
+      }
+    }
+    return map
+  }, [groupMeta])
+
+  const allChannelsList = useMemo(() => {
+    return Array.from(allChannelsMap.values()).sort((a, b) => a.id - b.id)
+  }, [allChannelsMap])
+
+  const availableModelsForBlock = useMemo(() => {
+    const modelSet = new Set<string>()
+    const selectedCh = draftBlockChannelId ? allChannelsMap.get(Number(draftBlockChannelId)) : null
+    const channelModels: string[] = []
+    if (selectedCh?.models) {
+      for (const m of selectedCh.models.split(/[,，\s]+/)) {
+        const trimmed = m.trim()
+        if (trimmed) {
+          channelModels.push(trimmed)
+          modelSet.add(trimmed)
+        }
+      }
+    }
+    for (const meta of Object.values(groupMeta)) {
+      for (const m of meta.models || []) {
+        if (m) modelSet.add(m)
+      }
+    }
+    for (const p of perCallModels) {
+      if (p.model) modelSet.add(p.model)
+    }
+
+    const allSorted = Array.from(modelSet).sort()
+    return allSorted.map((modelName) => {
+      const isChannelModel = channelModels.includes(modelName)
+      return {
+        value: modelName,
+        label: modelName,
+        description: isChannelModel ? (
+          <Badge variant='outline' className='h-4 px-1 text-[10px] text-destructive border-destructive/30 bg-destructive/5'>
+            该渠道支持
+          </Badge>
+        ) : undefined,
+      }
+    })
+  }, [draftBlockChannelId, allChannelsMap, groupMeta, perCallModels])
 
   const getAvailableModelsForGroup = useCallback(
     (group: string) => {
@@ -508,6 +568,62 @@ export function UsersMutateDrawer({
         })
       )
     }
+  }
+
+  const handleAddBlockRule = () => {
+    const chId = Number.parseInt(draftBlockChannelId.trim(), 10)
+    if (!chId || chId <= 0) {
+      toast.error('请输入或选择有效的渠道 ID')
+      return
+    }
+    const models = Array.from(new Set(draftBlockModels.map((m) => m.trim()).filter(Boolean)))
+    if (models.length === 0) {
+      toast.error('请选择或输入至少一个禁用的模型名称')
+      return
+    }
+
+    const currentRules = form.getValues('user_channel_model_rules') || []
+    const existingIdx = currentRules.findIndex((r) => r.channel_id === chId)
+    let updated = [...currentRules]
+    if (existingIdx >= 0) {
+      const mergedModels = Array.from(new Set([...currentRules[existingIdx].models, ...models]))
+      updated[existingIdx] = {
+        ...currentRules[existingIdx],
+        models: mergedModels,
+        remark: draftBlockRemark.trim() || currentRules[existingIdx].remark,
+      }
+    } else {
+      updated.push({
+        channel_id: chId,
+        models,
+        remark: draftBlockRemark.trim() || undefined,
+      })
+    }
+    form.setValue('user_channel_model_rules', updated, { shouldDirty: true })
+    setDraftBlockChannelId('')
+    setDraftBlockModels([])
+    setDraftBlockRemark('')
+    toast.success(`已为渠道 #${chId} 添加禁用规则`)
+  }
+
+  const handleDeleteBlockRule = (idx: number) => {
+    const currentRules = form.getValues('user_channel_model_rules') || []
+    const updated = currentRules.filter((_, i) => i !== idx)
+    form.setValue('user_channel_model_rules', updated, { shouldDirty: true })
+  }
+
+  const handleRemoveModelFromBlockRule = (ruleIdx: number, modelToRemove: string) => {
+    const currentRules = form.getValues('user_channel_model_rules') || []
+    const rule = currentRules[ruleIdx]
+    if (!rule) return
+    const newModels = rule.models.filter((m) => m !== modelToRemove)
+    let updated = [...currentRules]
+    if (newModels.length === 0) {
+      updated = updated.filter((_, i) => i !== ruleIdx)
+    } else {
+      updated[ruleIdx] = { ...rule, models: newModels }
+    }
+    form.setValue('user_channel_model_rules', updated, { shouldDirty: true })
   }
 
   const onSubmit = async (data: UserFormValues) => {
@@ -1940,6 +2056,184 @@ export function UsersMutateDrawer({
                       </div>
                     </div>
                   )}
+
+                  {/* Channel Model Block Rules */}
+                  <div className='rounded-xl border border-destructive/20 bg-destructive/5 p-4 space-y-3 dark:border-destructive/30 dark:bg-destructive/10'>
+                    <div className='flex items-center justify-between'>
+                      <div className='flex items-center gap-2'>
+                        <ShieldAlert className='size-4 text-destructive' />
+                        <div>
+                          <span className='font-medium text-sm text-foreground'>
+                            {t('禁用特定渠道的指定模型')}
+                          </span>
+                          <span className='ml-2 text-xs text-muted-foreground'>
+                            (User × Channel × Model 动态排除)
+                          </span>
+                        </div>
+                      </div>
+                      <Badge variant='outline' className='text-xs font-mono text-destructive border-destructive/30'>
+                        {(form.watch('user_channel_model_rules') || []).length} 条规则
+                      </Badge>
+                    </div>
+
+                    <p className='text-xs text-muted-foreground leading-relaxed'>
+                      为该用户针对特定渠道单独禁用一个或多个模型。调度时命中该渠道的指定模型将被立即硬排除，自动无感故障转移至其他可用渠道。
+                    </p>
+
+                    {/* Add Rule Inline Form */}
+                    <div className='flex flex-col gap-2.5 bg-background/60 p-3 rounded-lg border border-destructive/15'>
+                      <div className='grid grid-cols-1 gap-2 sm:grid-cols-12 items-center'>
+                        {/* 渠道输入与下拉选择 */}
+                        <div className='sm:col-span-5 flex items-center gap-1.5'>
+                          <Input
+                            type='number'
+                            min='1'
+                            placeholder='渠道 ID (如 538)'
+                            value={draftBlockChannelId}
+                            onChange={(e) => setDraftBlockChannelId(e.target.value)}
+                            className='h-8 text-xs font-mono w-28 shrink-0'
+                          />
+                          <select
+                            aria-label='快捷选择渠道'
+                            className='h-8 rounded-md border border-input bg-background px-2 text-xs text-muted-foreground shadow-2xs focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring flex-1 min-w-0 truncate'
+                            value={allChannelsMap.has(Number(draftBlockChannelId)) ? draftBlockChannelId : ''}
+                            onChange={(e) => {
+                              if (e.target.value) {
+                                setDraftBlockChannelId(e.target.value)
+                              }
+                            }}
+                          >
+                            <option value=''>快捷选择渠道...</option>
+                            {allChannelsList.map((ch) => (
+                              <option key={ch.id} value={String(ch.id)}>
+                                #{ch.id} {ch.name ? `- ${ch.name}` : ''} {ch.group ? `(${ch.group})` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {/* 备注说明 */}
+                        <div className='sm:col-span-5'>
+                          <Input
+                            placeholder='备注说明 (可选，如: 频繁503限流/慢速)'
+                            value={draftBlockRemark}
+                            onChange={(e) => setDraftBlockRemark(e.target.value)}
+                            className='h-8 text-xs'
+                          />
+                        </div>
+
+                        {/* 添加按钮 */}
+                        <div className='sm:col-span-2 flex items-center'>
+                          <Button
+                            type='button'
+                            size='sm'
+                            variant='destructive'
+                            className='h-8 w-full px-2 text-xs gap-1 font-medium'
+                            onClick={handleAddBlockRule}
+                            disabled={!draftBlockChannelId || draftBlockModels.length === 0}
+                            title='添加禁用规则'
+                          >
+                            <Plus className='size-3.5' />
+                            <span>添加规则</span>
+                          </Button>
+                        </div>
+                      </div>
+
+                      {/* 禁用模型选择 (支持搜索、下拉选择与多选) */}
+                      <div>
+                        <MultiSelect
+                          options={availableModelsForBlock}
+                          selected={draftBlockModels}
+                          onChange={setDraftBlockModels}
+                          placeholder={
+                            draftBlockChannelId
+                              ? `选择禁用模型 (已关联渠道 #${draftBlockChannelId}，支持搜索与多选)...`
+                              : '请先输入/选择渠道，然后在此勾选禁用模型 (支持搜索与多选)...'
+                          }
+                          allowCreate={true}
+                          createLabel='添加自定义模型 "{{value}}"'
+                          emptyText='无匹配模型 (输入并按回车直接添加)'
+                          className='min-h-8 text-xs font-mono'
+                        />
+                      </div>
+                    </div>
+
+                    {/* Rules List */}
+                    {(() => {
+                      const rules = form.watch('user_channel_model_rules') || []
+                      if (rules.length === 0) return null
+
+                      return (
+                        <div className='space-y-2 pt-1'>
+                          {rules.map((rule, idx) => {
+                            const channelInfo = allChannelsMap.get(rule.channel_id)
+                            return (
+                              <div
+                                key={`${rule.channel_id}-${idx}`}
+                                className='rounded-lg bg-background p-2.5 text-xs border border-border/80 shadow-2xs space-y-2 transition-colors'
+                              >
+                                <div className='flex items-center justify-between gap-2'>
+                                  <div className='flex items-center gap-2 min-w-0 flex-wrap'>
+                                    <Badge
+                                      variant='outline'
+                                      className='h-5 px-1.5 text-xs font-mono font-medium text-destructive border-destructive/30 bg-destructive/5'
+                                    >
+                                      渠道 #{rule.channel_id}
+                                    </Badge>
+                                    {channelInfo?.name && (
+                                      <span className='text-[11px] font-mono text-muted-foreground truncate max-w-[220px]'>
+                                        {channelInfo.name}
+                                      </span>
+                                    )}
+                                    {rule.remark && (
+                                      <span className='text-[11px] text-muted-foreground truncate'>
+                                        ({rule.remark})
+                                      </span>
+                                    )}
+                                  </div>
+                                  <Button
+                                    type='button'
+                                    variant='ghost'
+                                    size='icon'
+                                    className='size-6 text-muted-foreground hover:text-destructive'
+                                    title='删除此渠道禁用规则'
+                                    onClick={() => handleDeleteBlockRule(idx)}
+                                  >
+                                    <Trash2 className='size-3.5' />
+                                  </Button>
+                                </div>
+
+                                {/* Models Chips */}
+                                <div className='flex flex-wrap items-center gap-1.5 pt-0.5'>
+                                  {rule.models.map((m) => (
+                                    <Badge
+                                      key={m}
+                                      variant='outline'
+                                      className='text-[10.5px] font-mono py-0.5 px-2 bg-destructive/10 text-destructive border-destructive/20 flex items-center gap-1'
+                                    >
+                                      <Ban className='size-2.5' />
+                                      <span>{m}</span>
+                                      <button
+                                        type='button'
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          handleRemoveModelFromBlockRule(idx, m)
+                                        }}
+                                        className='hover:bg-destructive/20 rounded p-0.5 transition-colors cursor-pointer text-destructive/80 hover:text-destructive'
+                                        title='移除此模型'
+                                      >
+                                        <X className='size-2.5' />
+                                      </button>
+                                    </Badge>
+                                  ))}
+                                </div>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )
+                    })()}
+                  </div>
 
                   <FormField
                     control={form.control}

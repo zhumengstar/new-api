@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
-import { GitBranch, Sparkles, KeyRound } from 'lucide-react'
+import { GitBranch, Sparkles, KeyRound, Calculator } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -72,6 +72,7 @@ import {
   isPerCallBilling,
 } from '../../lib/utils'
 import type { LogOtherData } from '../../types'
+import { CostComparisonDialog } from '../dialogs/cost-comparison-dialog'
 import { DetailsDialog } from '../dialogs/details-dialog'
 import { LogCostDisplay, OriginalCostDisplay } from '../log-cost-display'
 import {
@@ -87,6 +88,7 @@ import {
   resolveEffectiveStreamStatus,
 } from '../timing-metrics-cell'
 import { useUsageLogsContext } from '../usage-logs-provider'
+import { ChannelRatioQuickEdit } from './channel-ratio-quick-edit'
 
 interface DetailSegment {
   text: string
@@ -437,6 +439,23 @@ export function useCommonLogsColumns(
             costResult.originalQuota,
             channelSourceLookup
           )
+          const channelInfo = channelSourceLookup.byChannelId.get(log.channel)
+          let source = channelInfo?.source
+          if (!source && log.channel_name) {
+            const urlMatch = log.channel_name.match(/https?:\/\/[^\s,;]+/i)
+            const candidateKey = urlMatch
+              ? urlMatch[0].trim().toLowerCase().replace(/\/+$/, '')
+              : ''
+            if (candidateKey) {
+              source = channelSourceLookup.byCleanUrl.get(candidateKey)
+            }
+          }
+          const logGroup = (log.group || other?.group || '').trim()
+          const logModel = (
+            other?.admin_info?.origin_model_name ||
+            log.model_name ||
+            ''
+          ).trim()
 
           return (
             <Tooltip>
@@ -467,20 +486,35 @@ export function useCommonLogsColumns(
                         }
                       }}
                     />
-                    {channelCostInfo && (
-                      <span
-                        className={cn(
-                          'inline-flex h-4 items-center rounded border px-1 font-mono text-[10.5px] leading-none font-medium tabular-nums whitespace-nowrap shrink-0',
-                          channelCostInfo.mode === 'self'
-                            ? 'border-teal-500/20 bg-teal-500/10 text-teal-700 dark:text-teal-300'
-                            : channelCostInfo.mode === 'per_call'
-                              ? 'border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                              : 'border-violet-500/20 bg-violet-500/10 text-violet-700 dark:text-violet-300'
-                        )}
-                      >
-                        {channelCostInfo.badgeLabel}
-                      </span>
-                    )}
+                    {channelCostInfo ? (
+                      <ChannelRatioQuickEdit
+                        channelId={log.channel}
+                        channelName={log.channel_name}
+                        group={logGroup}
+                        modelName={logModel}
+                        source={source}
+                        currentRatio={channelCostInfo.costRatio}
+                        perCallPrice={
+                          channelCostInfo.mode === 'per_call'
+                            ? channelCostInfo.perCallUnitCostUSD
+                            : null
+                        }
+                        badgeLabel={channelCostInfo.badgeLabel}
+                        badgeMode={channelCostInfo.mode}
+                        tooltipDetail={channelCostInfo.tooltipDetail}
+                        isAdmin={isAdmin}
+                      />
+                    ) : isAdmin && log.channel > 0 ? (
+                      <ChannelRatioQuickEdit
+                        channelId={log.channel}
+                        channelName={log.channel_name}
+                        group={logGroup}
+                        modelName={logModel}
+                        source={source}
+                        currentRatio={null}
+                        isAdmin={isAdmin}
+                      />
+                    ) : null}
                     {showMultiKeyIndex && (
                       <StatusBadge
                         label={String(multiKeyIndex)}
@@ -545,26 +579,36 @@ export function useCommonLogsColumns(
                       </button>
                     )}
                   </div>
-                  {log.channel_name && (
-                    <span
-                      className='text-muted-foreground/70 hover:text-foreground hover:underline cursor-pointer truncate [font-family:var(--font-body)] !text-xs'
-                      title={`点击编辑渠道 #${log.channel}`}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        if (log.channel > 0) {
-                          void navigate({
-                            to: '/channels',
-                            search: {
-                              filter: String(log.channel),
-                              editId: Number(log.channel),
-                            },
-                          })
-                        }
-                      }}
-                    >
-                      {channelName}
-                    </span>
-                  )}
+                  {log.channel_name && (() => {
+                    const rawUrl = (log.channel_name || '').trim()
+                    const isUrl = rawUrl.startsWith('http://') || rawUrl.startsWith('https://') || (rawUrl.includes('.') && !rawUrl.includes(' '))
+                    const targetUrl = isUrl ? (rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`) : ''
+
+                    return (
+                      <span
+                        className='text-muted-foreground/70 hover:text-foreground hover:underline cursor-pointer truncate [font-family:var(--font-body)] !text-xs'
+                        title={isUrl ? `在新标签页打开 ${targetUrl}` : `点击编辑渠道 #${log.channel}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (isUrl && targetUrl) {
+                            window.open(targetUrl, '_blank', 'noopener,noreferrer')
+                            return
+                          }
+                          if (log.channel > 0) {
+                            void navigate({
+                              to: '/channels',
+                              search: {
+                                filter: String(log.channel),
+                                editId: Number(log.channel),
+                              },
+                            })
+                          }
+                        }}
+                      >
+                        {channelName}
+                      </span>
+                    )
+                  })()}
                 </TooltipTrigger>
                 <TooltipContent>
                   <div className='space-y-1'>
@@ -862,7 +906,8 @@ export function useCommonLogsColumns(
     {
       accessorKey: 'quota',
       header: t('Cost'),
-      cell: ({ row }) => {
+      cell: function CostCell({ row }) {
+        const [costDialogOpen, setCostDialogOpen] = useState(false)
         const log = row.original
         if (!isDisplayableLogType(log.type)) return null
 
@@ -871,7 +916,7 @@ export function useCommonLogsColumns(
         const costResult =
           isAdmin && log.type === 2
             ? computeOriginalCostResult(log, other, pricingModels)
-            : { originalQuota: 0 }
+            : { originalQuota: 0, isCalculatedFromModel: false }
         const channelCostInfo =
           isAdmin && log.type === 2
             ? resolveLogChannelCost(
@@ -885,23 +930,83 @@ export function useCommonLogsColumns(
         const isSelf = channelCostInfo?.mode === 'self'
         const costUSD = isSelf ? 0 : (channelCostInfo?.estimatedCostUSD ?? 0)
 
+        // 利润计算与单笔毛利率
+        const incomeUSD = ((other?.fee_quota ?? quota) || 0) / 500_000
+        const profitUSD = incomeUSD - costUSD
+        const profitMargin =
+          incomeUSD > 0
+            ? (profitUSD / incomeUSD) * 100
+            : costUSD === 0
+              ? 100
+              : -100
+        const isProfit = profitUSD >= 0
+
         return (
           <div className='flex flex-col gap-0.5 leading-tight'>
-            <LogCostDisplay quota={quota} other={other} />
+            <div className='flex items-center gap-1.5 flex-wrap'>
+              <LogCostDisplay quota={quota} other={other} />
+              {channelCostInfo && (
+                <button
+                  type='button'
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setCostDialogOpen(true)
+                  }}
+                  className={cn(
+                    'inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[10px] tabular-nums font-semibold cursor-pointer border transition-colors hover:brightness-110',
+                    isSelf
+                      ? 'bg-teal-500/10 text-teal-700 dark:text-teal-300 border-teal-500/25'
+                      : isProfit
+                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
+                        : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
+                  )}
+                  title={`点击查看精算详情 | 收入: $${incomeUSD.toFixed(6)} · 成本: $${costUSD.toFixed(6)} · 利润: ${profitUSD >= 0 ? '+' : ''}$${profitUSD.toFixed(6)} (${profitMargin.toFixed(1)}%)`}
+                >
+                  {isSelf ? (
+                    '自有 100%'
+                  ) : (
+                    <>
+                      <span>{isProfit ? '+' : ''}{formatCompactUSD(profitUSD)}</span>
+                      <span className='opacity-80 text-[9px]'>({profitMargin.toFixed(0)}%)</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
             {channelCostInfo && (
-              <span
-                className={cn(
-                  'font-mono text-[10.5px] leading-tight tabular-nums whitespace-nowrap',
-                  channelCostInfo.mode === 'self'
-                    ? 'text-teal-600/75 dark:text-teal-400/75 font-normal'
-                    : channelCostInfo.mode === 'per_call'
-                      ? 'text-amber-600/90 dark:text-amber-400/90 font-medium'
-                      : 'text-muted-foreground/60'
-                )}
-                title={channelCostInfo.tooltipDetail}
-              >
-                成本 {formatCompactUSD(costUSD)}
-              </span>
+              <>
+                <button
+                  type='button'
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setCostDialogOpen(true)
+                  }}
+                  className={cn(
+                    'group inline-flex items-center gap-1 font-mono text-[10.5px] leading-tight tabular-nums whitespace-nowrap rounded px-1 -mx-1 py-0.5 cursor-pointer text-left transition-colors',
+                    'hover:bg-muted/80 hover:text-foreground',
+                    channelCostInfo.mode === 'self'
+                      ? 'text-teal-600/75 dark:text-teal-400/75 font-normal'
+                      : channelCostInfo.mode === 'per_call'
+                        ? 'text-amber-600/90 dark:text-amber-400/90 font-medium'
+                        : 'text-muted-foreground/75'
+                  )}
+                  title='点击查看成本核算方式与客户实际扣费对比'
+                >
+                  <span className='group-hover:underline'>
+                    成本 {formatCompactUSD(costUSD)}
+                  </span>
+                  <Calculator className='size-2.5 opacity-60 group-hover:opacity-100' />
+                </button>
+                <CostComparisonDialog
+                  log={log}
+                  other={other}
+                  costResult={costResult}
+                  channelCostInfo={channelCostInfo}
+                  pricingModels={pricingModels}
+                  open={costDialogOpen}
+                  onOpenChange={setCostDialogOpen}
+                />
+              </>
             )}
           </div>
         )

@@ -520,6 +520,108 @@ func TestSettleInterruptedRequestIfNeeded(t *testing.T) {
 		assert.True(t, ok)
 		assert.True(t, c.GetBool("partial_stream_settled"))
 	})
+
+	t.Run("Scenario 4: NO_MEDIA_AFTER_STOP wrapped with prompt or image unsafe should NOT be treated as sensitive", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-pro-image-preview-c:generateContent", nil)
+
+		info := &relaycommon.RelayInfo{
+			IsStream:        false,
+			UserId:          1,
+			ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 453},
+			OriginModelName: "gemini-3-pro-image-preview-c",
+			StartTime:       time.Now().Add(-2 * time.Second),
+		}
+		info.SetEstimatePromptTokens(120)
+
+		setting.ChargeSensitiveWordsPromptEnabled = true
+		defer func() { setting.ChargeSensitiveWordsPromptEnabled = false }()
+
+		apiErr := types.WithOpenAIError(types.OpenAIError{
+			Message: "prompt or image unsafe: image generation failed: NO_MEDIA_AFTER_STOP (finishReason=STOP) (textReturned=true)",
+			Type:    "new_api_error",
+			Code:    "prompt or image unsafe",
+		}, http.StatusUnavailableForLegalReasons)
+
+		assert.False(t, IsUpstreamContentFilterError(apiErr))
+		assert.False(t, ShouldSettleSensitiveWords(c, info, apiErr))
+		ok := SettleInterruptedRequestIfNeeded(c, info, nil, apiErr)
+		assert.False(t, ok)
+		assert.False(t, c.GetBool("partial_stream_settled"))
+	})
 }
 
+// A failed image request must not become a fixed-price charge merely because
+// the upstream reported prompt tokens or sent streaming headers.
+type imageFailureBilling struct {
+	recordingBillingSettler
+	charges []int
+	refunds int
+}
 
+func (b *imageFailureBilling) Settle(quota int) error {
+	b.charges = append(b.charges, quota)
+	return nil
+}
+func (b *imageFailureBilling) Refund(*gin.Context) { b.refunds++ }
+
+func TestFailedImagesAreNotBilled(t *testing.T) {
+	old := setting.ChargeSensitiveWordsPromptEnabled
+	setting.ChargeSensitiveWordsPromptEnabled = true
+	t.Cleanup(func() { setting.ChargeSensitiveWordsPromptEnabled = old })
+	for _, tc := range []struct {
+		name, model, mapped, reason string
+		request                     dto.Request
+		code                        int
+	}{
+		{name: "screenshot safety rejection", model: "gemini-3-pro-image-preview-c", reason: "prohibited_content", code: 400},
+		{name: "mapped alias", model: "banana-pro", mapped: "nano-banana-pro", reason: "SAFETY", code: 400},
+		{name: "timeout", model: "gpt-image-1", reason: "upstream_timeout", code: 504},
+		{name: "disconnect", model: "gemini-3-pro-image-preview", reason: "client_canceled", code: 499},
+		{name: "explicit image endpoint", request: &dto.ImageRequest{}, reason: "content_filter", code: 400},
+		{name: "custom model image modality", model: "custom", request: &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{ResponseModalities: []string{"TEXT", "IMAGE"}}}, reason: "gemini_block_reason=SAFETY", code: 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			common.SetContextKey(ctx, constant.ContextKeyAdminRejectReason, tc.reason)
+			billing := &imageFailureBilling{}
+			info := &relaycommon.RelayInfo{OriginModelName: tc.model, Request: tc.request, Billing: billing,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: tc.mapped}, IsStream: true,
+				ReceivedResponseCount: 3, FirstResponseTime: time.Now()}
+			info.PriceData.UsePrice = true
+			info.PriceData.ModelPrice = 0.055
+			info.PriceData.GroupRatioInfo.GroupRatio = 1
+			usage := &dto.Usage{PromptTokens: 534, TotalTokens: 534}
+			apiErr := types.NewErrorWithStatusCode(errors.New(tc.reason), types.ErrorCodePromptBlocked, tc.code)
+			require.True(t, IsImageGenerationRequest(info))
+			assert.False(t, ShouldSettleSensitiveWords(ctx, info, apiErr))
+			assert.False(t, SettleInterruptedRequestIfNeeded(ctx, info, usage, apiErr))
+			assert.False(t, SettleSensitiveWords(ctx, info, usage, apiErr))
+			assert.False(t, ChargeViolationFeeIfNeeded(ctx, info, WrapAsViolationFeeGrokCSAM(apiErr)))
+			PostTextConsumeQuota(ctx, info, usage, nil)
+			assert.Empty(t, billing.charges)
+			assert.Equal(t, 1, billing.refunds)
+		})
+	}
+	t.Run("text safety billing policy remains applicable", func(t *testing.T) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		info := &relaycommon.RelayInfo{OriginModelName: "gemini-3-pro"}
+		err := types.NewErrorWithStatusCode(errors.New("SAFETY"), types.ErrorCodePromptBlocked, 400)
+		assert.False(t, IsImageGenerationRequest(info))
+		assert.True(t, ShouldSettleSensitiveWords(ctx, info, err))
+	})
+}
+
+func TestSuccessfulImageFixedPriceIsStillCharged(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{OriginModelName: "gemini-3-pro-image-preview-c"}
+	info.PriceData.UsePrice = true
+	info.PriceData.ModelPrice = 0.055
+	info.PriceData.GroupRatioInfo.GroupRatio = 1
+	// An image may be returned without completion-token accounting. Zero output
+	// tokens alone must not waive a successful per-request charge.
+	summary := calculateTextQuotaSummary(ctx, info, &dto.Usage{PromptTokens: 534, TotalTokens: 534})
+	assert.Equal(t, int(0.055*common.QuotaPerUnit), summary.Quota)
+}

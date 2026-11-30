@@ -52,10 +52,22 @@ func TestShouldRetryRecoverableUpstreamFailures(t *testing.T) {
 		types.NewOpenAIError(errors.New("insufficient credit"), types.ErrorCodeBadResponseStatusCode, http.StatusForbidden),
 		types.NewErrorWithStatusCode(errors.New("no available capacity"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry()),
 		types.NewOpenAIError(errors.New("Unable to process input image. Please retry or report in https://..."), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
-		// 上游返回 500 敏感词或内容安全拦截，必须允许重试换下一个渠道
-		types.NewErrorWithStatusCode(errors.New("sensitive_words_detected"), types.ErrorCodeSensitiveWordsDetected, http.StatusInternalServerError),
+		// 上游渠道安全策略拦截（如 Prompt rejected by security policy: prohibited or sensitive content detected），必须顺延重试其他可用渠道
+		types.NewOpenAIError(errors.New("status_code=500, Prompt rejected by security policy: prohibited or sensitive content detected (rule: 性交描写)"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
+		types.NewOpenAIError(errors.New("Prompt rejected by security policy: prohibited or sensitive content detected (rule: csam)"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
+		types.NewOpenAIError(errors.New("status_code=400, Prompt rejected by security policy"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
 		types.NewOpenAIError(errors.New("status_code=500, sensitive_words_detected"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
+		types.NewOpenAIError(errors.New("status_code=500, sensitive_words_detected (request id: 202611011717338040124458268d9d6YwwbgC48)"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
 		types.NewOpenAIError(errors.New("status_code=500, prompt was blocked by content filter"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
+		// 上游返回 451 prompt or image unsafe 或单渠道敏感词风控，即使未配置 451 状态码重试也必须允许顺延重试其他渠道
+		types.WithOpenAIError(types.OpenAIError{Message: "prompt or image unsafe", Type: "openai_error", Code: "prompt or image unsafe"}, http.StatusUnavailableForLegalReasons),
+		types.WithOpenAIError(types.OpenAIError{Message: "sensitive_words_detected", Type: "openai_error", Code: "sensitive_words_detected"}, http.StatusBadRequest),
+		// 上游中转站返回 429 model_not_found / 413 负载过大 / 400 内容安全策略拦截，必须允许切换渠道重试
+		types.WithOpenAIError(types.OpenAIError{Message: "The model is temporarily overloaded or unavailable. Please try again later.", Type: "openai_error", Code: "model_not_found"}, http.StatusTooManyRequests),
+		types.NewOpenAIError(errors.New("bad response status code 413"), types.ErrorCodeBadResponseStatusCode, http.StatusRequestEntityTooLarge),
+		types.NewOpenAIError(errors.New("The request was rejected by the upstream content policy."), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
+		types.NewOpenAIError(errors.New("image generation failed: IMAGE_SAFETY: Unable to show the generated image."), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
+		types.NewOpenAIError(errors.New("The model declined this image request with an empty-content refusal on multiple accounts"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
 		// 上游代理或特定能力不支持错误（如 AI Studio ProxyUnaryCall HTTP 400 PROXY_GENERATION_DISABLED），必须允许重试换顺序下一个渠道
 		types.NewOpenAIError(errors.New("status_code=400, AI Studio ProxyUnaryCall 返回 HTTP 400、协议错误码 3: PROXY_GENERATION_DISABLED: generateContent is not supported"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
 		types.NewOpenAIError(errors.New("status_code=400, image generation failed: NO_MEDIA_AFTER_STOP (finishReason=STOP) (textReturned=true)"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
@@ -76,8 +88,13 @@ func TestShouldRetryLocalSensitiveWordsRejectsRetry(t *testing.T) {
 func TestShouldRetryRejectsNonRecoverableUpstreamFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(nil)
-	err := types.NewOpenAIError(errors.New("invalid argument"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest)
-	require.False(t, shouldRetry(ctx, err, 1))
+	// 本地客户端请求体错误不可重试
+	localErr := types.NewErrorWithStatusCode(errors.New("bad request body"), types.ErrorCodeBadRequestBody, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	require.False(t, shouldRetry(ctx, localErr, 1))
+
+	// 上游渠道返回 400（如单渠道参数不兼容或上游限制）属于非请求体报错，必须重试其他渠道
+	upstreamErr := types.NewOpenAIError(errors.New("invalid argument"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest)
+	require.True(t, shouldRetry(ctx, upstreamErr, 1))
 }
 
 func TestRetrySelectionFailurePreservesPreviousUpstreamError(t *testing.T) {
@@ -142,4 +159,18 @@ func TestIsHostLevelFailure(t *testing.T) {
 	authErr := types.NewOpenAIError(errors.New("invalid api key"), types.ErrorCodeChannelInvalidKey, http.StatusUnauthorized)
 	require.False(t, isHostLevelFailure(authErr))
 }
+
+func TestShouldRetrySensitiveWordsOverridesChannelAffinitySkipRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(nil)
+	ctx.Set("channel_affinity_skip_retry_on_failure", true)
+
+	sensitiveErr := types.NewOpenAIError(
+		errors.New("status_code=500, sensitive_words_detected (request id: 202611011717338040124458268d9d6YwwbgC48)"),
+		types.ErrorCodeBadResponseStatusCode,
+		http.StatusInternalServerError,
+	)
+	require.True(t, shouldRetry(ctx, sensitiveErr, 1))
+}
+
 

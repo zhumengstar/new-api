@@ -619,10 +619,6 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		if info.ReceivedResponseCount > 0 && common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason) == "" && !isGeminiDownstreamStop(c, info) && streamErr == nil {
 			if blockReason, isSafety := DetectGeminiBlockReasonFromText(lastErrStr); isSafety {
 				common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s (upstream_empty_stream_after: %s)", blockReason, lastErrStr))
-			} else if lastErrStr != "" {
-				common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=PROHIBITED_CONTENT (upstream_empty_stream_after: %s)", lastErrStr))
-			} else {
-				common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_block_reason=PROHIBITED_CONTENT (upstream_empty_stream)")
 			}
 		}
 		logger.LogWarn(c, fmt.Sprintf("GEMINI_STREAM_ZERO_TOKEN_DEBUG: req_id=%s, model=%s, recv_count=%d, has_usage=%v, prompt_tok=%d, cand_tok=%d, reject_reason=%s, last_err=%s, raw_frames=%v",
@@ -636,6 +632,10 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	}
 
 	if streamErr != nil {
+		if !info.HasStreamContentSent() && !hasRealStreamOutput && responseText.Len() == 0 && imageCount == 0 {
+			info.ReceivedResponseCount = 0
+			return nil, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponse, http.StatusBadGateway)
+		}
 		return usage, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() {
@@ -756,8 +756,21 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 		return usage, err
 	}
 
-	if !info.HasStreamContentSent() && strings.TrimSpace(responseTextBuilder.String()) == "" && len(toolCallIndexByChoice) == 0 && !strings.Contains(common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason), "gemini_block_reason=") {
+	if !info.HasStreamContentSent() && strings.TrimSpace(responseTextBuilder.String()) == "" && len(toolCallIndexByChoice) == 0 {
+		if info.ChannelOtherSettings.IsDirectEmptyResponseEnabled() {
+			logger.LogInfo(c, fmt.Sprintf("upstream gemini returned empty stream response, direct empty response enabled on channel #%d, req_id=%s, model=%s", info.ChannelId, c.GetString(common.RequestIdKey), info.UpstreamModelName))
+			response := helper.GenerateFinalUsageResponse(id, createAt, info.UpstreamModelName, *usage)
+			_ = handleFinalStream(c, info, response)
+			return usage, nil
+		}
 		info.ReceivedResponseCount = 0
+		if strings.Contains(common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason), "gemini_block_reason=") {
+			return usage, types.NewOpenAIError(
+				fmt.Errorf("gemini safety block: %s", common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)),
+				types.ErrorCodePromptBlocked,
+				http.StatusBadRequest,
+			)
+		}
 		statusCode := http.StatusBadGateway
 		errMsg := "upstream gemini returned empty stream response"
 		if resp != nil && resp.Request != nil && resp.Request.Context().Err() != nil && (c == nil || c.Request == nil || c.Request.Context().Err() == nil) {
@@ -817,7 +830,14 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 				},
 			}
 		} else {
-			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
+			isClientTimeout := service.IsClientCanceled(c, nil) ||
+				(c.Request != nil && c.Request.Context().Err() != nil) ||
+				(info != nil && !info.StartTime.IsZero() && time.Since(info.StartTime) >= 150*time.Second)
+			if isClientTimeout {
+				common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "client_canceled")
+			} else {
+				common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
+			}
 			newAPIError := types.NewOpenAIError(
 				errors.New("empty response from Gemini API"),
 				types.ErrorCodeEmptyResponse,

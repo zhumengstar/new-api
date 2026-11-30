@@ -68,19 +68,102 @@ export interface SourceChannelBrief {
   channel_ratio: number
   today_quota: number
   today_income: number
+  today_estimated_cost?: number
+  today_gross_profit?: number
+  today_gross_margin?: number
+}
+
+export interface UpstreamRemoteModelPricing {
+  model_name: string
+  display_name?: string
+  description?: string
+  vendor_name?: string
+  tags?: string
+  quota_type: number // 0 = 按量(token), 1 = 按次(per-call)
+  billing_mode?: string // "classic" | "tiered_expr" | "group_rule" | "v1_models"
+  billing_expr?: string
+  billing_expr_summary?: string
+  model_ratio?: number
+  completion_ratio?: number
+  cache_ratio?: number
+  create_cache_ratio?: number
+  image_ratio?: number
+  audio_ratio?: number
+  audio_completion_ratio?: number
+  model_price?: number
+  raw_call_price?: number
+  effective_call_price?: number
+  raw_input_price?: number
+  raw_output_price?: number
+  raw_cache_read_price?: number
+  raw_cache_write_price?: number
+  effective_input_price?: number
+  effective_output_price?: number
+  effective_cache_read?: number
+  effective_cache_write?: number
+  effective_cache_read_price?: number
+  effective_cache_write_price?: number
+  supported_endpoint_types?: string[]
+  aliases?: string[]
+  model_note?: string
+  media_resolution_ratios?: Record<string, number>
+  media_feature_ratios?: Record<string, number>
+  media_capabilities?: string[]
+  price_source?: string
+}
+
+export interface UpstreamRemoteGroupInfo {
+  group_name: string
+  group_id?: number
+  description?: string
+  raw_ratio: number
+  effective_ratio: number
+  previous_ratio?: number
+  ratio_changed?: boolean
+  ratio_changed_at?: number
+  token_id?: number
+  token_name?: string
+  api_key?: string
+  key_auto_created?: boolean
+  is_user_accessible?: boolean
+  account_verified?: boolean
+  model_count?: number
+  models?: UpstreamRemoteModelPricing[]
+  updated_at?: number
+}
+
+export interface UpstreamRatioChangeAlert {
+  id: string
+  base_url?: string
+  group_name: string
+  old_ratio?: number
+  new_ratio?: number
+  old_raw_ratio?: number
+  new_raw_ratio?: number
+  old_effective_ratio?: number
+  new_effective_ratio?: number
+  old_eff_ratio?: number
+  new_eff_ratio?: number
+  detected_at: number
+  acknowledged?: boolean
 }
 
 export interface UpstreamSourceDTO {
   base_url: string
   display_base_url: string
+  merged_base_urls?: string[]
   dashboard_url?: string
   upstream_username?: string
   upstream_password?: string
+  upstream_user_id?: string
+  upstream_access_token?: string
   upstream_platform?: string
   cost_discount_scale?: number
   upstream_balance?: number
+  upstream_raw_balance?: number
   upstream_used_quota?: number
   upstream_updated_at?: number
+  created_at?: number
   wechat_name: string
   channel_count: number
   enabled_channel_count: number
@@ -104,7 +187,23 @@ export interface UpstreamSourceDTO {
   today_estimated_cost?: number
   today_gross_profit?: number
   today_gross_margin?: number
+  configured_gross_margin?: number
+  upstream_groups?: UpstreamRemoteGroupInfo[]
+  upstream_group_count?: number
+  ratio_change_alerts?: UpstreamRatioChangeAlert[]
   group_incomes?: Record<string, GroupIncomeItem>
+}
+
+export interface SyncUpstreamGroupsResponse {
+  base_url: string
+  dashboard_url: string
+  platform: string
+  cost_discount_scale: number
+  groups: UpstreamRemoteGroupInfo[]
+  alerts: UpstreamRatioChangeAlert[]
+  created_keys_count: number
+  changed_ratios_count: number
+  synced_at: number
 }
 
 export interface ChannelIncomeItem {
@@ -128,6 +227,8 @@ export interface UpdateUpstreamSourceRequest {
   dashboard_url?: string
   upstream_username?: string
   upstream_password?: string
+  upstream_user_id?: string
+  upstream_access_token?: string
   upstream_platform?: string
   cost_discount_scale?: number
   upstream_balance?: number
@@ -149,6 +250,8 @@ export interface ProbeUpstreamSourceRequest {
   dashboard_url?: string
   upstream_username?: string
   upstream_password?: string
+  upstream_user_id?: string
+  upstream_access_token?: string
   upstream_platform?: string
   cost_discount_scale?: number
 }
@@ -157,9 +260,12 @@ export interface ProbeUpstreamSourceResponse {
   base_url: string
   dashboard_url: string
   platform: string
+  balance_updated?: boolean
   upstream_balance?: number
+  upstream_raw_balance?: number
   upstream_used_quota?: number
   upstream_updated_at?: number
+  created_at?: number
   detected_group_ratios?: Record<string, number>
   detected_model_call_prices?: Record<string, number>
   cost_discount_scale?: number

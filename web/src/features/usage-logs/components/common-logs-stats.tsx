@@ -66,7 +66,7 @@ export function CommonLogsStats() {
   const { t } = useTranslation()
   const { isAdminView: isAdmin } = useLogsViewScope()
   const searchParams = route.useSearch()
-  const { sensitiveVisible, autoRefresh, refreshTrigger } =
+  const { sensitiveVisible, autoRefresh, refreshTrigger, logProfitSummary } =
     useUsageLogsContext()
 
   const { data: stats, isLoading } = useQuery({
@@ -151,6 +151,71 @@ export function CommonLogsStats() {
           cardClass='border-emerald-500/20 bg-emerald-500/[0.06]'
           valueClass='text-emerald-700 dark:text-emerald-300'
           title={t('Current Minute Spend (MPM)') || '最近一分钟消耗金额 (MPM)'}
+        />
+      )}
+      {isAdmin && (
+        <StatBadge
+          label='PPM'
+          value={
+            sensitiveVisible
+              ? (() => {
+                  if (!logProfitSummary || logProfitSummary.logCount === 0) {
+                    return '$0'
+                  }
+                  // 1. 全局分钟流水金额 (USD)
+                  const mpmUSD = (stats?.mpm ?? 0) / 500_000
+                  // 2. 样本日志的实际销售利润率 (Profit Margin)
+                  const marginRatio =
+                    logProfitSummary.totalIncomeUSD > 0
+                      ? logProfitSummary.totalProfitUSD / logProfitSummary.totalIncomeUSD
+                      : 0
+
+                  // 3. 按照前面统计的分钟请求统一口径计算 PPM
+                  // 若有分钟级流水 mpmUSD，则 PPM = mpmUSD * marginRatio，确保 PPM / MPM 严格等于利润率百分比
+                  const ppmUSD =
+                    mpmUSD > 0
+                      ? mpmUSD * marginRatio
+                      : (typeof logProfitSummary.logPpmUSD === 'number'
+                          ? logProfitSummary.logPpmUSD
+                          : logProfitSummary.totalProfitUSD)
+
+                  const ppmQuota = Math.round(ppmUSD * 500_000)
+                  const marginPercent = marginRatio * 100
+                  const isPositive = marginPercent >= 0
+                  const marginText = ` (${isPositive ? '+' : ''}${marginPercent.toFixed(1)}%)`
+                  return `${formatLogQuota(ppmQuota)}${marginText}`
+                })()
+              : '••••'
+          }
+          accent={
+            (logProfitSummary?.totalProfitUSD ?? 0) >= 0
+              ? 'bg-teal-500'
+              : 'bg-rose-500'
+          }
+          cardClass={
+            (logProfitSummary?.totalProfitUSD ?? 0) >= 0
+              ? 'border-teal-500/20 bg-teal-500/[0.06]'
+              : 'border-rose-500/20 bg-rose-500/[0.06]'
+          }
+          valueClass={
+            (logProfitSummary?.totalProfitUSD ?? 0) >= 0
+              ? 'text-teal-700 dark:text-teal-300'
+              : 'text-rose-700 dark:text-rose-300'
+          }
+          title={
+            logProfitSummary && logProfitSummary.logCount > 0
+              ? (() => {
+                  const mpmUSD = (stats?.mpm ?? 0) / 500_000
+                  const marginRatio =
+                    logProfitSummary.totalIncomeUSD > 0
+                      ? logProfitSummary.totalProfitUSD / logProfitSummary.totalIncomeUSD
+                      : 0
+                  const ppmUSD = mpmUSD > 0 ? mpmUSD * marginRatio : logProfitSummary.totalProfitUSD
+                  const marginPercent = marginRatio * 100
+                  return `【分钟请求利润统计 (PPM/MPM 统一口径)】\n全网每分钟流水 (MPM): $${mpmUSD.toFixed(4)}\n全网每分钟净利 (PPM): $${ppmUSD.toFixed(4)}\n全网净利润率 (PPM/MPM): ${marginPercent >= 0 ? '+' : ''}${marginPercent.toFixed(1)}%\n────────────────────\n参考当前列表样本: ${logProfitSummary.logCount} 笔\n样本客户实付: $${logProfitSummary.totalIncomeUSD.toFixed(4)}\n样本渠道外采: $${logProfitSummary.externalCostUSD.toFixed(4)}\n样本实际净利: $${logProfitSummary.totalProfitUSD.toFixed(4)}`
+                })()
+              : '最近一分钟利润 (PPM · 根据分钟请求与日志按量成本倍率/单价重新核算)'
+          }
         />
       )}
     </div>

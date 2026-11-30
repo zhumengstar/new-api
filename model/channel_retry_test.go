@@ -158,7 +158,7 @@ func TestBuildEffectiveRetryExcludedChannelIdsNeverRepeatsTriedChannelAndFollows
 	})
 
 	// 1. Single-channel scenario (#438): once #438 is tried once, retry must NOT select #438 again.
-	excludedSingle := BuildEffectiveRetryExcludedChannelIds("Gemini组", "gemini-4-argon", 0, nil, nil, map[int]int{438: 1}, 438, true, true)
+	excludedSingle := BuildEffectiveRetryExcludedChannelIds("Gemini组", "gemini-4-argon", 0, nil, nil, map[int]int{438: 1}, 438, false, true)
 	require.True(t, excludedSingle[438], "tried channel #438 must be excluded on retry")
 	chSingle, err := GetRandomSatisfiedChannelForUserExcluding("Gemini组", "gemini-4-argon", 0, 0, nil, excludedSingle)
 	require.NoError(t, err)
@@ -171,7 +171,7 @@ func TestBuildEffectiveRetryExcludedChannelIdsNeverRepeatsTriedChannelAndFollows
 	lastTried := 10
 	expectedOrder := []int{11, 12, 21, 20}
 	for _, expectedId := range expectedOrder {
-		excluded := BuildEffectiveRetryExcludedChannelIds("Gemini组", "gemini-3-flash", 0, nil, nil, triedCounts, lastTried, true, true)
+		excluded := BuildEffectiveRetryExcludedChannelIds("Gemini组", "gemini-3-flash", 0, nil, nil, triedCounts, lastTried, false, true)
 		ch, err := GetRandomSatisfiedChannelForUserExcluding("Gemini组", "gemini-3-flash", 0, 0, nil, excluded)
 		require.NoError(t, err)
 		require.NotNil(t, ch)
@@ -180,8 +180,8 @@ func TestBuildEffectiveRetryExcludedChannelIdsNeverRepeatsTriedChannelAndFollows
 		lastTried = ch.Id
 	}
 
-	// After all 5 channels have been tried once, the next retry must return nil.
-	excludedAll := BuildEffectiveRetryExcludedChannelIds("Gemini组", "gemini-3-flash", 0, nil, nil, triedCounts, lastTried, true, true)
+	// 3. After all candidate channels have been tried once, the next retry MUST return nil (no repeated attempts on same channels)
+	excludedAll := BuildEffectiveRetryExcludedChannelIds("Gemini组", "gemini-3-flash", 0, nil, nil, triedCounts, lastTried, false, true)
 	chAfterAll, err := GetRandomSatisfiedChannelForUserExcluding("Gemini组", "gemini-3-flash", 0, 0, nil, excludedAll)
 	require.NoError(t, err)
 	require.Nil(t, chAfterAll, "must stop retrying once all candidate channels have been tried once")

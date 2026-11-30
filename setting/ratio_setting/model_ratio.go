@@ -392,10 +392,34 @@ func GetModelRatio(name string) (float64, bool, string) {
 	name = FormatMatchingModelName(name)
 
 	ratio, ok := modelRatioMap.Get(name)
-	if !ok {
-		return 37.5, operation_setting.SelfUseModeEnabled, name
+	if ok {
+		return ratio, true, name
 	}
-	return ratio, true, name
+
+	// 智能剥离常见衍生后缀进行回退匹配（例如 -fast, -preview, -low, -high, -medium, -tiered, -c, -thinking 等）
+	suffixes := []string{"-fast", "-preview", "-low", "-high", "-medium", "-tiered", "-c", "-thinking"}
+	for _, suffix := range suffixes {
+		if strings.HasSuffix(name, suffix) {
+			trimmed := strings.TrimSuffix(name, suffix)
+			if r, found := modelRatioMap.Get(trimmed); found {
+				return r, true, trimmed
+			}
+		}
+	}
+
+	// 若包含 flash, lite, mini, haiku 等轻量模型特征，兜底不应为高昂的 37.5，避免虚报价格放大 100 倍
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, "flash-lite") {
+		return 0.125, true, name
+	}
+	if strings.Contains(lower, "flash") {
+		return 0.375, true, name
+	}
+	if strings.Contains(lower, "haiku") || strings.Contains(lower, "mini") {
+		return 0.5, true, name
+	}
+
+	return 37.5, operation_setting.SelfUseModeEnabled, name
 }
 
 func DefaultModelRatio2JSONString() string {
@@ -713,9 +737,17 @@ func GetAudioCompletionRatioCopy() map[string]float64 {
 
 // RoutingMatchModelName returns the name used for channel-ability and token-limit
 // fallback matching: strip @ modifiers and legacy aliases first, then apply
-// wildcard normalization.
+// wildcard normalization, count-based (-c) suffix stripping, and preview suffix mapping.
 func RoutingMatchModelName(name string) string {
-	return FormatMatchingModelName(hostreasoning.BaseModelName(name))
+	base := hostreasoning.BaseModelName(name)
+	if strings.HasSuffix(base, "-c") && len(base) > 2 {
+		base = strings.TrimSuffix(base, "-c")
+	}
+	// 智能识别 preview 预览版模型对齐基础模型能力池 (如 gemini-3.1-flash-lite-preview -> gemini-3.1-flash-lite)
+	if strings.HasSuffix(base, "-preview") && len(base) > 8 {
+		base = strings.TrimSuffix(base, "-preview")
+	}
+	return FormatMatchingModelName(base)
 }
 
 // HasConfiguredModelRatio reports whether name has an explicit ratio entry

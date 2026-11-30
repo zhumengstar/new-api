@@ -1,0 +1,134 @@
+[
+  {
+    "url": "https://claudefoy.com",
+    "status_ok": true,
+    "system_name": "ClaudeFoy",
+    "turnstile_check": true,
+    "turnstile_site_key": "0x4AAAAAAEOvRLCtyUkjKy1u",
+    "email_verification": false,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "Turnstile token 为空",
+    "login_msg_u1378484330": "Turnstile token 为空"
+  },
+  {
+    "url": "https://api.opusapi.store",
+    "status_ok": true,
+    "system_name": "Hub",
+    "turnstile_check": false,
+    "turnstile_site_key": "",
+    "email_verification": false,
+    "register_enabled": false,
+    "login_msg_1378484330@qq.com": "Username or password is incorrect, or user has been banned",
+    "login_msg_u1378484330": "Username or password is incorrect, or user has been banned"
+  },
+  {
+    "url": "https://foxrouter.org",
+    "status_ok": true,
+    "system_name": "FoxRouter",
+    "turnstile_check": true,
+    "turnstile_site_key": "0x4AAAAAAEGBqst_6XV04SLn",
+    "email_verification": false,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "Turnstile token is empty",
+    "login_msg_u1378484330": "Turnstile token is empty"
+  },
+  {
+    "url": "https://91tokenai.top",
+    "status_ok": true,
+    "system_name": "91token",
+    "turnstile_check": true,
+    "turnstile_site_key": "0x4AAAAAAEgI30yEuuMsiw9B",
+    "email_verification": true,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "Turnstile token 为空",
+    "login_msg_u1378484330": "Turnstile token 为空"
+  },
+  {
+    "url": "https://api-models.com",
+    "status_ok": true,
+    "system_name": "API Models",
+    "turnstile_check": true,
+    "turnstile_site_key": "0x4AAAAAAD-CS43hsNP-xLoe",
+    "email_verification": true,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "Turnstile token is empty",
+    "login_msg_u1378484330": "Turnstile token is empty"
+  },
+  {
+    "url": "https://api.zcapi.xyz",
+    "status_ok": true,
+    "system_name": "zc-api",
+    "turnstile_check": true,
+    "turnstile_site_key": "0x4AAAAAADqbAWq2nepm53ob",
+    "email_verification": true,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "Turnstile token is empty",
+    "login_msg_u1378484330": "Turnstile token is empty"
+  },
+  {
+    "url": "https://coai.fjk.qzz.io",
+    "status_ok": true,
+    "system_name": "Co API",
+    "turnstile_check": true,
+    "turnstile_site_key": "0x4AAAAAADr6B8KqS0CCi4II",
+    "email_verification": false,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "Turnstile token is empty",
+    "login_msg_u1378484330": "Turnstile token is empty"
+  },
+  {
+    "url": "https://tk1688.com",
+    "status_ok": true,
+    "system_name": "词元交易市场",
+    "turnstile_check": true,
+    "turnstile_site_key": "0x4AAAAAAFWWJjufWJR_QNA3",
+    "email_verification": true,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "Turnstile token 为空",
+    "login_msg_u1378484330": "Turnstile token 为空"
+  },
+  {
+    "url": "https://tokenshengsheng.com",
+    "status_ok": true,
+    "system_name": "省省AI",
+    "turnstile_check": false,
+    "turnstile_site_key": "",
+    "email_verification": true,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "用户名或密码错误，或用户已被封禁",
+    "login_msg_u1378484330": "用户名或密码错误，或用户已被封禁"
+  },
+  {
+    "url": "https://a6api.vip",
+    "status_ok": true,
+    "system_name": "A6api-Token聚合站",
+    "turnstile_check": false,
+    "turnstile_site_key": "",
+    "email_verification": true,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "Verification code is incorrect or expired, please refresh and try again",
+    "login_msg_u1378484330": "Verification code is incorrect or expired, please refresh and try again"
+  },
+  {
+    "url": "https://gpt.teamsoclo.site",
+    "status_ok": true,
+    "system_name": "TeamSocLo",
+    "turnstile_check": true,
+    "turnstile_site_key": "0x4AAAAAADvCZ8ye6eGj1sIN",
+    "email_verification": false,
+    "register_enabled": false,
+    "login_msg_1378484330@qq.com": "Turnstile token 为空",
+    "login_msg_u1378484330": "Turnstile token 为空"
+  },
+  {
+    "url": "https://zendigikey.shop",
+    "status_ok": true,
+    "system_name": "Zen API",
+    "turnstile_check": false,
+    "turnstile_site_key": "",
+    "email_verification": true,
+    "register_enabled": true,
+    "login_msg_1378484330@qq.com": "Username or password is incorrect, or user has been banned",
+    "login_msg_u1378484330": "Username or password is incorrect, or user has been banned"
+  }
+]

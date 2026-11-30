@@ -99,6 +99,24 @@ type ChannelOtherSettings struct {
 	AllowBindUsersOtherChannels bool `json:"allow_bind_users_other_channels,omitempty"`
 	// AllowOtherUsers 配置了 AllowedUserIds 时，是否允许未在列表中的其他普通用户请求本渠道（false=仅绑定客户可请求，true=其他用户也可请求本渠道）
 	AllowOtherUsers bool `json:"allow_other_users,omitempty"`
+	// UserDisabledModels 针对指定用户单独禁用本渠道某些模型的规则列表
+	UserDisabledModels []ChannelUserDisabledModelRule `json:"user_disabled_models,omitempty"`
+	// DirectEmptyResponseEnabled 开启后，当该渠道遇到流式未吐字空回时，直接以正常空响应交付下游客户端，不触发自动拦截并换渠道重试
+	DirectEmptyResponseEnabled bool `json:"direct_empty_response_enabled,omitempty"`
+}
+
+type ChannelUserDisabledModelRule struct {
+	UserId int      `json:"user_id"`         // 受限的用户ID
+	Models []string `json:"models"`          // 禁用的模型列表（如 ["gemini-3.8-flash"]）
+	Group  string   `json:"group,omitempty"` // 适用分组（可选，空或 "*" 表示全部生效）
+	Remark string   `json:"remark,omitempty"`// 备注原因
+}
+
+func (s *ChannelOtherSettings) IsDirectEmptyResponseEnabled() bool {
+	if s == nil {
+		return false
+	}
+	return s.DirectEmptyResponseEnabled
 }
 
 func (s *ChannelOtherSettings) IsOpenRouterEnterprise() bool {

@@ -174,6 +174,25 @@ func TestGetAllChannelsSortsByGroup(t *testing.T) {
 	assert.Equal(t, []string{"group-b-p20", "group-b-p10", "group-a"}, names)
 }
 
+func TestGetAllChannelsForSourceCost(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.Exec("DELETE FROM channels").Error)
+
+	u1 := "https://api.example.com"
+	channels := []Channel{
+		{Name: "ch1", Key: "secret-key-123456", Group: "default", BaseURL: &u1, Status: 1},
+	}
+	require.NoError(t, DB.Create(&channels).Error)
+
+	got, err := GetAllChannelsForSourceCost()
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "ch1", got[0].Name)
+	assert.Equal(t, u1, got[0].GetBaseURL())
+	assert.Equal(t, "default", got[0].Group)
+	assert.Equal(t, "", got[0].Key)
+}
+
 func TestGetChannelApiAddresses(t *testing.T) {
 	truncateTables(t)
 	require.NoError(t, DB.Exec("DELETE FROM channels").Error)

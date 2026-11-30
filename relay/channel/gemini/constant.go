@@ -88,9 +88,7 @@ func DetectGeminiBlockReasonFromText(text string) (string, bool) {
 		return "BLOCKLIST", true
 	case strings.Contains(upper, "SPII"):
 		return "SPII", true
-	case strings.Contains(upper, "SENSITIVE_WORDS_DETECTED") ||
-		strings.Contains(upper, "SENSITIVE WORDS") ||
-		strings.Contains(upper, "CONTENT POLICY BLOCKED") ||
+	case strings.Contains(upper, "CONTENT POLICY BLOCKED") ||
 		strings.Contains(upper, "PROHIBITED USE POLICY"):
 		return "PROHIBITED_CONTENT", true
 	case strings.Contains(upper, "SAFETY"):

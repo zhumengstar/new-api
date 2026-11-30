@@ -172,8 +172,23 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
+	isEmptyStreamBeforeClientSend := !info.HasStreamContentSent() &&
+		strings.TrimSpace(responseTextBuilder.String()) == "" &&
+		toolCount == 0 &&
+		len(streamFunctionCallNames) == 0
+
+	if isEmptyStreamBeforeClientSend && lastStreamData != "" {
+		var errResp dto.OpenAITextResponse
+		if common.UnmarshalJsonStr(lastStreamData, &errResp) == nil {
+			if oaiError := errResp.GetOpenAIError(); oaiError != nil && (oaiError.Message != "" || oaiError.Type != "" || oaiError.Code != "") {
+				info.ReceivedResponseCount = 0
+				return nil, types.WithOpenAIError(*oaiError, http.StatusBadGateway)
+			}
+		}
+	}
+
 	if info.RelayFormat == types.RelayFormatOpenAI {
-		if shouldSendLastResp {
+		if shouldSendLastResp && !isEmptyStreamBeforeClientSend {
 			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 	}
@@ -197,6 +212,11 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 
 	if !info.HasStreamContentSent() && strings.TrimSpace(responseTextBuilder.String()) == "" && toolCount == 0 && len(streamFunctionCallNames) == 0 {
+		if info.ChannelOtherSettings.IsDirectEmptyResponseEnabled() {
+			logger.LogInfo(c, fmt.Sprintf("upstream returned empty stream response, direct empty response enabled on channel #%d, req_id=%s, model=%s", info.ChannelId, c.GetString(common.RequestIdKey), model))
+			HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
+			return usage, nil
+		}
 		info.ReceivedResponseCount = 0
 		statusCode := http.StatusBadGateway
 		errMsg := "upstream returned empty stream response"
@@ -290,8 +310,12 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && (oaiError.Type != "" || oaiError.Message != "" || oaiError.Code != "") {
+		errStatusCode := resp.StatusCode
+		if errStatusCode >= 200 && errStatusCode < 300 {
+			errStatusCode = http.StatusInternalServerError
+		}
+		return nil, types.WithOpenAIError(*oaiError, errStatusCode)
 	}
 
 	for _, choice := range simpleResponse.Choices {

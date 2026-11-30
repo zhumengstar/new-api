@@ -463,11 +463,7 @@ func encodeFilePlaceholder(placeholder map[string]any, form *multipart.Form, lim
 		_ = os.MkdirAll(dir, 0755)
 		filePath := filepath.Join(dir, filename)
 		_ = os.WriteFile(filePath, data, 0644)
-		serverAddress := system_setting.ServerAddress
-		if serverAddress == "" || strings.Contains(serverAddress, "localhost") || strings.Contains(serverAddress, "127.0.0.1") {
-			serverAddress = "https://vip.muling.store"
-		}
-		serverAddress = strings.TrimSuffix(serverAddress, "/")
+		serverAddress := strings.TrimSuffix(strings.TrimSpace(system_setting.ServerAddress), "/")
 		return serverAddress + "/generated-images/" + filename, nil
 	}
 	encoded := base64.StdEncoding.EncodeToString(data)

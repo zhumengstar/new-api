@@ -645,6 +645,11 @@ func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
 	if c == nil {
 		return false
 	}
+	c.Set(ginKeyChannelAffinitySkipRetry, false)
+	if meta, ok := getChannelAffinityMeta(c); ok {
+		meta.SkipRetry = false
+		c.Set(ginKeyChannelAffinityMeta, meta)
+	}
 	cacheKey, _, ok := getChannelAffinityContext(c)
 	if !ok || cacheKey == "" {
 		return false
@@ -656,7 +661,6 @@ func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
 		common.SysError(fmt.Sprintf("channel affinity cache delete current failed: err=%v", err))
 		return false
 	}
-	c.Set(ginKeyChannelAffinitySkipRetry, false)
 	for _, ok := range deleted {
 		if ok {
 			return true

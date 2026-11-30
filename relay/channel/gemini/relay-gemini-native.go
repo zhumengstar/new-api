@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -81,7 +83,14 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 			service.IOCopyBytesGracefully(c, resp, responseBody)
 			return &usage, nil
 		}
-		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
+		isClientTimeout := service.IsClientCanceled(c, nil) ||
+			(c.Request != nil && c.Request.Context().Err() != nil) ||
+			(info != nil && !info.StartTime.IsZero() && time.Since(info.StartTime) >= 150*time.Second)
+		if isClientTimeout {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "client_canceled")
+		} else {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
+		}
 		service.IOCopyBytesGracefully(c, resp, responseBody)
 		return nil, nil
 	}
@@ -166,7 +175,7 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	helper.SetEventStreamHeaders(c)
 
-	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
 		err := helper.StringData(c, data)
 		if err != nil {
 			logger.LogError(c, "failed to write stream data: "+err.Error())
@@ -176,4 +185,15 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 		info.MarkStreamContentSent()
 		return true
 	})
+	if err != nil {
+		return usage, err
+	}
+	if !info.HasStreamContentSent() && strings.Contains(common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason), "gemini_block_reason=") {
+		return usage, types.NewOpenAIError(
+			fmt.Errorf("gemini safety block: %s", common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)),
+			types.ErrorCodePromptBlocked,
+			http.StatusBadRequest,
+		)
+	}
+	return usage, nil
 }

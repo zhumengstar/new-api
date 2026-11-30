@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQueryClient, useIsFetching, useQuery } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
-import { Eye, EyeOff, LogIn, RefreshCw } from 'lucide-react'
+import { Eye, EyeOff, LogIn, PanelRightClose, RefreshCw, ShieldAlert, SlidersHorizontal, X } from 'lucide-react'
 import { useState, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -228,6 +228,7 @@ export function CommonLogsFilterBar<TData>(
   const {
     sensitiveVisible,
     setSensitiveVisible,
+    setSensitiveConfigOpen,
     autoRefresh,
     refreshInterval,
     triggerRefresh,
@@ -246,9 +247,16 @@ export function CommonLogsFilterBar<TData>(
     enabled: !isAdmin,
   })
   const groupOptions = useMemo(() => {
+    const rawAdminGroups = adminGroups?.data
     const groups = isAdmin
-      ? (adminGroups?.data ?? [])
-      : Object.keys(userGroups?.data ?? {})
+      ? (Array.isArray(rawAdminGroups)
+          ? rawAdminGroups
+          : rawAdminGroups && typeof rawAdminGroups === 'object'
+            ? Object.keys(rawAdminGroups)
+            : [])
+      : (userGroups?.data && typeof userGroups.data === 'object'
+          ? Object.keys(userGroups.data)
+          : [])
     const rates = adminGroups?.rates ?? {}
     const quotas =
       (adminGroups as { quotas?: Record<string, number> } | undefined)
@@ -360,7 +368,12 @@ export function CommonLogsFilterBar<TData>(
   })
 
   const modelOptions = useMemo(() => {
-    const list = rankedModelsData?.data ?? []
+    const rawData = rankedModelsData?.data
+    const list = Array.isArray(rawData)
+      ? rawData
+      : Array.isArray(rankedModelsData)
+        ? (rankedModelsData as unknown as string[])
+        : []
     const items = list.map((m) => {
       const style = getFilterCardVisualStyle(m)
       const lower = m.toLowerCase()
@@ -435,7 +448,12 @@ export function CommonLogsFilterBar<TData>(
   })
 
   const userOptions = useMemo(() => {
-    const users = userCandidatesData?.data ?? []
+    const rawUsers = userCandidatesData?.data
+    const users = Array.isArray(rawUsers)
+      ? rawUsers
+      : Array.isArray(userCandidatesData)
+        ? userCandidatesData
+        : []
     const items = users.map((u) => {
       const todayQuota = u.today_consumed_quota || 0
       const dailyQuota = Math.max(u.daily_consumed_quota || 0, todayQuota)
@@ -662,7 +680,13 @@ export function CommonLogsFilterBar<TData>(
 
   const sourceByBaseUrl = useMemo(() => {
     const map = new Map<string, UpstreamSourceDTO>()
-    for (const s of channelSourcesData ?? []) {
+    const sources = Array.isArray(channelSourcesData)
+      ? channelSourcesData
+      : (channelSourcesData as any)?.data && Array.isArray((channelSourcesData as any).data)
+        ? (channelSourcesData as any).data
+        : []
+    for (const s of sources) {
+      if (!s || !s.base_url) continue
       const norm = s.base_url.trim().toLowerCase().replace(/\/+$/, '')
       if (norm) map.set(norm, s)
       map.set(s.base_url, s)
@@ -691,9 +715,35 @@ export function CommonLogsFilterBar<TData>(
   )
   const [sourceDialogOpen, setSourceDialogOpen] = useState(false)
   const [refreshingAllBalances, setRefreshingAllBalances] = useState(false)
+  const [showApiHoverDetails, setShowApiHoverDetails] = useState<boolean>(
+    () => {
+      try {
+        const item = localStorage.getItem('logs_api_addr_hover_details')
+        // 默认始终开启悬浮详情面板，确保用户鼠标悬浮时自动滑出成本与探测工作台
+        if (item === 'false') {
+          // 若之前曾被意外全局关闭，重置回默认开启状态
+          localStorage.removeItem('logs_api_addr_hover_details')
+        }
+        return true
+      } catch {
+        return true
+      }
+    }
+  )
+
+  const toggleShowApiHoverDetails = useCallback(() => {
+    setShowApiHoverDetails((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem('logs_api_addr_hover_details', String(next))
+      } catch {}
+      return next
+    })
+  }, [])
+
   const [apiAddrSortField, setApiAddrSortField] = useState<
     'today' | 'balance' | 'total'
-  >('today')
+  >('balance')
   const [apiAddrSortOrder, setApiAddrSortOrder] = useState<'desc' | 'asc'>(
     'desc'
   )
@@ -733,7 +783,11 @@ export function CommonLogsFilterBar<TData>(
   )
 
   const apiAddressOptions = useMemo(() => {
-    const rawList = apiAddressesData ?? []
+    const rawList = Array.isArray(apiAddressesData)
+      ? apiAddressesData
+      : (apiAddressesData as any)?.data && Array.isArray((apiAddressesData as any).data)
+        ? (apiAddressesData as any).data
+        : []
     const mergedMap = new Map<
       string,
       {
@@ -744,6 +798,7 @@ export function CommonLogsFilterBar<TData>(
       }
     >()
     for (const item of rawList) {
+      if (!item || !item.base_url) continue
       const norm = item.base_url.trim().toLowerCase().replace(/\/+$/, '')
       const src =
         sourceByBaseUrl.get(norm) || sourceByBaseUrl.get(item.base_url)
@@ -873,6 +928,26 @@ export function CommonLogsFilterBar<TData>(
               >
                 <LogIn className='size-3' />
               </span>
+              {src && (
+                <span
+                  role='button'
+                  tabIndex={-1}
+                  title='⚙️ 查看/配置该站点的分组倍率与模型成本'
+                  onMouseDown={(e) => {
+                    e.stopPropagation()
+                    e.preventDefault()
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    e.preventDefault()
+                    setEditingSource(src)
+                    setSourceDialogOpen(true)
+                  }}
+                  className='inline-flex items-center justify-center rounded p-0.5 opacity-70 hover:opacity-100 hover:bg-background/60 cursor-pointer shrink-0 transition-opacity ml-0.5'
+                >
+                  <SlidersHorizontal className='size-3' />
+                </span>
+              )}
             </span>
 
             <div className='flex shrink-0 items-center gap-1.5'>
@@ -891,6 +966,22 @@ export function CommonLogsFilterBar<TData>(
               </span>
 
               <span
+                role='button'
+                tabIndex={-1}
+                onMouseDown={(e) => {
+                  e.stopPropagation()
+                  e.preventDefault()
+                }}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  e.preventDefault()
+                  if (!showApiHoverDetails) {
+                    setShowApiHoverDetails(true)
+                    try {
+                      localStorage.setItem('logs_api_addr_hover_details', 'true')
+                    } catch {}
+                  }
+                }}
                 title={
                   balance !== null
                     ? isScaledBalance
@@ -905,7 +996,7 @@ export function CommonLogsFilterBar<TData>(
                         : '尚未探测上游账户余额（可在右侧面板点击“探测”获取）'
                 }
                 className={cn(
-                  'inline-flex w-[118px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap',
+                  'inline-flex w-[118px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap cursor-pointer hover:ring-1 hover:ring-primary/40 transition-all',
                   balance === null
                     ? isInternalPool || isOfficialDirect
                       ? 'border-emerald-500/25 bg-emerald-500/10 font-medium text-emerald-700 dark:text-emerald-300'
@@ -1043,9 +1134,36 @@ export function CommonLogsFilterBar<TData>(
               </div>
             </div>
             <div className='flex shrink-0 items-center gap-1.5'>
-              {renderSortBtn('today', '当天', 'w-[118px]')}
-              {renderSortBtn('balance', '余额', 'w-[118px]')}
-              {renderSortBtn('total', '总计', 'w-[126px]')}
+              {renderSortBtn('today', '当天', 'w-[108px]')}
+              {renderSortBtn('balance', '余额', 'w-[108px]')}
+              {renderSortBtn('total', '总计', 'w-[116px]')}
+              <span
+                role='button'
+                tabIndex={-1}
+                title={
+                  showApiHoverDetails
+                    ? '已开启侧边详情面板，点击收起（避免遮挡下方日志数据）'
+                    : '点击开启侧边成本与倍率详情面板'
+                }
+                onMouseDown={(e) => {
+                  e.stopPropagation()
+                  e.preventDefault()
+                }}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  e.preventDefault()
+                  toggleShowApiHoverDetails()
+                }}
+                className={cn(
+                  'inline-flex shrink-0 items-center justify-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold cursor-pointer select-none transition-colors',
+                  showApiHoverDetails
+                    ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 shadow-2xs font-bold'
+                    : 'border-border/60 bg-background/70 text-muted-foreground hover:bg-muted hover:text-foreground'
+                )}
+              >
+                <PanelRightClose className='size-2.5' />
+                <span>{showApiHoverDetails ? '收起详情' : '成本详情'}</span>
+              </span>
             </div>
           </div>
         ),
@@ -1394,22 +1512,44 @@ export function CommonLogsFilterBar<TData>(
           handleApply({ ...filters, baseUrl: val }, logType)
         }}
         onKeyDown={handleKeyDown}
-        renderOptionHoverPanel={(option) => {
-          if (!option.value) return null
-          const norm = option.value.trim().toLowerCase().replace(/\/+$/, '')
-          const source =
-            sourceByBaseUrl.get(norm) || sourceByBaseUrl.get(option.value)
-          return (
-            <ApiAddressHoverPanel
-              baseUrl={option.value}
-              source={source}
-              onOpenFullConfig={(src) => {
-                setEditingSource(src)
-                setSourceDialogOpen(true)
-              }}
-            />
-          )
-        }}
+        renderOptionHoverPanel={
+          showApiHoverDetails
+            ? (option) => {
+                if (!option.value) return null
+                const norm = option.value
+                  .trim()
+                  .toLowerCase()
+                  .replace(/\/+$/, '')
+                const source =
+                  sourceByBaseUrl.get(norm) || sourceByBaseUrl.get(option.value)
+                return (
+                  <div className='relative'>
+                    {/* 右上方快速关闭悬浮面板按钮 */}
+                    <button
+                      type='button'
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setShowApiHoverDetails(false)
+                        toast.info('已收起详情面板。需要时可随时点击右上角【成本详情】再次唤出', { duration: 3500 })
+                      }}
+                      className='absolute right-2 top-2 z-20 flex size-5 items-center justify-center rounded-md border border-border/60 bg-background/90 text-muted-foreground hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 shadow-2xs cursor-pointer transition-colors'
+                      title='收起详情面板（需要时可点击右上角【成本详情】重新开启）'
+                    >
+                      <X className='size-3' />
+                    </button>
+                    <ApiAddressHoverPanel
+                      baseUrl={option.value}
+                      source={source}
+                      onOpenFullConfig={(src) => {
+                        setEditingSource(src)
+                        setSourceDialogOpen(true)
+                      }}
+                    />
+                  </div>
+                )
+              }
+            : undefined
+        }
       />
     </LogsFilterField>
   ) : null

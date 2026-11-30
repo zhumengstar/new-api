@@ -79,6 +79,7 @@ export function FetchModelsDialog({
   const [fetchedModels, setFetchedModels] = useState<string[]>([])
   const [candidateModels, setCandidateModels] = useState<string[]>([])
   const [selectedModels, setSelectedModels] = useState<string[]>([])
+  const [fetchError, setFetchError] = useState(false)
 
   // Parse existing models
   const existingModels = useMemo(
@@ -109,6 +110,7 @@ export function FetchModelsDialog({
     if (!activeChannel && !customFetcher) return
 
     setIsFetching(true)
+    setFetchError(false)
     try {
       if (customFetcher) {
         const list = await customFetcher()
@@ -127,11 +129,13 @@ export function FetchModelsDialog({
         } else {
           handleServerError(response, t('Failed to fetch models'))
           setFetchedModels([])
+          setFetchError(true)
         }
       }
     } catch (error: unknown) {
       handleServerError(error, t('Failed to fetch models'))
       setFetchedModels([])
+      setFetchError(true)
     } finally {
       setIsFetching(false)
     }
@@ -172,6 +176,7 @@ export function FetchModelsDialog({
     setFetchedModels([])
     setCandidateModels([])
     setSelectedModels([])
+    setFetchError(false)
     onOpenChange(false)
   }
 
@@ -211,13 +216,17 @@ export function FetchModelsDialog({
   } else if (fetchedModels.length === 0 && !hasUnlistedModels) {
     dialogBody = (
       <div className='text-muted-foreground py-8 text-center'>
-        <p>{t('No models fetched yet.')}</p>
+        <p>
+          {fetchError
+            ? t('Failed to fetch models')
+            : t('No models fetched yet.')}
+        </p>
         <Button
           className='mt-4'
           onClick={handleFetchModels}
           disabled={isFetching}
         >
-          {t('Fetch Models')}
+          {fetchError ? t('Retry') : t('Fetch Models')}
         </Button>
       </div>
     )

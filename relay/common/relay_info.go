@@ -611,6 +611,7 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 			//promptTokens: common.GetContextKeyInt(c, constant.ContextKeyPromptTokens),
 			estimatePromptTokens: common.GetContextKeyInt(c, constant.ContextKeyEstimatedTokens),
 		},
+		ChannelMeta: &ChannelMeta{},
 	}
 
 	if info.RelayMode == relayconstant.RelayModeUnknown {
@@ -834,7 +835,7 @@ func (info *RelayInfo) GetUpstreamModelName() string {
 	return info.UpstreamModelName
 }
 
-func (info *RelayInfo) HasChannelMeta() bool { return info != nil && info.ChannelMeta != nil }
+func (info *RelayInfo) HasChannelMeta() bool { return info != nil && info.ChannelMeta != nil && info.ChannelMeta.ChannelId > 0 }
 
 func (info *RelayInfo) GetChannelID() int {
 	if info == nil || info.ChannelMeta == nil {
@@ -1243,6 +1244,3 @@ func RemoveGeminiDisabledFields(jsonData []byte) ([]byte, error) {
 	return jsonDataAfter, nil
 }
 
-func (info *RelayInfo) ShouldConvertNonStreamToStream(clientIsStream bool) bool {
-	return false
-}

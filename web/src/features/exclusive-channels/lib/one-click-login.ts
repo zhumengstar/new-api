@@ -2,15 +2,6 @@ import { toast } from 'sonner'
 
 import type { UpstreamSourceDTO } from '../types'
 
-const KNOWN_RELAY_DASHBOARD_MAP: Record<string, string> = {
-  'https://direct.apiloop.top': 'https://www.apiloop.top',
-  'https://direct-vapi.chuangxiangai.asia': 'https://vapi.chuangxiangai.asia',
-  'https://global-api.mysandbox.vip': 'https://mysandbox.vip',
-  'https://cnd-coo-new.pages.dev': 'https://api.code-relay.com',
-  'https://fuck.cccapi.top': 'https://cccapi.top',
-  'https://api.vakv.cn': 'https://vakv.cn',
-}
-
 export function resolveUpstreamConsoleUrl(
   source?: Partial<UpstreamSourceDTO> | null,
   rawBaseUrl?: string
@@ -18,13 +9,6 @@ export function resolveUpstreamConsoleUrl(
   const configured = source?.dashboard_url?.trim()
   if (configured) {
     return configured.replace(/\/+$/, '')
-  }
-  const baseKey = (source?.base_url || rawBaseUrl || '')
-    .trim()
-    .toLowerCase()
-    .replace(/\/+$/, '')
-  if (baseKey && KNOWN_RELAY_DASHBOARD_MAP[baseKey]) {
-    return KNOWN_RELAY_DASHBOARD_MAP[baseKey]
   }
   const display = (source?.display_base_url || rawBaseUrl || source?.base_url || '')
     .trim()

@@ -642,6 +642,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 		sanitizedSetting := userSetting
 		sanitizedSetting.UserGroupChannels = nil
 		sanitizedSetting.DisabledGroups = nil
+		sanitizedSetting.UserChannelModelRules = nil
 		if data, err := common.Marshal(sanitizedSetting); err == nil {
 			settingStr = string(data)
 		}
@@ -967,10 +968,12 @@ func UpdateUser(c *gin.Context) {
 	var request struct {
 		model.User
 		UserGroupRatios     map[string]float64       `json:"user_group_ratios"`
-		UserModelPrices     map[string]float64       `json:"user_model_prices"`
-		UserModelPriceRules []dto.UserModelPriceRule `json:"user_model_price_rules"`
-		DisabledGroups      *[]string                `json:"disabled_groups"`
-		UserGroupChannels   map[string][]int         `json:"user_group_channels"`
+		UserModelPrices           map[string]float64          `json:"user_model_prices"`
+		UserModelPriceRules       []dto.UserModelPriceRule    `json:"user_model_price_rules"`
+		DisabledGroups            *[]string                   `json:"disabled_groups"`
+		UserGroupChannels         map[string][]int            `json:"user_group_channels"`
+		UserChannelModelRules     []dto.UserChannelModelRule  `json:"user_channel_model_rules"`
+		UserDisabledChannelModels map[string][]string         `json:"user_disabled_channel_models"`
 	}
 	err := common.DecodeJson(c.Request.Body, &request)
 	updatedUser := request.User
@@ -1040,8 +1043,49 @@ func UpdateUser(c *gin.Context) {
 		}
 		normalizedUserModelPriceRules = normalizedRules
 	}
-	if request.UserGroupRatios != nil || request.UserModelPriceRules != nil || request.UserModelPrices != nil || request.DisabledGroups != nil || request.UserGroupChannels != nil {
+	if request.UserGroupRatios != nil || request.UserModelPriceRules != nil || request.UserModelPrices != nil || request.DisabledGroups != nil || request.UserGroupChannels != nil || request.UserChannelModelRules != nil || request.UserDisabledChannelModels != nil {
 		userSetting := originUser.GetSetting()
+		if request.UserChannelModelRules != nil || request.UserDisabledChannelModels != nil {
+			cleanRules := make([]dto.UserChannelModelRule, 0)
+			for _, r := range request.UserChannelModelRules {
+				if r.ChannelId > 0 && len(r.Models) > 0 {
+					cleanModels := make([]string, 0, len(r.Models))
+					for _, m := range r.Models {
+						m = strings.TrimSpace(m)
+						if m != "" {
+							cleanModels = append(cleanModels, m)
+						}
+					}
+					if len(cleanModels) > 0 {
+						cleanRules = append(cleanRules, dto.UserChannelModelRule{
+							ChannelId: r.ChannelId,
+							Models:    cleanModels,
+							Group:     strings.TrimSpace(r.Group),
+							Remark:    strings.TrimSpace(r.Remark),
+						})
+					}
+				}
+			}
+			for chStr, models := range request.UserDisabledChannelModels {
+				chId, _ := strconv.Atoi(strings.TrimPrefix(chStr, "ch#"))
+				if chId > 0 && len(models) > 0 {
+					cleanModels := make([]string, 0, len(models))
+					for _, m := range models {
+						m = strings.TrimSpace(m)
+						if m != "" {
+							cleanModels = append(cleanModels, m)
+						}
+					}
+					if len(cleanModels) > 0 {
+						cleanRules = append(cleanRules, dto.UserChannelModelRule{
+							ChannelId: chId,
+							Models:    cleanModels,
+						})
+					}
+				}
+			}
+			userSetting.UserChannelModelRules = cleanRules
+		}
 		if request.UserGroupChannels != nil {
 			cleanChannels := make(map[string][]int)
 			for g, cids := range request.UserGroupChannels {

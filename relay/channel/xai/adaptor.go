@@ -66,8 +66,6 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		return nil, errors.New("request is nil")
 	}
 	if strings.HasSuffix(info.UpstreamModelName, "-search") {
-		info.UpstreamModelName = strings.TrimSuffix(info.UpstreamModelName, "-search")
-		request.Model = info.UpstreamModelName
 		toMap := request.ToMap()
 		toMap["search_parameters"] = map[string]any{
 			"mode": "on",
@@ -82,13 +80,10 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		preserveSuffix := model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) || model_setting.ShouldPreserveThinkingSuffix(request.Model)
 		if !preserveSuffix && strings.HasSuffix(request.Model, "-high") {
 			request.ReasoningEffort = "high"
-			request.Model = strings.TrimSuffix(request.Model, "-high")
 		} else if !preserveSuffix && strings.HasSuffix(request.Model, "-low") {
 			request.ReasoningEffort = "low"
-			request.Model = strings.TrimSuffix(request.Model, "-low")
 		}
 		info.SetReasoningEffort(request.ReasoningEffort)
-		info.UpstreamModelName = request.Model
 	}
 	return request, nil
 }

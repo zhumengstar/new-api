@@ -154,8 +154,16 @@ export interface UserFormData {
   user_model_price_rules?: UserModelPriceRule[]
   disabled_groups?: string[]
   user_group_channels?: Record<string, number[]>
+  user_channel_model_rules?: UserChannelModelRule[]
   remark?: string // Only used when updating user
   admin_permissions?: AdminPermissionMatrix
+}
+
+export interface UserChannelModelRule {
+  channel_id: number
+  models: string[]
+  group?: string
+  remark?: string
 }
 
 export type ManageUserAction =

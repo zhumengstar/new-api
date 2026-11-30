@@ -176,10 +176,22 @@ func IsCandidateForAISelfHeal(errStr string) bool {
 	}
 	lower := strings.ToLower(errStr)
 
+	// 优先匹配参数、字段、Schema、角色、签名或协议格式明确报错（即使用户/渠道配置了状态码映射如 400->503，只要包含明确参数错误词，必须允许自愈）
+	paramKeywords := []string{
+		"invalid argument", "unknown name", "cannot find field", "unrecognized",
+		"required oneof field", "ends with a user", "corrupted thought signature",
+		"invalid signature", "schema", "enum", "function call turn",
+	}
+	for _, kw := range paramKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+
 	// 排除非参数类错误（限流、过载、网络断开、配额、鉴权、内容审查）
 	nonParamKeywords := []string{
 		"429", "rate limit", "rpm", "tpm", "too many", "quota", "冷却", "cooldown",
-		"overloaded", "unavailable", "bad gateway", "gateway timeout", "502", "503", "504",
+		"overloaded", "bad gateway", "gateway timeout", "502", "504",
 		"do request failed", "context canceled", "client_gone", "eof", "connection reset",
 		"unauthorized", "invalid api key", "permission denied", "401", "403",
 		"sensitive_words_detected", "prohibited_content", "image_safety", "排队等待", "cpu 负载",
@@ -192,7 +204,7 @@ func IsCandidateForAISelfHeal(errStr string) bool {
 	}
 
 	// 匹配参数、字段、Schema、角色、签名或协议格式报错
-	paramKeywords := []string{
+	paramKeywords = []string{
 		"400", "422", "invalid", "unknown name", "cannot find field", "unrecognized",
 		"unsupported", "required", "must be", "must end with", "ends with a user",
 		"corrupted", "malformed", "schema", "enum", "thinking", "signature",

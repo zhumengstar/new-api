@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { ChevronDown, Info } from 'lucide-react'
-import { useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -163,10 +163,13 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
   const [search, setSearch] = useState('')
   // Keep models seen in this picker session available even after deselection.
   const [candidateModels, setCandidateModels] = useState(props.selected)
-  const candidateSet = new Set(candidateModels)
-  if (props.selected.some((model) => !candidateSet.has(model))) {
-    setCandidateModels([...new Set([...candidateModels, ...props.selected])])
-  }
+  useEffect(() => {
+    const candidateSet = new Set(candidateModels)
+    const missing = props.selected.filter((model) => !candidateSet.has(model))
+    if (missing.length > 0) {
+      setCandidateModels((current) => [...new Set([...current, ...missing])])
+    }
+  }, [props.selected, candidateModels])
   const categorized = useMemo(() => {
     const classification = categorizeModelsWithRedirect(
       props.existingModels,
@@ -179,7 +182,11 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
     const sourceSet = new Set(
       (props.redirectSourceModels ?? []).map(normalizeModelName)
     )
-    const searchTokens = search.toLowerCase().trim().split(/\s+/).filter(Boolean)
+    const searchTokens = search
+      .toLowerCase()
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
     const matchesKeyword = (modelName: string) => {
       if (searchTokens.length === 0) return true
       const lower = modelName.toLowerCase()
@@ -196,9 +203,7 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
       ...new Set(candidateModels.map(normalizeModelName).filter(Boolean)),
     ].filter(
       (model) =>
-        !modelSet.has(model) &&
-        !sourceSet.has(model) &&
-        matchesKeyword(model)
+        !modelSet.has(model) && !sourceSet.has(model) && matchesKeyword(model)
     )
     return {
       filtered,
@@ -229,12 +234,18 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
         value={search}
         onChange={(event) => setSearch(event.target.value)}
       />
-      {!showChanges && (
-        <div className='flex items-center justify-between gap-2'>
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <div className='text-muted-foreground flex items-center gap-2 text-xs'>
           <span className='text-muted-foreground text-xs'>
             {props.summaryText ??
               t('Fetched {{count}} models', { count: props.models.length })}
           </span>
+          <span aria-hidden='true'>·</span>
+          <span>
+            {t('{{n}} model(s) selected', { n: props.selected.length })}
+          </span>
+        </div>
+        <div className='flex flex-wrap items-center gap-2'>
           {search.trim().length > 0 && (
             <Button
               type='button'
@@ -250,8 +261,18 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
               {t('Select all matching models')}
             </Button>
           )}
+          {props.selected.length > 0 && (
+            <Button
+              type='button'
+              variant='ghost'
+              size='sm'
+              onClick={() => props.onChange([])}
+            >
+              {t('Clear all')}
+            </Button>
+          )}
         </div>
-      )}
+      </div>
       {showChanges ? (
         <Tabs
           key={`${props.models.length}-${categorized.removed.length}-${defaultTab}`}
@@ -348,9 +369,6 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
           )}
         </div>
       )}
-      <p className='text-muted-foreground text-sm'>
-        {t('{{n}} model(s) selected', { n: props.selected.length })}
-      </p>
     </div>
   )
 }

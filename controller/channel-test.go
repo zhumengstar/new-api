@@ -955,14 +955,7 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 		shouldBanChannel = service.ShouldDisableChannel(result.newAPIError)
 	}
 
-	if common.AutomaticDisableChannelEnabled && !shouldBanChannel {
-		if milliseconds > disableThreshold {
-			err := fmt.Errorf("响应时间 %.2fs 超过阈值 %.2fs", float64(milliseconds)/1000.0, float64(disableThreshold)/1000.0)
-			newAPIError = types.NewOpenAIError(err, types.ErrorCodeChannelResponseTimeExceeded, http.StatusRequestTimeout)
-			shouldBanChannel = true
-		}
-	}
-
+	// 明确废除响应时间超时自动禁用渠道：大模型 API 首字延迟受队列、思考模型、网络抖动影响较大，绝不因响应时间判定为 408 并禁用渠道
 	if newAPIError == nil {
 		summary.Succeeded++
 	} else {

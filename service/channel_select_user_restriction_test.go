@@ -369,3 +369,160 @@ func TestSamePriorityMultiChannelAndMultiPassRetries(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, chAfterAll, "must not repeat already-tried channels")
 }
+
+func TestUserChannelModelRulesBlockRouting(t *testing.T) {
+	originalDB := model.DB
+	originalMemoryCacheEnabled := common.MemoryCacheEnabled
+
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	model.DB = db
+	common.MemoryCacheEnabled = true
+
+	defer func() {
+		model.DB = originalDB
+		common.MemoryCacheEnabled = originalMemoryCacheEnabled
+		if originalMemoryCacheEnabled && originalDB != nil &&
+			originalDB.Migrator().HasTable(&model.Channel{}) && originalDB.Migrator().HasTable(&model.Ability{}) {
+			model.InitChannelCache()
+		}
+		sqlDB, err := db.DB()
+		if err == nil {
+			require.NoError(t, sqlDB.Close())
+		}
+	}()
+
+	priority10 := int64(10)
+	weight1 := uint(100)
+
+	// 创建渠道 538 与 537，均支持 gemini-3.8-flash 和 gemini-3.1-flash-lite
+	ch538 := &model.Channel{
+		Id:       538,
+		Type:     constant.ChannelTypeGemini,
+		Key:      "sk-538",
+		Status:   common.ChannelStatusEnabled,
+		Name:     "渠道538",
+		Group:    "default",
+		Models:   "gemini-3.8-flash,gemini-3.1-flash-lite",
+		Priority: &priority10,
+		Weight:   &weight1,
+	}
+	ch537 := &model.Channel{
+		Id:       537,
+		Type:     constant.ChannelTypeGemini,
+		Key:      "sk-537",
+		Status:   common.ChannelStatusEnabled,
+		Name:     "渠道537",
+		Group:    "default",
+		Models:   "gemini-3.8-flash,gemini-3.1-flash-lite",
+		Priority: &priority10,
+		Weight:   &weight1,
+	}
+	require.NoError(t, db.Create(ch538).Error)
+	require.NoError(t, db.Create(ch537).Error)
+
+	for _, m := range []string{"gemini-3.8-flash", "gemini-3.1-flash-lite"} {
+		require.NoError(t, db.Create(&model.Ability{Group: "default", Model: m, ChannelId: 538, Enabled: true, Priority: &priority10, Weight: weight1}).Error)
+		require.NoError(t, db.Create(&model.Ability{Group: "default", Model: m, ChannelId: 537, Enabled: true, Priority: &priority10, Weight: weight1}).Error)
+	}
+
+	model.InitChannelCache()
+
+	gin.SetMode(gin.TestMode)
+
+	// Case 1: 用户 436 设置了禁用渠道 538 的 gemini-3.8-flash
+	w1 := httptest.NewRecorder()
+	c1, _ := gin.CreateTestContext(w1)
+	c1.Set("id", 436)
+	c1.Set(string(constant.ContextKeyUserSetting), kitdto.UserSetting{
+		UserChannelModelRules: []kitdto.UserChannelModelRule{
+			{
+				ChannelId: 538,
+				Models:    []string{"gemini-3.8-flash"},
+			},
+		},
+	})
+
+	paramUser436Blocked := &RetryParam{
+		Ctx:        c1,
+		TokenGroup: "default",
+		ModelName:  "gemini-3.8-flash",
+	}
+
+	for i := 0; i < 5; i++ {
+		selectedCh, _, err := CacheGetRandomSatisfiedChannel(paramUser436Blocked)
+		require.NoError(t, err)
+		require.NotNil(t, selectedCh)
+		assert.Equal(t, 537, selectedCh.Id, "用户436被禁用538的gemini-3.8-flash后，绝对不能选中538，只能走537")
+	}
+
+	// Case 2: 用户 436 请求 gemini-3.1-flash-lite（未被禁用），可以走 538 也可以走 537
+	paramUser436AllowedModel := &RetryParam{
+		Ctx:        c1,
+		TokenGroup: "default",
+		ModelName:  "gemini-3.1-flash-lite",
+	}
+	hit538 := false
+	for i := 0; i < 20; i++ {
+		selectedCh, _, err := CacheGetRandomSatisfiedChannel(paramUser436AllowedModel)
+		require.NoError(t, err)
+		if selectedCh.Id == 538 {
+			hit538 = true
+			break
+		}
+	}
+	assert.True(t, hit538, "用户436请求未被禁用的模型时，渠道538正常可用")
+
+	// Case 3: 其他未受限的用户（用户 100）请求 gemini-3.8-flash，可以走 538
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	c2.Set("id", 100)
+	paramOtherUser := &RetryParam{
+		Ctx:        c2,
+		TokenGroup: "default",
+		ModelName:  "gemini-3.8-flash",
+	}
+	hit538ForOther := false
+	for i := 0; i < 20; i++ {
+		selectedCh, _, err := CacheGetRandomSatisfiedChannel(paramOtherUser)
+		require.NoError(t, err)
+		if selectedCh.Id == 538 {
+			hit538ForOther = true
+			break
+		}
+	}
+	assert.True(t, hit538ForOther, "其他普通用户请求gemini-3.8-flash时，渠道538正常可用")
+
+	// Case 4: 渠道侧主动配置对用户 436 禁用 gemini-3.8-flash (ChannelOtherSettings.UserDisabledModels)
+	ch538.SetOtherSettings(kitdto.ChannelOtherSettings{
+		UserDisabledModels: []kitdto.ChannelUserDisabledModelRule{
+			{
+				UserId: 436,
+				Models: []string{"gemini-3.8-flash"},
+			},
+		},
+	})
+	require.NoError(t, db.Save(ch538).Error)
+	model.InitChannelCache()
+
+	w3 := httptest.NewRecorder()
+	c3, _ := gin.CreateTestContext(w3)
+	c3.Set("id", 436)
+	// 用户自身 setting 为空
+	c3.Set(string(constant.ContextKeyUserSetting), kitdto.UserSetting{})
+
+	paramChannelConfiguredBlocked := &RetryParam{
+		Ctx:        c3,
+		TokenGroup: "default",
+		ModelName:  "gemini-3.8-flash",
+	}
+
+	for i := 0; i < 5; i++ {
+		selectedCh, _, err := CacheGetRandomSatisfiedChannel(paramChannelConfiguredBlocked)
+		require.NoError(t, err)
+		require.NotNil(t, selectedCh)
+		assert.Equal(t, 537, selectedCh.Id, "渠道侧配置禁用用户436的gemini-3.8-flash后，用户436绝不能选中538")
+	}
+}

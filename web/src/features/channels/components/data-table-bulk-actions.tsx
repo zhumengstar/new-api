@@ -179,14 +179,14 @@ export function DataTableBulkActions<TData>({
             render={
               <Button
                 variant='destructive'
-                size='icon'
+                size='sm'
                 onClick={() => {
                   if (!canEditSensitive) return
                   setShowDeleteConfirm(true)
                 }}
                 aria-disabled={!canEditSensitive}
                 className={cn(
-                  'size-8',
+                  'h-8 gap-1.5 px-3 font-medium',
                   !canEditSensitive && 'cursor-not-allowed opacity-50'
                 )}
                 aria-label={t('Delete selected channels')}
@@ -198,8 +198,8 @@ export function DataTableBulkActions<TData>({
               />
             }
           >
-            <Trash2 />
-            <span className='sr-only'>{t('Delete selected channels')}</span>
+            <Trash2 className='h-4 w-4' />
+            <span>{t('Delete', '删除选中')}</span>
           </TooltipTrigger>
           <TooltipContent>
             <p>

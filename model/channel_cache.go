@@ -90,7 +90,7 @@ func InitChannelCache() {
 				if newGroup2model2channels[group] == nil {
 					newGroup2model2channels[group] = make(map[string][]int)
 				}
-				models := channel.GetModels()
+				models := channel.GetRoutableModels()
 				for _, model := range models {
 					if _, ok := newGroup2model2channels[group][model]; !ok {
 						newGroup2model2channels[group][model] = make([]int, 0)
@@ -113,7 +113,7 @@ func InitChannelCache() {
 				if !allowOtherUsers {
 					newGroupRestrictedChannels[group][channel.Id] = true
 				}
-				models := channel.GetModels()
+				models := channel.GetRoutableModels()
 				for _, uid := range allowedUsers {
 					if uid > 0 {
 						newGroup2userRestricted[group][uid] = true
@@ -395,6 +395,9 @@ func GetRandomSatisfiedChannelForUserExcluding(
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(sortedUniquePriorities)))
 
+	if len(excludedChannelIds) > 0 || retry < 0 {
+		retry = 0
+	}
 	if retry >= len(uniquePriorities) {
 		retry = len(uniquePriorities) - 1
 	}
@@ -467,8 +470,9 @@ func filterChannelsByExcludedChannelIds(channelIds []int, excludedChannelIds map
 }
 
 // BuildEffectiveRetryExcludedChannelIds 根据渠道已尝试次数与硬排除列表计算当前重试应排除的渠道集合：
-// 同一请求内任何已尝试过的渠道（triedCounts[id] > 0）均直接排除，严禁同渠道重复重试，
-// 从而由下游按剩余未尝试渠道的【优先级从高到低 -> 权重从高到低】严格顺序依次重试。
+// 严格遵守【一次请求，一个渠道只能请求一次】原则，任何已尝试过的渠道（triedCounts[id] > 0）及硬排除渠道均直接排除，
+// 坚决避免同渠道被多次重试，确保下游严格按【优先级从高到低 -> 权重从高到低】依次遍历所有不同候选渠道；
+// 分组内所有不同渠道尝试完毕后即刻停止重试，绝不开启回环重复请求。
 func BuildEffectiveRetryExcludedChannelIds(
 	group string,
 	modelName string,
@@ -587,4 +591,185 @@ func CacheUpdateChannel(channel *Channel) {
 	// updatePricingLock while holding channelSyncLock would be an AB-BA deadlock.
 	channelSyncLock.Unlock()
 	InvalidatePricingCache()
+}
+
+// DisableChannelModel 当某个渠道明确返回某模型不存在/不支持（如 404_not_found / not supported by any configured account）时，
+// 立即从内存路由缓存（公共池与专属用户池）及数据库 channels.models / abilities 中移除该渠道对该模型的绑定，
+// 彻底防止没有该模型的渠道继续被调度请求并报错。
+func DisableChannelModel(channelId int, modelNames ...string) {
+	if channelId <= 0 || len(modelNames) == 0 {
+		return
+	}
+	targetSet := make(map[string]bool, len(modelNames))
+	for _, m := range modelNames {
+		m = strings.TrimSpace(m)
+		if m != "" {
+			targetSet[m] = true
+		}
+	}
+	if len(targetSet) == 0 {
+		return
+	}
+
+	if common.MemoryCacheEnabled {
+		channelSyncLock.Lock()
+		for group, model2channels := range group2model2channels {
+			for m := range targetSet {
+				if chs, ok := model2channels[m]; ok && len(chs) > 0 {
+					filtered := make([]int, 0, len(chs))
+					for _, cid := range chs {
+						if cid != channelId {
+							filtered = append(filtered, cid)
+						}
+					}
+					group2model2channels[group][m] = filtered
+				}
+			}
+		}
+		for group, userMap := range group2userModel2channels {
+			for uid, model2channels := range userMap {
+				for m := range targetSet {
+					if chs, ok := model2channels[m]; ok && len(chs) > 0 {
+						filtered := make([]int, 0, len(chs))
+						for _, cid := range chs {
+							if cid != channelId {
+								filtered = append(filtered, cid)
+							}
+						}
+						group2userModel2channels[group][uid][m] = filtered
+					}
+				}
+			}
+		}
+		if ch, ok := channelsIDM[channelId]; ok && ch != nil {
+			oldModels := ch.GetModels()
+			kept := make([]string, 0, len(oldModels))
+			for _, om := range oldModels {
+				om = strings.TrimSpace(om)
+				if om != "" && !targetSet[om] {
+					kept = append(kept, om)
+				}
+			}
+			ch.Models = strings.Join(kept, ",")
+			mappingStr := strings.TrimSpace(ch.GetModelMapping())
+			if mappingStr != "" && mappingStr != "{}" {
+				var mappingMap map[string]string
+				if err := common.Unmarshal([]byte(mappingStr), &mappingMap); err == nil && len(mappingMap) > 0 {
+					mappingModified := false
+					for m := range targetSet {
+						if _, exists := mappingMap[m]; exists {
+							delete(mappingMap, m)
+							mappingModified = true
+						}
+					}
+					if mappingModified {
+						if newMappingBytes, err := common.Marshal(mappingMap); err == nil {
+							newMappingStr := string(newMappingBytes)
+							ch.ModelMapping = &newMappingStr
+						}
+					}
+				}
+			}
+		}
+		channelSyncLock.Unlock()
+	}
+
+	if DB == nil {
+		return
+	}
+	go func() {
+		var ch Channel
+		if err := DB.Select("id", "models", "model_mapping").Where("id = ?", channelId).First(&ch).Error; err != nil {
+			return
+		}
+		oldModels := strings.Split(ch.Models, ",")
+		kept := make([]string, 0, len(oldModels))
+		removed := make([]string, 0, len(targetSet))
+		for _, om := range oldModels {
+			om = strings.TrimSpace(om)
+			if om == "" {
+				continue
+			}
+			if targetSet[om] {
+				removed = append(removed, om)
+				continue
+			}
+			kept = append(kept, om)
+		}
+		mappingStr := strings.TrimSpace(ch.GetModelMapping())
+		var mappingMap map[string]string
+		mappingModified := false
+		if mappingStr != "" && mappingStr != "{}" {
+			if err := common.Unmarshal([]byte(mappingStr), &mappingMap); err == nil && len(mappingMap) > 0 {
+				for m := range targetSet {
+					if _, exists := mappingMap[m]; exists {
+						delete(mappingMap, m)
+						removed = append(removed, m)
+						mappingModified = true
+					}
+				}
+			}
+		}
+		if len(removed) == 0 {
+			return
+		}
+		updates := map[string]any{
+			"models": strings.Join(kept, ","),
+		}
+		if mappingModified {
+			if newMappingBytes, err := common.Marshal(mappingMap); err == nil {
+				updates["model_mapping"] = string(newMappingBytes)
+			}
+		}
+		_ = DB.Model(&Channel{}).Where("id = ?", channelId).Updates(updates).Error
+		_ = DB.Where("channel_id = ? AND model IN ?", channelId, removed).Delete(&Ability{}).Error
+		common.SysLog(fmt.Sprintf("渠道 #%d 因上游返回模型不存在(404/unsupported)，已自动移除不支持的模型: %s", channelId, strings.Join(removed, ", ")))
+	}()
+}
+
+var (
+	channelModel404StreakMu sync.Mutex
+	channelModel404Streak   = make(map[string]int)
+)
+
+func RecordChannelModelSuccess(channelId int, modelNames ...string) {
+	if channelId <= 0 || len(modelNames) == 0 {
+		return
+	}
+	channelModel404StreakMu.Lock()
+	for _, m := range modelNames {
+		m = strings.TrimSpace(m)
+		if m != "" {
+			delete(channelModel404Streak, fmt.Sprintf("%d:%s", channelId, m))
+		}
+	}
+	channelModel404StreakMu.Unlock()
+}
+
+func RecordChannelModelUnsupportedFailure(channelId int, immediate bool, modelNames ...string) {
+	if channelId <= 0 || len(modelNames) == 0 {
+		return
+	}
+	if immediate {
+		DisableChannelModel(channelId, modelNames...)
+		return
+	}
+	shouldDisable := false
+	channelModel404StreakMu.Lock()
+	for _, m := range modelNames {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		key := fmt.Sprintf("%d:%s", channelId, m)
+		channelModel404Streak[key]++
+		if channelModel404Streak[key] >= 3 {
+			shouldDisable = true
+			delete(channelModel404Streak, key)
+		}
+	}
+	channelModel404StreakMu.Unlock()
+	if shouldDisable {
+		DisableChannelModel(channelId, modelNames...)
+	}
 }

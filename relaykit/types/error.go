@@ -192,6 +192,22 @@ func (e *NewAPIError) SetMessage(message string) {
 	}
 }
 
+// ResetAsSensitiveWordsError 将错误归一化为标准的敏感词拦截错误（统一 400，统一 sensitive_words_detected）
+func (e *NewAPIError) ResetAsSensitiveWordsError() {
+	if e == nil {
+		return
+	}
+	e.StatusCode = http.StatusBadRequest
+	e.errorType = ErrorTypeNewAPIError
+	e.errorCode = ErrorCodeSensitiveWordsDetected
+	e.Err = errors.New("sensitive_words_detected")
+	e.RelayError = OpenAIError{
+		Message: "sensitive_words_detected",
+		Type:    string(ErrorTypeNewAPIError),
+		Code:    ErrorCodeSensitiveWordsDetected,
+	}
+}
+
 func (e *NewAPIError) IsLocalUserQuotaError() bool {
 	if e == nil {
 		return false
@@ -228,8 +244,8 @@ func (e *NewAPIError) ToOpenAIError() OpenAIError {
 	}
 	if e.errorCode != ErrorCodeCountTokenFailed {
 		if !e.IsLocalUserQuotaError() {
-			if e.StatusCode == http.StatusPaymentRequired || e.errorCode == ErrorCodeInsufficientUserQuota || IsChannelBalanceExhaustedMessage(result.Message) {
-				result.Message = MaskChannelBalanceInString(result.Message)
+			if e.StatusCode == http.StatusPaymentRequired || e.errorCode == ErrorCodeInsufficientUserQuota || IsUpstreamInternalErrorMessage(result.Message) || (e.StatusCode >= 500 && (e.errorType == ErrorTypeNewAPIError || e.errorType == ErrorTypeUpstreamError || IsChannelError(e))) {
+				result.Message = MaskUpstreamErrorInString(result.Message)
 				if result.Code == ErrorCodeInsufficientUserQuota || result.Code == string(ErrorCodeInsufficientUserQuota) {
 					result.Code = "service_unavailable"
 				}
@@ -265,8 +281,8 @@ func (e *NewAPIError) ToClaudeError() ClaudeError {
 	}
 	if e.errorCode != ErrorCodeCountTokenFailed {
 		if !e.IsLocalUserQuotaError() {
-			if e.StatusCode == http.StatusPaymentRequired || e.errorCode == ErrorCodeInsufficientUserQuota || IsChannelBalanceExhaustedMessage(result.Message) {
-				result.Message = MaskChannelBalanceInString(result.Message)
+			if e.StatusCode == http.StatusPaymentRequired || e.errorCode == ErrorCodeInsufficientUserQuota || IsUpstreamInternalErrorMessage(result.Message) || (e.StatusCode >= 500 && (e.errorType == ErrorTypeNewAPIError || e.errorType == ErrorTypeUpstreamError || IsChannelError(e))) {
+				result.Message = MaskUpstreamErrorInString(result.Message)
 				if result.Type == string(ErrorCodeInsufficientUserQuota) {
 					result.Type = "api_error"
 				}
@@ -551,10 +567,49 @@ func IsChannelBalanceExhaustedMessage(msg string) bool {
 	return false
 }
 
-// MaskChannelBalanceInString replaces upstream channel balance error messages with a neutral,
-// client-friendly unavailable message while preserving any request id already appended.
-func MaskChannelBalanceInString(msg string) string {
-	if !IsChannelBalanceExhaustedMessage(msg) {
+// IsUpstreamInternalErrorMessage 检查报错是否属于上游渠道/供应商的私有报错或限流提示，严禁透传下游
+func IsUpstreamInternalErrorMessage(msg string) bool {
+	if msg == "" {
+		return false
+	}
+	if IsChannelBalanceExhaustedMessage(msg) {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	upstreamMarkers := []string{
+		"请求数限制",
+		"最多请求",
+		"1分钟内最多",
+		"每分钟最多",
+		"user has been banned",
+		"upstream service request failed",
+		"upstream service temporarily unavailable",
+		"upstream error",
+		"upstream connect error",
+		"service temporarily unavailable, please retry later",
+		"no available gemini account",
+		"no available accounts",
+		"dispatch exhausted",
+		"rate limit reached",
+		"tpm limit",
+		"rpm limit",
+		"requests per minute",
+		"tokens per minute",
+		"429 too many requests",
+		"ratelimit",
+		"upstream",
+	}
+	for _, m := range upstreamMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// MaskUpstreamErrorInString 将上游私有报错或限流脱敏替换为统一中立的默认报错，保留已有 request id
+func MaskUpstreamErrorInString(msg string) string {
+	if !IsUpstreamInternalErrorMessage(msg) {
 		return msg
 	}
 	idx := strings.Index(msg, "(request id:")
@@ -563,5 +618,11 @@ func MaskChannelBalanceInString(msg string) string {
 		return ChannelBalanceExhaustedMaskedMessage + " " + reqIdPart
 	}
 	return ChannelBalanceExhaustedMaskedMessage
+}
+
+// MaskChannelBalanceInString replaces upstream channel balance error messages with a neutral,
+// client-friendly unavailable message while preserving any request id already appended.
+func MaskChannelBalanceInString(msg string) string {
+	return MaskUpstreamErrorInString(msg)
 }
 

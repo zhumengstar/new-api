@@ -56,6 +56,20 @@ export async function getChannelSources(
   return requireServerSuccess(response.data).data
 }
 
+export async function getChannelSourceDetail(
+  baseUrl: string
+): Promise<UpstreamSourceDTO | null> {
+  const response = await api.get<{
+    success: boolean
+    message?: string
+    data: UpstreamSourceDTO[]
+  }>('/api/channel/sources', {
+    params: { base_url: baseUrl, include_groups: 1 },
+  })
+  const list = requireServerSuccess(response.data).data
+  return list && list.length > 0 ? list[0] : null
+}
+
 export async function updateChannelSource(
   data: UpdateUpstreamSourceRequest
 ): Promise<any> {
@@ -67,6 +81,28 @@ export async function updateChannelSource(
   return requireServerSuccess(response.data).data
 }
 
+export async function deleteChannelSources(params: {
+  baseUrls: string[]
+  channelIds?: number[]
+  deleteChannels?: boolean
+}): Promise<any> {
+  const response = await api.delete<{
+    success: boolean
+    message?: string
+    data: {
+      deleted_sources_count: number
+      deleted_channels_count: number
+    }
+  }>('/api/channel/sources', {
+    data: {
+      base_urls: params.baseUrls,
+      channel_ids: params.channelIds || [],
+      delete_channels: params.deleteChannels ?? true,
+    },
+  })
+  return requireServerSuccess(response.data)
+}
+
 export async function probeUpstreamSource(
   data: ProbeUpstreamSourceRequest
 ): Promise<{ message?: string; data: ProbeUpstreamSourceResponse }> {
@@ -74,7 +110,7 @@ export async function probeUpstreamSource(
     success: boolean
     message?: string
     data: ProbeUpstreamSourceResponse
-  }>('/api/channel/sources/probe', data)
+  }>('/api/channel/sources/probe', data, { timeout: 60000 })
   const res = requireServerSuccess(response.data)
   return { message: res.message, data: res.data }
 }
@@ -91,6 +127,7 @@ export async function probeAllUpstreamSources(
     data: { total: number; updated: number; failed: number }
   }>('/api/channel/sources/probe_all', undefined, {
     params: includeDisabled ? { include_disabled: 'true' } : undefined,
+    timeout: 120000,
   })
   const res = requireServerSuccess(response.data)
   return { message: res.message, data: res.data }

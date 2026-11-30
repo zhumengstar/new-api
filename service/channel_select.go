@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -39,15 +40,17 @@ func AppendTaskPluginIdentityFilter(c *gin.Context, pluginKey string) {
 }
 
 type RetryParam struct {
-	Ctx                *gin.Context
-	TokenGroup         string
-	ModelName          string
-	RequestPath        string
-	Retry              *int
-	TriedChannelIds    map[int]bool
-	TriedChannelCounts map[int]int
-	LastTriedChannelId int
-	AllowMultiPass     bool
+	Ctx                    *gin.Context
+	TokenGroup             string
+	ModelName              string
+	RequestPath            string
+	Retry                  *int
+	TriedChannelIds        map[int]bool
+	TriedChannelCounts     map[int]int
+	HardExcludedChannelIds map[int]bool
+	LastTriedChannelId     int
+	AllowMultiPass         bool
+	RequirePaidCost        bool // 敏感词请求只允许带成本的渠道，排除所有不带成本的自有号池
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -76,11 +79,52 @@ func (p *RetryParam) MarkChannelTried(channelId int) {
 	p.LastTriedChannelId = channelId
 }
 
+func (p *RetryParam) MarkChannelHardExcluded(channelId int) {
+	if channelId <= 0 {
+		return
+	}
+	if p.HardExcludedChannelIds == nil {
+		p.HardExcludedChannelIds = make(map[int]bool)
+	}
+	p.HardExcludedChannelIds[channelId] = true
+}
+
+func isModelMatchedBlockList(reqModel string, models []string) bool {
+	if len(models) == 0 {
+		return false
+	}
+	reqModel = strings.TrimSpace(reqModel)
+	reqLower := strings.ToLower(reqModel)
+	reqNorm := strings.TrimSuffix(reqLower, "-c")
+	for _, m := range models {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		if m == "*" {
+			return true
+		}
+		mLower := strings.ToLower(m)
+		if mLower == reqLower || strings.TrimSuffix(mLower, "-c") == reqNorm {
+			return true
+		}
+	}
+	return false
+}
+
 func getRandomSatisfiedChannelWithWrap(group string, param *RetryParam, priorityRetry int, filters []dto.ChannelFilter, allowFullWrap bool) (*model.Channel, error) {
 	if len(param.TriedChannelIds) > 0 || len(param.TriedChannelCounts) > 0 {
 		priorityRetry = 0
 	}
 	var hardExcluded map[int]bool
+	if len(param.HardExcludedChannelIds) > 0 {
+		hardExcluded = make(map[int]bool, len(param.HardExcludedChannelIds))
+		for id, v := range param.HardExcludedChannelIds {
+			if v {
+				hardExcluded[id] = true
+			}
+		}
+	}
 	var userId int
 	if param.Ctx != nil {
 		userId = param.Ctx.GetInt("id")
@@ -106,6 +150,57 @@ func getRandomSatisfiedChannelWithWrap(group string, param *RetryParam, priority
 				}
 				hardExcluded = mergedExcluded
 			}
+
+			// 检查用户针对特定渠道特定模型的专属禁用规则
+			if len(userSetting.UserChannelModelRules) > 0 {
+				reqModel := param.ModelName
+				for _, rule := range userSetting.UserChannelModelRules {
+					if rule.ChannelId <= 0 || len(rule.Models) == 0 {
+						continue
+					}
+					if rule.Group != "" && rule.Group != "*" && rule.Group != group {
+						continue
+					}
+					if isModelMatchedBlockList(reqModel, rule.Models) {
+						if hardExcluded == nil {
+							hardExcluded = make(map[int]bool)
+						}
+						hardExcluded[rule.ChannelId] = true
+						param.MarkChannelHardExcluded(rule.ChannelId)
+					}
+				}
+			}
+		}
+
+		// 检查渠道侧针对指定用户的模型禁用规则
+		if userId > 0 {
+			candidates := model.GetGroupChannelIds(group)
+			for _, cid := range candidates {
+				if hardExcluded != nil && hardExcluded[cid] {
+					continue
+				}
+				ch, err := model.CacheGetChannel(cid)
+				if err == nil && ch != nil {
+					other := ch.GetOtherSettings()
+					if len(other.UserDisabledModels) > 0 {
+						for _, rule := range other.UserDisabledModels {
+							if rule.UserId == userId {
+								if rule.Group != "" && rule.Group != "*" && rule.Group != group {
+									continue
+								}
+								if isModelMatchedBlockList(param.ModelName, rule.Models) {
+									if hardExcluded == nil {
+										hardExcluded = make(map[int]bool)
+									}
+									hardExcluded[cid] = true
+									param.MarkChannelHardExcluded(cid)
+									break
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 
 		if userId > 0 && model.IsUserRestrictedInGroup(group, userId) {
@@ -124,6 +219,25 @@ func getRandomSatisfiedChannelWithWrap(group string, param *RetryParam, priority
 			}
 			hardExcluded = mergedExcluded
 		}
+	}
+
+	if param.RequirePaidCost {
+		candidates := model.GetGroupChannelIds(group)
+		mergedExcluded := make(map[int]bool, len(hardExcluded)+len(candidates))
+		for id, v := range hardExcluded {
+			if v {
+				mergedExcluded[id] = true
+			}
+		}
+		for _, cid := range candidates {
+			ch, err := model.CacheGetChannel(cid)
+			if err == nil && ch != nil {
+				if !IsChannelWithCost(ch, group, param.ModelName) {
+					mergedExcluded[cid] = true
+				}
+			}
+		}
+		hardExcluded = mergedExcluded
 	}
 
 	var triedCounts map[int]int

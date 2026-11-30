@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 /* eslint-disable react-refresh/only-export-components */
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
 import {
   AlertTriangle,
@@ -49,6 +49,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { usePricingData } from '@/features/pricing/hooks'
+import { getChannelSources } from '@/features/exclusive-channels/api'
 import { toIntlLocale } from '@/i18n/languages'
 import {
   formatCurrencyFromUSD,
@@ -533,8 +534,10 @@ export function NameCell({
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    setValue(channel.name)
-  }, [channel.name])
+    const cleanName =
+      channel.base_url?.trim()?.replace(/\/+$/, '') || channel.name
+    setValue(cleanName)
+  }, [channel.name, channel.base_url])
 
   const commit = () => {
     const nextName = value.trim()
@@ -961,7 +964,10 @@ export function SiteBalanceCell({ channel }: { channel: Channel }) {
 export function ChannelRatioCell({ channel }: { channel: Channel }) {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
-  const initialRatio = channel.channel_ratio ?? null
+  const initialRatio =
+    channel.channel_ratio != null && channel.channel_ratio >= 0
+      ? channel.channel_ratio
+      : null
   const [currentRatio, setCurrentRatio] = useState(initialRatio)
   const [draft, setDraft] = useState(
     initialRatio === null ? '' : String(initialRatio)
@@ -971,8 +977,44 @@ export function ChannelRatioCell({ channel }: { channel: Channel }) {
   const lastPropRatio = useRef(initialRatio)
   const cancelBlur = useRef(false)
 
+  // 检查是否自有号池渠道（无外部成本）
+  const isSelfHosted = Boolean(
+    channel.base_url?.includes('147.124.216.251') ||
+      channel.name?.includes('147.124.216.251') ||
+      channel.base_url?.includes('127.0.0.1') ||
+      channel.base_url?.includes('localhost')
+  )
+
+  // 尝试获取来源档案列表（利用 queryClient 共享缓存）
+  const { data: sourcesData } = useQuery({
+    queryKey: ['channel-sources-list'],
+    queryFn: () => getChannelSources(),
+    staleTime: 60 * 1000,
+  })
+
+  // 计算继承自来源的倍率
+  const inheritedSourceRatio = useMemo(() => {
+    if (!sourcesData) return null
+    const list = Array.isArray(sourcesData) ? sourcesData : []
+    const clean = (url?: string) =>
+      (url || '').toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '')
+    const targetUrl = clean(channel.base_url || channel.name)
+    if (!targetUrl) return null
+    const matched = list.find(
+      (s) =>
+        clean(s.base_url) === targetUrl ||
+        clean(s.display_base_url) === targetUrl
+    )
+    return matched?.default_cost_ratio != null && matched.default_cost_ratio >= 0
+      ? matched.default_cost_ratio
+      : null
+  }, [sourcesData, channel.base_url, channel.name])
+
   useEffect(() => {
-    const nextRatio = channel.channel_ratio ?? null
+    const nextRatio =
+      channel.channel_ratio != null && channel.channel_ratio >= 0
+        ? channel.channel_ratio
+        : null
     if (nextRatio === lastPropRatio.current) return
     lastPropRatio.current = nextRatio
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -991,22 +1033,23 @@ export function ChannelRatioCell({ channel }: { channel: Channel }) {
     maximumSignificantDigits: 6,
     useGrouping: false,
   })
-  const formattedRatio =
-    currentRatio === null ? '-' : `${ratioNumberFormat.format(currentRatio)}x`
+
+  const hasCustomRatio = currentRatio !== null && currentRatio >= 0
 
   const commitRatio = async () => {
     if (isSaving) return
 
     const normalizedDraft = draft.trim().replace(',', '.')
-    const nextRatio = normalizedDraft === '' ? null : Number(normalizedDraft)
-    if (
-      (nextRatio !== null && !Number.isFinite(nextRatio)) ||
-      (nextRatio !== null && (nextRatio < 0 || nextRatio > 1_000_000))
-    ) {
-      setDraft(currentRatio === null ? '' : String(currentRatio))
-      setEditing(false)
-      toast.error(t('Failed to update channel'))
-      return
+    let nextRatio: number | null = null
+    if (normalizedDraft !== '') {
+      const parsed = Number(normalizedDraft)
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1_000_000) {
+        setDraft(currentRatio === null ? '' : String(currentRatio))
+        setEditing(false)
+        toast.error('成本倍率不能为负数')
+        return
+      }
+      nextRatio = parsed
     }
     if (nextRatio === currentRatio) {
       setEditing(false)
@@ -1024,9 +1067,19 @@ export function ChannelRatioCell({ channel }: { channel: Channel }) {
       setCurrentRatio(nextRatio)
       setDraft(nextRatio === null ? '' : String(nextRatio))
       setEditing(false)
-      toast.success(t('Channel updated successfully'))
+      toast.success(
+        nextRatio !== null
+          ? `渠道 #${channel.id} 独立倍率已成功更新为 ${nextRatio}x`
+          : `渠道 #${channel.id} 独立倍率已清除 (继承上游)`
+      )
       void queryClient.invalidateQueries({
         queryKey: channelsQueryKeys.lists(),
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['logs'],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['channel-sources-list'],
       })
     } catch (error) {
       toast.error(
@@ -1042,6 +1095,7 @@ export function ChannelRatioCell({ channel }: { channel: Channel }) {
       <input
         type='text'
         inputMode='decimal'
+        placeholder='0或留空'
         aria-label={t('Channel Ratio')}
         value={draft}
         autoFocus
@@ -1074,21 +1128,59 @@ export function ChannelRatioCell({ channel }: { channel: Channel }) {
     )
   }
 
+  let cellDisplay: React.ReactNode
+  let tooltipText = ''
+
+  if (hasCustomRatio) {
+    cellDisplay = (
+      <span
+        className={cn(
+          'font-semibold',
+          currentRatio === 0
+            ? 'text-teal-600 dark:text-teal-400'
+            : 'text-foreground'
+        )}
+      >
+        {ratioNumberFormat.format(currentRatio!)}x
+      </span>
+    )
+    tooltipText = `渠道 #${channel.id} 独立倍率: ${currentRatio}x${currentRatio === 0 ? ' (0成本/免成本)' : ''} (点击可直接修改)`
+  } else if (isSelfHosted) {
+    cellDisplay = (
+      <span className='inline-flex items-center rounded border border-teal-500/30 bg-teal-500/10 px-1 py-0.5 text-[10.5px] font-medium text-teal-700 dark:text-teal-300'>
+        自有
+      </span>
+    )
+    tooltipText = `自有号池渠道 (0外部成本)，点击可配置专属倍率`
+  } else if (inheritedSourceRatio !== null) {
+    cellDisplay = (
+      <span className='inline-flex items-center gap-1 font-mono text-muted-foreground'>
+        <span>{ratioNumberFormat.format(inheritedSourceRatio)}x</span>
+        <span className='text-[9px] text-violet-500 bg-violet-500/10 px-0.5 rounded'>
+          来源
+        </span>
+      </span>
+    )
+    tooltipText = `继承上游来源默认倍率: ${inheritedSourceRatio}x (点击可为此渠道配置专属独立倍率)`
+  } else {
+    cellDisplay = <span className='text-muted-foreground text-xs'>-</span>
+    tooltipText = `未配置倍率 (点击可配置专属独立倍率)`
+  }
+
   return (
     <button
       type='button'
       aria-label={`${t('Edit')} ${t('Channel Ratio')}`}
+      title={tooltipText}
       disabled={isSaving}
       onClick={() => {
-        // A cancelled editor may be unmounted without firing blur in some
-        // browsers. Always clear that one-shot guard before a new edit.
         cancelBlur.current = false
         setDraft(currentRatio === null ? '' : String(currentRatio))
         setEditing(true)
       }}
       className='border-input bg-muted/40 hover:bg-muted focus-visible:border-ring focus-visible:ring-ring/30 inline-flex h-7 min-w-14 cursor-text items-center justify-center rounded-md border px-2 font-mono text-sm tabular-nums transition-colors outline-none focus-visible:ring-2 disabled:cursor-default disabled:opacity-60'
     >
-      {formattedRatio}
+      {cellDisplay}
     </button>
   )
 }
@@ -1260,14 +1352,7 @@ export function useChannelsColumns(
                       </Tooltip>
                     </TooltipProvider>
                   )}
-                  {channel.contact && (
-                    <span
-                      className='inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-mono font-medium bg-muted/80 text-muted-foreground border border-border/60 shrink-0 max-w-[140px] truncate'
-                      title={`来源联系方式: ${channel.contact}`}
-                    >
-                      {channel.contact}
-                    </span>
-                  )}
+
                   {isPassThrough && (
                     <TooltipProvider delay={100}>
                       <Tooltip>
@@ -1300,14 +1385,17 @@ export function useChannelsColumns(
                   )}
                   <UpstreamUpdateTags channel={channel} />
                 </div>
-                {hostOrAddress && (
-                  <div
-                    className='text-muted-foreground/80 hover:text-foreground font-mono text-[11px] leading-tight select-all truncate'
-                    title={sensitiveVisible ? hostOrAddress : undefined}
-                  >
-                    {sensitiveVisible ? hostOrAddress : SENSITIVE_MASK}
-                  </div>
-                )}
+                {hostOrAddress &&
+                  !channel.name
+                    ?.toLowerCase()
+                    .includes(hostOrAddress.toLowerCase()) && (
+                    <div
+                      className='text-muted-foreground/80 hover:text-foreground font-mono text-[11px] leading-tight select-all truncate'
+                      title={sensitiveVisible ? hostOrAddress : undefined}
+                    >
+                      {sensitiveVisible ? hostOrAddress : SENSITIVE_MASK}
+                    </div>
+                  )}
                 {channel.remark && (
                   <TooltipProvider delay={200}>
                     <Tooltip>

@@ -75,8 +75,8 @@ export function buildChannelSourceLookup(
   return { byChannelId, byCleanUrl }
 }
 
-function formatRatioCompact(ratio: number): string {
-  if (!Number.isFinite(ratio)) return '-'
+export function formatRatioCompact(ratio: number | undefined | null): string {
+  if (ratio == null || !Number.isFinite(ratio)) return '-'
   return ratio % 1 === 0
     ? String(ratio)
     : ratio.toFixed(4).replace(/\.?0+$/, '')
@@ -106,7 +106,8 @@ function matchModelRule(
   rules: SourceModelCostRule[] | undefined,
   group: string,
   modelName: string,
-  actualModelName: string
+  actualModelName: string,
+  channelId?: number
 ): SourceModelCostRule | null {
   if (!Array.isArray(rules) || rules.length === 0) return null
 
@@ -114,6 +115,25 @@ function matchModelRule(
     new Set([modelName.trim(), actualModelName.trim()].filter(Boolean))
   )
   const normCandidates = candidates.map(normalizeModelForMatch).filter(Boolean)
+  const chKey = channelId ? `ch#${channelId}` : ''
+  const chGroupKey = channelId && group ? `ch#${channelId}-${group}` : ''
+
+  // Pass 0: 渠道专属模型规则匹配（最高优先级，只针对当前渠道当前模型）
+  if (chKey) {
+    for (const r of rules) {
+      if (r.group !== chKey && r.group !== chGroupKey) continue
+      if (
+        r.models?.some(
+          (m) =>
+            m === '*' ||
+            candidates.includes(m.trim()) ||
+            normCandidates.includes(normalizeModelForMatch(m))
+        )
+      ) {
+        return r
+      }
+    }
+  }
 
   // Pass 1: exact group match + exact model match
   for (const r of rules) {
@@ -162,7 +182,7 @@ function resolveChannelGroupCostRatio(
   if (
     matchedRule?.mode === 'ratio' &&
     typeof matchedRule.cost_ratio === 'number' &&
-    matchedRule.cost_ratio > 0
+    matchedRule.cost_ratio >= 0
   ) {
     return matchedRule.cost_ratio
   }
@@ -171,7 +191,7 @@ function resolveChannelGroupCostRatio(
     if (
       channelBrief &&
       typeof channelBrief.channel_ratio === 'number' &&
-      channelBrief.channel_ratio > 0
+      channelBrief.channel_ratio >= 0
     ) {
       return channelBrief.channel_ratio
     }
@@ -180,11 +200,20 @@ function resolveChannelGroupCostRatio(
 
   const gRatios = source.group_cost_ratios ?? {}
 
-  // 若当前请求命中的渠道自身已显式配置独立渠道倍率或显式覆盖，严格优先采用当前渠道自身倍率
+  // 若当前渠道在渠道自身属性中明确设置了 channel_ratio，严格以当前渠道设置为最高优先（即使等于1也生效）
+  if (
+    channelBrief &&
+    typeof channelBrief.channel_ratio === 'number' &&
+    channelBrief.channel_ratio >= 0
+  ) {
+    return channelBrief.channel_ratio
+  }
+
+  // 若当前请求命中的渠道自身已在来源配置中显式设置渠道覆盖倍率，严格优先采用
   const directChOverride =
     source.channel_cost_ratios &&
     typeof source.channel_cost_ratios[channelId] === 'number' &&
-    source.channel_cost_ratios[channelId] > 0
+    source.channel_cost_ratios[channelId] >= 0
       ? source.channel_cost_ratios[channelId]
       : null
   if (directChOverride != null) {
@@ -194,7 +223,7 @@ function resolveChannelGroupCostRatio(
   const directChRatio =
     channelBrief &&
     typeof channelBrief.channel_ratio === 'number' &&
-    channelBrief.channel_ratio > 0 &&
+    channelBrief.channel_ratio >= 0 &&
     channelBrief.channel_ratio !== 1
       ? channelBrief.channel_ratio
       : null
@@ -259,14 +288,14 @@ function resolveChannelGroupCostRatio(
   }
 
   const groupRatioVal =
-    group && typeof gRatios[group] === 'number' && gRatios[group] > 0
+    group && typeof gRatios[group] === 'number' && gRatios[group] >= 0
       ? gRatios[group]
       : null
 
   const chRatio =
     effectiveChannelBrief &&
     typeof effectiveChannelBrief.channel_ratio === 'number' &&
-    effectiveChannelBrief.channel_ratio > 0 &&
+    effectiveChannelBrief.channel_ratio >= 0 &&
     effectiveChannelBrief.channel_ratio !== 1
       ? effectiveChannelBrief.channel_ratio
       : null
@@ -347,10 +376,8 @@ export function resolveLogChannelCost(
 
   const group = (log.group || other?.group || '').trim()
   const modelName = (log.model_name || '').trim()
-  const actualModelName = (
-    other?.admin_info?.origin_model_name ||
-    modelName
-  ).trim()
+  // 严格按照请求的模型进行计算，不要使用实际模型
+  const actualModelName = modelName
 
   const combinedIdent = `${source?.base_url ?? ''} ${source?.display_base_url ?? ''} ${log.channel_name ?? ''}`.toLowerCase()
   const isSelfHosted =
@@ -364,7 +391,8 @@ export function resolveLogChannelCost(
     source?.model_cost_rules,
     group,
     modelName,
-    actualModelName
+    actualModelName,
+    log.channel
   )
 
   const costRatio = resolveChannelGroupCostRatio(
@@ -435,25 +463,71 @@ export function resolveLogChannelCost(
       Math.round((matchedRule.input_price ?? 0) * ruleRatioScale * 1e6) / 1e6
     const outP =
       Math.round((matchedRule.output_price ?? 0) * ruleRatioScale * 1e6) / 1e6
-    const cacheRead = other?.cache_tokens ?? 0
-    const cacheWrite =
+    const upstreamUsage = other?.admin_info?.upstream_usage as
+      | {
+          prompt_tokens?: number
+          completion_tokens?: number
+          cache_read_tokens?: number
+          cache_creation_tokens?: number
+          cache_creation_5m?: number
+          cache_creation_1h?: number
+          is_claude_semantic?: boolean
+        }
+      | undefined
+
+    const isClaude =
+      upstreamUsage?.is_claude_semantic ??
+      (other?.usage_semantic === 'anthropic' ||
+        (typeof other?.admin_info?.usage_billing_path === 'string' &&
+          other.admin_info.usage_billing_path.includes('anthropic')))
+
+    // 成本计算：若上游未单独区分透传缓存节点，优先继承日志中已生效的实际缓存读写，杜绝全量输入按全价重复计费
+    const cacheRead =
+      (upstreamUsage?.cache_read_tokens && upstreamUsage.cache_read_tokens > 0)
+        ? upstreamUsage.cache_read_tokens
+        : (other?.cache_tokens ?? 0)
+    const upstreamCacheCreation =
+      (upstreamUsage?.cache_creation_5m || 0) +
+        (upstreamUsage?.cache_creation_1h || 0) ||
+      (upstreamUsage?.cache_creation_tokens || 0)
+    const customerCacheCreation =
       (other?.cache_creation_tokens_5m || 0) +
         (other?.cache_creation_tokens_1h || 0) ||
-      (other?.cache_creation_tokens ?? 0)
-    const promptTokens = log.prompt_tokens || 0
-    const completionTokens = log.completion_tokens || 0
-    const normalInput = Math.max(0, promptTokens - cacheRead - cacheWrite)
+      (other?.cache_creation_tokens || 0)
+    const cacheWrite =
+      upstreamCacheCreation > 0 ? upstreamCacheCreation : customerCacheCreation
+    const promptTokens =
+      upstreamUsage?.prompt_tokens ?? log.prompt_tokens ?? 0
+    const completionTokens =
+      upstreamUsage?.completion_tokens ?? log.completion_tokens ?? 0
+    const normalInput =
+      cacheRead > 0 || cacheWrite > 0
+        ? isClaude
+          ? promptTokens
+          : Math.max(0, promptTokens - cacheRead - cacheWrite)
+        : promptTokens
+
+    const mNameLower = (modelName || '').toLowerCase()
+    const defaultCr =
+      mNameLower.includes('claude') || mNameLower.includes('opus') || mNameLower.includes('sonnet')
+        ? 0.1
+        : 0.1
+    const defaultCw =
+      mNameLower.includes('claude') || mNameLower.includes('opus') || mNameLower.includes('sonnet')
+        ? 1.25
+        : 1.25
+
     const cReadRatio =
       matchedRule.cache_read_ratio ??
       (typeof other?.cache_ratio === 'number' && other.cache_ratio > 0
         ? other.cache_ratio
-        : 0.1)
+        : defaultCr)
     const cWriteRatio =
       matchedRule.cache_create_ratio ??
       (typeof other?.cache_creation_ratio === 'number' &&
       other.cache_creation_ratio > 0
         ? other.cache_creation_ratio
-        : 1.25)
+        : defaultCw)
 
     const tokenCostUSD =
       (normalInput * inP +
@@ -468,62 +542,64 @@ export function resolveLogChannelCost(
         ? originalQuota / 500_000
         : (log.quota && log.quota > 0 ? log.quota / 500_000 : 0)
 
+    // 严格优先采用用户写死的渠道倍率或规则倍率，绝不使用除法动态折算，彻底杜绝浮点数偏差
     let effectiveRatio: number | null = null
-    if (baseQuotaUSD > 0 && tokenCostUSD > 0) {
-      effectiveRatio = tokenCostUSD / baseQuotaUSD
-    } else if (isWildcardRule && costRatio != null && costRatio > 0) {
+    if (costRatio != null && costRatio >= 0) {
       effectiveRatio = costRatio
     } else if (
       typeof matchedRule.cost_ratio === 'number' &&
-      matchedRule.cost_ratio > 0
+      matchedRule.cost_ratio >= 0
     ) {
       effectiveRatio = matchedRule.cost_ratio
+    } else if (baseQuotaUSD > 0 && tokenCostUSD > 0) {
+      // 仅在完全没有配置倍率时兜底参考，并规整为简洁数字
+      const rawCalculated = tokenCostUSD / baseQuotaUSD
+      effectiveRatio = Math.round(rawCalculated * 10000) / 10000
     }
+
+    const finalRatio =
+      costRatio != null && costRatio >= 0 ? costRatio : effectiveRatio
 
     if (isLogPerCall) {
       const estUSD =
         tokenCostUSD > 0
           ? tokenCostUSD
-          : costRatio != null && originalQuota > 0
-            ? (originalQuota / 500000) * costRatio
+          : finalRatio != null && originalQuota > 0
+            ? (originalQuota / 500000) * finalRatio
             : null
       const label =
-        effectiveRatio != null && effectiveRatio > 0
-          ? `${formatRatioCompact(effectiveRatio)}x`
-          : costRatio != null && costRatio > 0
-            ? `${formatRatioCompact(costRatio)}x`
-            : estUSD != null && estUSD > 0
-              ? `${formatCompactUSD(estUSD)}/次`
-              : `入$${inP}/出$${outP}`
+        finalRatio != null && finalRatio >= 0
+          ? `${formatRatioCompact(finalRatio)}x`
+          : estUSD != null && estUSD > 0
+            ? `${formatCompactUSD(estUSD)}/次`
+            : `入$${inP}/出$${outP}`
       return {
         badgeLabel: label,
         mode: 'per_call',
-        costRatio: effectiveRatio ?? costRatio,
+        costRatio: finalRatio,
         perCallUnitCostUSD: estUSD,
         estimatedCostUSD: estUSD,
         tooltipDetail: `对客按次计费 · 上游设置单价: 入$${inP} / 出$${outP} /M${
-          effectiveRatio != null
-            ? ` · 对比当前基准价折算等效倍率: ${formatRatioCompact(effectiveRatio)}x`
+          finalRatio != null
+            ? ` · 渠道成本倍率: ${formatRatioCompact(finalRatio)}x`
             : ''
         }${estUSD != null ? ` · 本次实际成本: ${formatCompactUSD(estUSD)}` : ''}`,
       }
     }
 
     const label =
-      effectiveRatio != null && effectiveRatio > 0
-        ? `${formatRatioCompact(effectiveRatio)}x`
-        : costRatio != null && costRatio > 0
-          ? `${formatRatioCompact(costRatio)}x`
-          : `入$${inP}/出$${outP}`
+      finalRatio != null && finalRatio >= 0
+        ? `${formatRatioCompact(finalRatio)}x`
+        : `入$${inP}/出$${outP}`
     return {
       badgeLabel: label,
       mode: 'per_token',
-      costRatio: effectiveRatio ?? costRatio,
+      costRatio: finalRatio,
       perCallUnitCostUSD: null,
       estimatedCostUSD: tokenCostUSD > 0 ? tokenCostUSD : null,
       tooltipDetail: `上游设置单价: 入$${inP} / 出$${outP} /M${
-        effectiveRatio != null
-          ? ` · 对比当前基准价折算等效倍率: ${formatRatioCompact(effectiveRatio)}x`
+        finalRatio != null
+          ? ` · 渠道成本倍率: ${formatRatioCompact(finalRatio)}x`
           : ''
       }${tokenCostUSD > 0 ? ` · 本次实际成本: ${formatCompactUSD(tokenCostUSD)}` : ''}`,
     }
@@ -548,7 +624,7 @@ export function resolveLogChannelCost(
     }
   }
 
-  // Case 4: Log is billed per-call (isPerCallBilling or 按次 group) with costRatio
+  // Case 4: Log is billed per-call on user side, but channel cost is configured by costRatio (按量倍率折算次费)
   if (isLogPerCall) {
     const baseCallPriceUSD =
       typeof other?.model_price === 'number' && other.model_price > 0
@@ -557,9 +633,9 @@ export function resolveLogChannelCost(
           ? originalQuota / 500000
           : (other?.fee_quota ?? log.quota ?? 0) / 500000
 
-    if (costRatio != null && costRatio > 0) {
+    if (costRatio != null && costRatio >= 0) {
       const callCostUSD =
-        baseCallPriceUSD > 0 ? baseCallPriceUSD * costRatio : null
+        baseCallPriceUSD > 0 ? baseCallPriceUSD * costRatio : 0
       const label = `${formatRatioCompact(costRatio)}x`
       return {
         badgeLabel: label,
@@ -567,7 +643,7 @@ export function resolveLogChannelCost(
         costRatio,
         perCallUnitCostUSD: callCostUSD,
         estimatedCostUSD: callCostUSD,
-        tooltipDetail: `渠道成本倍率: ${formatRatioCompact(costRatio)}x${baseCallPriceUSD > 0 ? ` (基准 ${formatCompactUSD(baseCallPriceUSD)}/次 → 成本 ${formatCompactUSD(callCostUSD ?? 0)}/次)` : ''}`,
+        tooltipDetail: `按次折算成本: ${formatCompactUSD(callCostUSD)}/次 (基准 ${formatCompactUSD(baseCallPriceUSD)}/次 · 成本倍率 ${formatRatioCompact(costRatio)}x)${costRatio === 0 ? ' (0成本)' : ''}`,
       }
     }
 
@@ -584,16 +660,16 @@ export function resolveLogChannelCost(
   }
 
   // Case 5: Standard token-billed log with channel/group costRatio
-  if (costRatio != null && costRatio > 0) {
+  if (costRatio != null && costRatio >= 0) {
     const origUSD = originalQuota > 0 ? originalQuota / 500000 : 0
-    const estUSD = origUSD > 0 ? origUSD * costRatio : null
+    const estUSD = origUSD * costRatio
     return {
       badgeLabel: `${formatRatioCompact(costRatio)}x`,
       mode: 'ratio',
       costRatio,
       perCallUnitCostUSD: null,
       estimatedCostUSD: estUSD,
-      tooltipDetail: `渠道成本倍率: ${formatRatioCompact(costRatio)}x${estUSD != null ? ` · 本次渠道成本: ${formatCompactUSD(estUSD)}` : ''}`,
+      tooltipDetail: `渠道成本倍率: ${formatRatioCompact(costRatio)}x${costRatio === 0 ? ' (0成本/免成本)' : ''}${estUSD != null ? ` · 本次渠道成本: ${formatCompactUSD(estUSD)}` : ''}`,
     }
   }
 

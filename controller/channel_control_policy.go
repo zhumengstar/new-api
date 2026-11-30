@@ -100,6 +100,31 @@ func ApplyChannelGroupPriorityOrder(c *gin.Context) {
 	common.ApiSuccess(c, updated)
 }
 
+// SortChannelPriorityByRatioRequest represents payload to reorder group priority by cost ratio
+type SortChannelPriorityByRatioRequest struct {
+	Group string `json:"group"`
+}
+
+// SortChannelPriorityByRatio 按照渠道实际成本倍率重排同组优先级：
+// 低倍率优先级数值最大，并预留手动调整区间
+func SortChannelPriorityByRatio(c *gin.Context) {
+	var request SortChannelPriorityByRatioRequest
+	_ = c.ShouldBindJSON(&request)
+
+	updated, err := model.SortChannelsPriorityByRatio(request.Group)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAudit(c, "channel.group_priority_by_ratio.sort", map[string]interface{}{
+		"group": request.Group, "updated": updated,
+	})
+	common.ApiSuccess(c, gin.H{
+		"updated": updated,
+		"group":   request.Group,
+	})
+}
+
 // GetChannelControlPolicies exposes the persisted group policies used by
 // adaptive routing, scheduled probes, and automatic recovery.
 func GetChannelControlPolicies(c *gin.Context) {

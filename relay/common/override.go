@@ -3034,8 +3034,8 @@ func cleanEmptyEnumsInJSONNode(node any) (any, bool) {
 			}
 		}
 
-		// 2. 剔除 Gemini 不支持的已知非标准业务扩展字段，避免上游 400 Unknown name ...: Cannot find field
-		unsupportedKeys := []string{"availableArgs", "validTargetCharacterIds"}
+		// 2. 剔除 Gemini 不支持的已知非标准业务扩展字段，避免上游 400 Unknown name ...: Cannot find field 或 Python Pydantic extra inputs are not permitted
+		unsupportedKeys := []string{"availableArgs", "validTargetCharacterIds", "uniqueItems", "$schema"}
 		for _, key := range unsupportedKeys {
 			if _, exists := val[key]; exists {
 				delete(val, key)
@@ -3600,6 +3600,8 @@ func IsGeminiPartDataError(errStr string) bool {
 		strings.Contains(lower, "function call turn comes immediately after") ||
 		strings.Contains(lower, "corrupted thought signature") ||
 		strings.Contains(lower, "invalid argument") ||
+		strings.Contains(lower, "validation error for generatecontentconfig") ||
+		strings.Contains(lower, "extra inputs are not permitted") ||
 		strings.Contains(lower, "upstream service request failed") ||
 		(strings.Contains(lower, "cannot find field") && strings.Contains(lower, "contents["))
 }

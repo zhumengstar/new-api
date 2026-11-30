@@ -232,7 +232,18 @@ func isAntiGravityGroupName(group string) bool {
 	if group == "" {
 		return false
 	}
-	return group == "cc反重力按量" || strings.Contains(group, "反重力按量")
+	g := strings.ToLower(strings.TrimSpace(group))
+	if g == "cc反重力按量" || strings.Contains(g, "反重力按量") {
+		return true
+	}
+	// 兼容用户自定义修改的任何 CC/Claude/Opus 按量或无缓存分组（如 "cc opus4.6按量", "cc按量", "无缓存" 等）
+	if strings.Contains(g, "按量") && (strings.Contains(g, "cc") || strings.Contains(g, "反重力") || strings.Contains(g, "opus") || strings.Contains(g, "claude") || strings.Contains(g, "anti")) {
+		return true
+	}
+	if strings.Contains(g, "无缓存") || strings.Contains(g, "no-cache") || strings.Contains(g, "nocache") {
+		return true
+	}
+	return false
 }
 
 func IsCCAntiGravityGroup(relayInfo *relaycommon.RelayInfo) bool {
@@ -330,13 +341,11 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 
 	dPromptTokens := decimal.NewFromInt(int64(summary.PromptTokens))
 	dCacheTokens := decimal.NewFromInt(int64(summary.CacheTokens))
-	dImageTokens := decimal.NewFromInt(int64(summary.ImageTokens))
 	dAudioTokens := decimal.NewFromInt(int64(summary.AudioTokens))
 	dCompletionTokens := decimal.NewFromInt(int64(summary.CompletionTokens))
 	dCachedCreationTokens := decimal.NewFromInt(int64(summary.CacheCreationTokens))
 	dCompletionRatio := decimal.NewFromFloat(summary.CompletionRatio)
 	dCacheRatio := decimal.NewFromFloat(summary.CacheRatio)
-	dImageRatio := decimal.NewFromFloat(summary.ImageRatio)
 	dModelRatio := decimal.NewFromFloat(summary.ModelRatio)
 	dGroupRatio := decimal.NewFromFloat(summary.GroupRatio)
 	dModelPrice := decimal.NewFromFloat(summary.ModelPrice)
@@ -374,11 +383,8 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 			}
 		}
 
-		var imageTokensWithRatio decimal.Decimal
-		if !dImageTokens.IsZero() {
-			baseTokens = baseTokens.Sub(dImageTokens)
-			imageTokensWithRatio = dImageTokens.Mul(dImageRatio)
-		}
+		// Image tokens are included directly in prompt tokens and billed under base tokens;
+		// no separate image ratio or image-specific token surcharge.
 
 		if !dAudioTokens.IsZero() {
 			summary.AudioInputPrice = operation_setting.GetGeminiInputAudioPricePerMillionTokens(summary.ModelName)
@@ -397,7 +403,7 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 			baseTokens = decimal.Zero
 		}
 
-		promptQuota := baseTokens.Add(cachedTokensWithRatio).Add(imageTokensWithRatio).Add(cachedCreationTokensWithRatio)
+		promptQuota := baseTokens.Add(cachedTokensWithRatio).Add(cachedCreationTokensWithRatio)
 		completionQuota := dCompletionTokens.Mul(dCompletionRatio)
 		quotaCalculateDecimal := promptQuota.Add(completionQuota).Mul(ratio)
 		quotaCalculateDecimal = quotaCalculateDecimal.Add(audioInputQuota)
@@ -440,6 +446,22 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 }
 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []string) {
+	// Some adapters return usage alongside a blocked/failed HTTP 200 response.
+	// Refund before either fixed-price or token-based settlement can run.
+	if IsImageGenerationRequest(relayInfo) {
+		failed := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason) != ""
+		if status := relayInfo.StreamStatus; status != nil {
+			failed = failed || status.HasErrors() || (status.EndReason != relaycommon.StreamEndReasonNone && !status.IsNormalEnd())
+		}
+		if failed {
+			if relayInfo.Billing != nil {
+				relayInfo.Billing.Refund(ctx)
+			}
+			logger.LogWarn(ctx, "image generation failed; billing skipped and reservation refunded")
+			return
+		}
+	}
+
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
 	if usage == nil {
@@ -471,6 +493,15 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	}
 
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
+	if adminRejectReason == "" {
+		for _, ec := range extraContent {
+			if strings.Contains(ec, "敏感词") || strings.Contains(ec, "安全策略拦截") {
+				adminRejectReason = "sensitive_words_detected"
+				common.SetContextKey(ctx, constant.ContextKeyAdminRejectReason, adminRejectReason)
+				break
+			}
+		}
+	}
 	if strings.Contains(adminRejectReason, "gemini_block_reason=") {
 		if billingUsage != nil && billingUsage.CompletionTokens > 0 {
 			extraContent = append(extraContent, "生成中途触发安全审查截断，按实际输入+已输出 Token 结算")
@@ -496,17 +527,25 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			}
 		}
 	}
+
+	// 针对耗时达到超时级别（>= 150秒）且无输出的空回复，或命中空候选的超时请求，统一归为客户端超时中断
+	if adminRejectReason == "gemini_empty_candidates" || adminRejectReason == "client_canceled" ||
+		(relayInfo != nil && !relayInfo.StartTime.IsZero() && time.Since(relayInfo.StartTime) >= 150*time.Second && (billingUsage == nil || billingUsage.CompletionTokens == 0)) {
+		isClientGone = true
+		adminRejectReason = "client_canceled"
+		common.SetContextKey(ctx, constant.ContextKeyAdminRejectReason, "client_canceled")
+	}
+
 	if isClientGone {
-		hasClientMsg := false
+		cleanExtra := make([]string, 0, len(extraContent)+1)
 		for _, ec := range extraContent {
-			if strings.Contains(ec, "客户端") {
-				hasClientMsg = true
-				break
+			if ec != "上游无计费信息" && !strings.Contains(ec, "上游未返回有效计费信息") && !strings.Contains(ec, "客户端") {
+				cleanExtra = append(cleanExtra, ec)
 			}
 		}
-		if !hasClientMsg {
-			extraContent = append(extraContent, "客户端主动断开连接，按已消耗Token结算")
-		}
+		cleanExtra = append(cleanExtra, "客户端主动断开连接，按已消耗Token结算")
+		extraContent = cleanExtra
+		common.SetContextKey(ctx, constant.ContextKeyAdminRejectReason, "client_canceled")
 	}
 	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
 
@@ -566,10 +605,12 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	if !summary.hasBillableUsage() {
 		extraContent = append(extraContent, "上游没有返回计费信息，无法扣费（可能是上游超时）")
-		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
+		logger.LogError(ctx, fmt.Sprintf("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.GetChannelID(), relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
-		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
+		if relayInfo.GetChannelID() > 0 {
+			model.UpdateChannelUsedQuota(relayInfo.GetChannelID(), summary.Quota)
+		}
 	}
 
 	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
@@ -604,11 +645,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if adminRejectReason != "" {
 		other.SetAdmin("reject_reason", adminRejectReason)
 	}
-	if summary.ImageTokens != 0 {
-		other.SetPublic("image", true)
-		other.SetPublic("image_ratio", summary.ImageRatio)
-		other.SetPublic("image_output", summary.ImageTokens)
-	}
+	// Image tokens billing feature removed: no separate image_output or image flag in logs
 	appendToolSurchargeLogInfo(other, summary.ToolSurchargeItems)
 	if summary.AudioInputPrice > 0 && summary.AudioTokens > 0 {
 		other.SetPublic("audio_input_seperate_price", true)
@@ -652,6 +689,30 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	attachQuotaSaturation(ctx, relayInfo, other)
 
+	if originUsage != nil && other != nil {
+		cacheCreation := originUsage.PromptTokensDetails.CachedCreationTokens + originUsage.PromptTokensDetails.CacheWriteTokens
+		if cacheCreation == 0 && (originUsage.ClaudeCacheCreation5mTokens > 0 || originUsage.ClaudeCacheCreation1hTokens > 0) {
+			cacheCreation = originUsage.ClaudeCacheCreation5mTokens + originUsage.ClaudeCacheCreation1hTokens
+		}
+		if cacheCreation == 0 && summary.CacheCreationTokens > 0 {
+			cacheCreation = summary.CacheCreationTokens
+		}
+		cacheRead := originUsage.PromptTokensDetails.CachedTokens
+		if cacheRead == 0 && summary.CacheTokens > 0 {
+			cacheRead = summary.CacheTokens
+		}
+		other.SetAdmin("upstream_usage", map[string]interface{}{
+			"prompt_tokens":         originUsage.PromptTokens,
+			"completion_tokens":     originUsage.CompletionTokens,
+			"total_tokens":          originUsage.TotalTokens,
+			"cache_read_tokens":     cacheRead,
+			"cache_creation_tokens": cacheCreation,
+			"cache_creation_5m":     originUsage.ClaudeCacheCreation5mTokens,
+			"cache_creation_1h":     originUsage.ClaudeCacheCreation1hTokens,
+			"is_claude_semantic":    summary.IsClaudeUsageSemantic,
+		})
+	}
+
 	if isCCAntiGravityGroup(relayInfo) && other != nil {
 		other.DeletePublic("cache_tokens")
 		other.DeletePublic("cache_ratio")
@@ -676,7 +737,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	}
 
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
-		ChannelId:        relayInfo.ChannelId,
+		ChannelId:        relayInfo.GetChannelID(),
 		PromptTokens:     summary.PromptTokens,
 		CompletionTokens: summary.CompletionTokens,
 		ModelName:        logModel,

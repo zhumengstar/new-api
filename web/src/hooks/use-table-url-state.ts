@@ -146,10 +146,18 @@ export function useTableUrlState(
     return collected
   }, [columnFiltersCfg, search])
 
+  const [prevSearch, setPrevSearch] = useState<SearchRecord>(search)
   const [columnFilters, setColumnFilters] =
     useState<ColumnFiltersState>(initialColumnFilters)
 
-  // URL 为单一数据源：仅当 search（URL）变化时同步，避免依赖 initialColumnFilters 造成死循环（config 常为内联引用）
+  // URL 为单一数据源：当 search（URL）变化时在当次渲染立即同步，避免滞后一帧导致旧 columnFilters 覆盖新 URL 参数触发重复请求
+  if (prevSearch !== search) {
+    setPrevSearch(search)
+    setColumnFilters(initialColumnFilters)
+  }
+  const effectiveColumnFilters =
+    prevSearch !== search ? initialColumnFilters : columnFilters
+
   useEffect(() => {
     setColumnFilters(initialColumnFilters)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -257,7 +265,7 @@ export function useTableUrlState(
   return {
     globalFilter: globalFilterEnabled ? (globalFilter ?? '') : undefined,
     onGlobalFilterChange,
-    columnFilters,
+    columnFilters: effectiveColumnFilters,
     onColumnFiltersChange,
     pagination,
     onPaginationChange,

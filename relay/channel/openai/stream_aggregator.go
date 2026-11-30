@@ -2,17 +2,10 @@ package openai
 
 import (
 	"encoding/json"
-	"fmt"
-	"net/http"
 	"strings"
 
-	"github.com/QuantumNous/new-api/constant"
-	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
-	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/service"
-	"github.com/gin-gonic/gin"
 )
 
 type openAIChoiceAggregator struct {
@@ -146,110 +139,6 @@ func (agg *OpenAIStreamAggregator) Feed(streamResp *dto.ChatCompletionsStreamRes
 	}
 }
 
-func (agg *OpenAIStreamAggregator) BuildResponse(defaultId, defaultModel string, defaultCreated int64, finalUsage *dto.Usage, thinkingToContent bool) *dto.OpenAITextResponse {
-	respId := agg.id
-	if respId == "" {
-		respId = defaultId
-	}
-	model := agg.model
-	if model == "" {
-		model = defaultModel
-	}
-	created := agg.created
-	if created == 0 {
-		created = defaultCreated
-	}
-
-	response := &dto.OpenAITextResponse{
-		Id:      respId,
-		Object:  "chat.completion",
-		Created: created,
-		Model:   model,
-	}
-	if finalUsage != nil {
-		response.Usage = *finalUsage
-	} else if agg.usage != nil {
-		response.Usage = *agg.usage
-	}
-
-	if len(agg.choiceOrder) == 0 {
-		response.Choices = []dto.OpenAITextResponseChoice{
-			{
-				Index: 0,
-				Message: dto.Message{
-					Role:    "assistant",
-					Content: "",
-				},
-				FinishReason: constant.FinishReasonStop,
-			},
-		}
-		return response
-	}
-
-	for _, idx := range agg.choiceOrder {
-		ch := agg.choices[idx]
-		if ch == nil {
-			continue
-		}
-		choice := dto.OpenAITextResponseChoice{
-			Index: ch.index,
-			Message: dto.Message{
-				Role: ch.role,
-			},
-			FinishReason: ch.finishReason,
-		}
-		if choice.Message.Role == "" {
-			choice.Message.Role = "assistant"
-		}
-
-		contentStr := ch.content.String()
-		reasoningStr := ch.reasoning.String()
-
-		if thinkingToContent && reasoningStr != "" {
-			contentStr = fmt.Sprintf("<think>\n%s\n</think>\n%s", reasoningStr, contentStr)
-			choice.Message.ReasoningContent = nil
-		} else if reasoningStr != "" {
-			choice.Message.ReasoningContent = &reasoningStr
-		}
-
-		if len(ch.toolCallOrder) > 0 {
-			var toolList []dto.ToolCallResponse
-			for _, tIdx := range ch.toolCallOrder {
-				if tc := ch.toolCallsByIndex[tIdx]; tc != nil {
-					toolList = append(toolList, *tc)
-				}
-			}
-			if len(toolList) > 0 {
-				choice.Message.SetToolCalls(toolList)
-				if choice.FinishReason == "" {
-					choice.FinishReason = constant.FinishReasonToolCalls
-				}
-			}
-		}
-
-		if contentStr != "" {
-			choice.Message.Content = contentStr
-		} else if len(ch.toolCallOrder) > 0 {
-			choice.Message.Content = nil
-		} else {
-			choice.Message.Content = ""
-		}
-
-		if len(ch.annotations) > 0 {
-			choice.Message.Annotations = ch.annotations
-		}
-
-		if choice.FinishReason == "" {
-			choice.FinishReason = constant.FinishReasonStop
-		}
-
-		response.Choices = append(response.Choices, choice)
-	}
-
-
-	return response
-}
-
 func (agg *OpenAIStreamAggregator) HasMeaningfulContent() bool {
 	if agg == nil || len(agg.choiceOrder) == 0 {
 		return false
@@ -275,34 +164,3 @@ func (agg *OpenAIStreamAggregator) HasMeaningfulContent() bool {
 	return false
 }
 
-func SendNonStreamResponseFromOpenAI(c *gin.Context, info *relaycommon.RelayInfo, chatResponse *dto.OpenAITextResponse) *types.NewAPIError {
-	switch info.RelayFormat {
-	case types.RelayFormatOpenAI:
-		c.JSON(http.StatusOK, chatResponse)
-		return nil
-	case types.RelayFormatClaude:
-		convertResult, err := service.ConvertResponse(c, info, types.RelayFormatClaude, chatResponse)
-		if err != nil {
-			return types.NewError(err, types.ErrorCodeBadResponseBody)
-		}
-		c.JSON(http.StatusOK, convertResult.Value)
-		return nil
-	case types.RelayFormatGemini:
-		convertResult, err := service.ConvertResponse(c, info, types.RelayFormatGemini, chatResponse)
-		if err != nil {
-			return types.NewError(err, types.ErrorCodeBadResponseBody)
-		}
-		c.JSON(http.StatusOK, convertResult.Value)
-		return nil
-	case types.RelayFormatOpenAIResponses:
-		convertResult, err := service.ConvertResponse(c, info, types.RelayFormatOpenAIResponses, chatResponse)
-		if err != nil {
-			return types.NewError(err, types.ErrorCodeBadResponseBody)
-		}
-		c.JSON(http.StatusOK, convertResult.Value)
-		return nil
-	default:
-		c.JSON(http.StatusOK, chatResponse)
-		return nil
-	}
-}

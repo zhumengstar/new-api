@@ -481,6 +481,17 @@ func UpdatePrunedRequestBody(c *gin.Context, info *RelayInfo) error {
 	if err != nil {
 		return err
 	}
+	return UpdatePrunedRequestBodyBytes(c, info, jsonData)
+}
+
+// UpdatePrunedRequestBodyBytes 将自愈或裁剪后的请求体字节更新到 Context 的 BodyStorage 与 info.Request 中
+func UpdatePrunedRequestBodyBytes(c *gin.Context, info *RelayInfo, jsonData []byte) error {
+	if c == nil || len(jsonData) == 0 {
+		return nil
+	}
+	if info != nil && info.Request != nil {
+		_ = common.Unmarshal(jsonData, info.Request)
+	}
 	newStorage, err := common.CreateBodyStorage(jsonData)
 	if err != nil {
 		return err

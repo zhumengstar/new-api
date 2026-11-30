@@ -305,10 +305,6 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			if err := mergeEffortSuffix(info.UpstreamModelName); err != nil {
 				return nil, kitreasoning.AsClientError(err)
 			}
-			if _, baseModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName); baseModel != info.UpstreamModelName {
-				info.UpstreamModelName = baseModel
-				request.Model = baseModel
-			}
 			if info.OriginModelName != info.UpstreamModelName {
 				if err := mergeEffortSuffix(info.OriginModelName); err != nil {
 					return nil, kitreasoning.AsClientError(err)
@@ -358,7 +354,7 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 
 	}
 	if info.ChannelType != constant.ChannelTypeOpenRouter && renderReasoning {
-		effort, baseModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
+		effort, _ := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
 		if preserveSuffix {
 			effort = ""
 		}
@@ -389,10 +385,6 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			if err := mergeSuffix(info.OriginModelName, originEffort); err != nil {
 				return nil, kitreasoning.AsClientError(err)
 			}
-		}
-		if effort != "" {
-			info.UpstreamModelName = baseModel
-			request.Model = baseModel
 		}
 		if canonicalEffort := kitreasoning.EffectiveEffort(currentIntent); canonicalEffort != "" {
 			request.ReasoningEffort = string(canonicalEffort)

@@ -102,7 +102,7 @@ func applyDeepSeekV4OpenAIThinkingSuffix(info *relaycommon.RelayInfo, request *d
 	if model_setting.ShouldPreserveThinkingSuffix(modelName) || info != nil && model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) {
 		return nil
 	}
-	baseModel, thinkingType, effort, ok := reasoning.ParseDeepSeekV4ThinkingSuffix(modelName)
+	_, thinkingType, effort, ok := reasoning.ParseDeepSeekV4ThinkingSuffix(modelName)
 	if !ok {
 		return nil
 	}
@@ -112,13 +112,9 @@ func applyDeepSeekV4OpenAIThinkingSuffix(info *relaycommon.RelayInfo, request *d
 	if err != nil {
 		return fmt.Errorf("error marshalling thinking: %w", err)
 	}
-	request.Model = baseModel
 	request.THINKING = thinking
 	request.ReasoningEffort = effort
 	if info != nil {
-		if info.ChannelMeta != nil {
-			info.UpstreamModelName = baseModel
-		}
 		info.SetReasoningEffort(effort)
 	}
 	return nil
@@ -132,11 +128,10 @@ func applyDeepSeekV4ClaudeThinkingSuffix(info *relaycommon.RelayInfo, request *d
 	if model_setting.ShouldPreserveThinkingSuffix(modelName) || info != nil && model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) {
 		return nil
 	}
-	baseModel, thinkingType, effort, ok := reasoning.ParseDeepSeekV4ThinkingSuffix(modelName)
+	_, thinkingType, effort, ok := reasoning.ParseDeepSeekV4ThinkingSuffix(modelName)
 	if !ok {
 		return nil
 	}
-	request.Model = baseModel
 	request.Thinking = &dto.Thinking{Type: thinkingType}
 	if effort == "" {
 		request.OutputConfig = nil
@@ -150,9 +145,6 @@ func applyDeepSeekV4ClaudeThinkingSuffix(info *relaycommon.RelayInfo, request *d
 		request.OutputConfig = outputConfig
 	}
 	if info != nil {
-		if info.ChannelMeta != nil {
-			info.UpstreamModelName = baseModel
-		}
 		info.SetReasoningEffort(effort)
 	}
 	return nil
@@ -180,19 +172,15 @@ func applyDeepSeekV4ResponsesThinkingSuffix(info *relaycommon.RelayInfo, request
 	if model_setting.ShouldPreserveThinkingSuffix(modelName) || info != nil && model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) {
 		return
 	}
-	baseModel, thinkingType, effort, ok := reasoning.ParseDeepSeekV4ThinkingSuffix(modelName)
+	_, thinkingType, effort, ok := reasoning.ParseDeepSeekV4ThinkingSuffix(modelName)
 	if ok {
 		if thinkingType == "disabled" {
 			effort = "none"
 		}
-		request.Model = baseModel
 		if request.Reasoning == nil {
 			request.Reasoning = &dto.Reasoning{}
 		}
 		request.Reasoning.Effort = effort
-		if info != nil && info.ChannelMeta != nil {
-			info.UpstreamModelName = baseModel
-		}
 	}
 	if info != nil && request.Reasoning != nil {
 		info.SetReasoningEffort(request.Reasoning.Effort)

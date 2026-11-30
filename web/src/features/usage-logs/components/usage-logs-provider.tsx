@@ -39,6 +39,21 @@ export const AUTO_REFRESH_STORAGE_KEY = 'usage-logs:auto-refresh'
 export const REFRESH_INTERVAL_STORAGE_KEY = 'usage-logs:refresh-interval'
 export const DEFAULT_REFRESH_INTERVAL = 5000
 
+export interface LogProfitSummary {
+  totalIncomeUSD: number
+  totalCostUSD: number
+  totalProfitUSD: number
+  selfIncomeUSD: number
+  externalCostUSD: number
+  profitMargin: number
+  logCount: number
+  recentMinuteProfitUSD?: number
+  recentMinuteIncomeUSD?: number
+  recentMinuteCount?: number
+  logPpmUSD?: number
+  timeSpanMinutes?: number
+}
+
 interface UsageLogsContextValue {
   selectedUserId: number | null
   setSelectedUserId: (userId: number | null) => void
@@ -50,6 +65,8 @@ interface UsageLogsContextValue {
   setAffinityDialogOpen: (open: boolean) => void
   sensitiveVisible: boolean
   setSensitiveVisible: (visible: boolean) => void
+  sensitiveConfigOpen: boolean
+  setSensitiveConfigOpen: (open: boolean) => void
   viewScope: LogsViewScope
   setViewScope: (scope: LogsViewScope) => void
   autoRefresh: boolean
@@ -58,6 +75,8 @@ interface UsageLogsContextValue {
   setRefreshInterval: (interval: number) => void
   refreshTrigger: number
   triggerRefresh: () => void
+  logProfitSummary: LogProfitSummary | null
+  setLogProfitSummary: (summary: LogProfitSummary | null) => void
 }
 
 const UsageLogsContext = createContext<UsageLogsContextValue | undefined>(
@@ -71,8 +90,11 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
     useState<ChannelAffinityInfo | null>(null)
   const [affinityDialogOpen, setAffinityDialogOpen] = useState(false)
   const [sensitiveVisible, setSensitiveVisible] = useState(true)
+  const [sensitiveConfigOpen, setSensitiveConfigOpen] = useState(false)
   const [viewScope, setViewScope] = useState<LogsViewScope>('all')
   const [refreshTrigger, setRefreshTrigger] = useState(0)
+  const [logProfitSummary, setLogProfitSummary] =
+    useState<LogProfitSummary | null>(null)
 
   const [autoRefresh, setAutoRefreshState] = useState<boolean>(() => {
     try {
@@ -142,6 +164,8 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
         setAffinityDialogOpen,
         sensitiveVisible,
         setSensitiveVisible,
+        sensitiveConfigOpen,
+        setSensitiveConfigOpen,
         viewScope,
         setViewScope,
         autoRefresh,
@@ -150,6 +174,8 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
         setRefreshInterval,
         refreshTrigger,
         triggerRefresh,
+        logProfitSummary,
+        setLogProfitSummary,
       }}
     >
       {children}

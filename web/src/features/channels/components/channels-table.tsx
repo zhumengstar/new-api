@@ -168,8 +168,9 @@ export function ChannelsTable() {
   const isMobile = useMediaQuery('(max-width: 640px)')
   const { groupRatio } = usePricingData()
 
-  // Table state
+  // Table state (默认先按分组排序，同组内再按优先级倒序排序)
   const [sorting, setSorting] = useState<SortingState>([
+    { id: 'group', desc: false },
     { id: 'priority', desc: true },
   ])
 
@@ -440,6 +441,33 @@ export function ChannelsTable() {
 
   // Determine whether to use search or regular list API
   const shouldSearch = Boolean(globalFilter?.trim() || modelFilter.trim())
+  const isGlobalKeywordSearch = Boolean(globalFilter?.trim())
+
+  const effectiveStatus = isGlobalKeywordSearch
+    ? undefined
+    : statusFilter.length > 0 && !statusFilter.includes('all')
+      ? statusFilter[0]
+      : undefined
+  const effectiveGroup = isGlobalKeywordSearch ? undefined : resolvedGroupFilter
+  const effectiveType = isGlobalKeywordSearch ? undefined : resolvedTypeFilter
+  const effectiveModelFamily = isGlobalKeywordSearch
+    ? undefined
+    : resolvedModelFamilyFilter
+  const effectiveModelType = isGlobalKeywordSearch
+    ? undefined
+    : modelTypeFilter.length > 0 && !modelTypeFilter.includes('all')
+      ? modelTypeFilter[0]
+      : undefined
+  const effectiveBillingType = isGlobalKeywordSearch
+    ? undefined
+    : billingTypeFilter.length > 0 && !billingTypeFilter.includes('all')
+      ? billingTypeFilter[0]
+      : undefined
+  const effectiveExclusive = isGlobalKeywordSearch
+    ? undefined
+    : exclusiveFilter.length > 0 && !exclusiveFilter.includes('all')
+      ? exclusiveFilter[0]
+      : undefined
 
   const sortParams = useMemo(() => {
     const activeSort = sorting[0]
@@ -447,7 +475,7 @@ export function ChannelsTable() {
       !activeSort ||
       !CHANNEL_SORTABLE_COLUMNS.has(activeSort.id as ChannelSortBy)
     ) {
-      return {}
+      return { sort_by: 'group' as const, sort_order: 'asc' as const }
     }
 
     return {
@@ -506,6 +534,9 @@ export function ChannelsTable() {
         groupSortMode === 'ratio'
           ? sortGroupsByRatio(rawGroups, groupRatio, groupQuotas)
           : sortGroupsByQuotaAndRatio(rawGroups, groupRatio, groupQuotas)
+      if (groupSortMode === 'quota' || groupOrderOverride.length === 0) {
+        return naturalOrder
+      }
       const known = new Set(naturalOrder)
       const persisted = groupOrderOverride.filter((group) => known.has(group))
       return [
@@ -562,30 +593,17 @@ export function ChannelsTable() {
     queryKey: channelsQueryKeys.list({
       keyword: globalFilter,
       model: modelFilter,
-      group: resolvedGroupFilter,
-      status:
-        statusFilter.length > 0 && !statusFilter.includes('all')
-          ? statusFilter[0]
-          : undefined,
-      type: resolvedTypeFilter,
-      model_family: resolvedModelFamilyFilter,
-      model_type:
-        modelTypeFilter.length > 0 && !modelTypeFilter.includes('all')
-          ? modelTypeFilter[0]
-          : undefined,
-      billing_type:
-        billingTypeFilter.length > 0 && !billingTypeFilter.includes('all')
-          ? billingTypeFilter[0]
-          : undefined,
-      exclusive:
-        exclusiveFilter.length > 0 && !exclusiveFilter.includes('all')
-          ? exclusiveFilter[0]
-          : undefined,
+      group: effectiveGroup,
+      status: effectiveStatus,
+      type: effectiveType,
+      model_family: effectiveModelFamily,
+      model_type: effectiveModelType,
+      billing_type: effectiveBillingType,
+      exclusive: effectiveExclusive,
       tag_mode: enableTagMode,
-      id_sort: groupSort || groupOrderSort ? false : idSort,
-      ...(groupSort ? { sort_by: 'priority' as const, sort_order: 'desc' as const } : {}),
+      id_sort: idSort,
       ...(groupOrderSort || sortParams.sort_by === 'group' ? { group_order: groupOrder.join(',') } : {}),
-      ...(groupSort || groupOrderSort ? {} : sortParams),
+      ...sortParams,
       p: pagination.pageIndex + 1,
       page_size: pagination.pageSize,
     }),
@@ -595,30 +613,17 @@ export function ChannelsTable() {
           await searchChannels({
             keyword: globalFilter,
             model: modelFilter,
-            group: resolvedGroupFilter,
-            status:
-              statusFilter.length > 0 && !statusFilter.includes('all')
-                ? statusFilter[0]
-                : undefined,
-            type: resolvedTypeFilter,
-            model_family: resolvedModelFamilyFilter,
-            model_type:
-              modelTypeFilter.length > 0 && !modelTypeFilter.includes('all')
-                ? modelTypeFilter[0]
-                : undefined,
-            billing_type:
-              billingTypeFilter.length > 0 && !billingTypeFilter.includes('all')
-                ? billingTypeFilter[0]
-                : undefined,
-            exclusive:
-              exclusiveFilter.length > 0 && !exclusiveFilter.includes('all')
-                ? exclusiveFilter[0]
-                : undefined,
+            group: effectiveGroup,
+            status: effectiveStatus,
+            type: effectiveType,
+            model_family: effectiveModelFamily,
+            model_type: effectiveModelType,
+            billing_type: effectiveBillingType,
+            exclusive: effectiveExclusive,
             tag_mode: enableTagMode,
-            id_sort: groupSort || groupOrderSort ? false : idSort,
-            ...(groupSort ? { sort_by: 'priority' as const, sort_order: 'desc' as const } : {}),
+            id_sort: idSort,
             ...(groupOrderSort || sortParams.sort_by === 'group' ? { group_order: groupOrder.join(',') } : {}),
-            ...(groupSort || groupOrderSort ? {} : sortParams),
+            ...sortParams,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
           })
@@ -646,10 +651,9 @@ export function ChannelsTable() {
                 ? exclusiveFilter[0]
                 : undefined,
             tag_mode: enableTagMode,
-            id_sort: groupSort || groupOrderSort ? false : idSort,
-            ...(groupSort ? { sort_by: 'priority' as const, sort_order: 'desc' as const } : {}),
+            id_sort: idSort,
             ...(groupOrderSort || sortParams.sort_by === 'group' ? { group_order: groupOrder.join(',') } : {}),
-            ...(groupSort || groupOrderSort ? {} : sortParams),
+            ...sortParams,
             p: pagination.pageIndex + 1,
             page_size: pagination.pageSize,
           })
@@ -1143,7 +1147,10 @@ export function ChannelsTable() {
         searchPlaceholder: t('Filter by name, ID, or key...'),
         searchDebounceMs: 500,
         onReset: () => {
-          setSorting([{ id: 'priority', desc: true }])
+          setSorting([
+            { id: 'group', desc: false },
+            { id: 'priority', desc: true },
+          ])
           resetModelFilterInput()
           setGroupOrderOverride([])
           clearStoredChannelFilter(CHANNELS_STATUS_FILTER_STORAGE_KEY)

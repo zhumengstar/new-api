@@ -102,6 +102,11 @@ export function GeneralError({
             {t('If this keeps happening, please report it on GitHub Issues.')}
           </p>
         )}
+        {error != null && (
+          <div className='mt-2 max-w-2xl w-[90%] text-left bg-muted/60 p-3 rounded-lg border text-xs font-mono text-rose-600 dark:text-rose-400 overflow-auto max-h-48 whitespace-pre-wrap select-text'>
+            <div><strong>Error Detail:</strong> {String(error instanceof Error ? error.stack || error.message : (typeof error === 'object' ? JSON.stringify(error) : error))}</div>
+          </div>
+        )}
         {!minimal && (
           <div className='mt-6 flex flex-wrap justify-center gap-4'>
             <Button variant='outline' onClick={() => history.go(-1)}>

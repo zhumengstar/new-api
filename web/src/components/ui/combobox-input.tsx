@@ -136,7 +136,7 @@ export function ComboboxInput({
     const dropdownRight = rect.left + actualDropdownWidth
     const spaceRight = window.innerWidth - dropdownRight
     const spaceLeft = rect.left
-    setHoverSide(spaceRight >= 390 || spaceRight >= spaceLeft ? 'right' : 'left')
+    setHoverSide(spaceRight >= 470 || spaceRight >= spaceLeft ? 'right' : 'left')
   }, [open, renderOptionHoverPanel])
 
   // Restore open and highlighted option when returning from a suspended child dialog
@@ -323,7 +323,8 @@ export function ComboboxInput({
           }
           if (
             e.relatedTarget &&
-            containerRef.current?.contains(e.relatedTarget as Node)
+            (containerRef.current?.contains(e.relatedTarget as Node) ||
+              hoverPanelRef.current?.contains(e.relatedTarget as Node))
           ) {
             return
           }
@@ -504,7 +505,20 @@ export function ComboboxInput({
                   onMouseLeave={() => {
                     isHoveringPanelRef.current = false
                   }}
+                  onMouseDownCapture={() => {
+                    pointerDownInsideRef.current = true
+                    isHoveringPanelRef.current = true
+                  }}
                   onMouseDown={(e) => {
+                    const target = e.target as HTMLElement | null
+                    const isInputLike =
+                      target?.tagName === 'INPUT' ||
+                      target?.tagName === 'TEXTAREA' ||
+                      target?.isContentEditable
+                    if (!isInputLike) {
+                      // 阻止失焦，防止点击面板按钮时 input 触发 blur 导致下拉列表闪退消失
+                      e.preventDefault()
+                    }
                     e.stopPropagation()
                   }}
                   onClick={(e) => {

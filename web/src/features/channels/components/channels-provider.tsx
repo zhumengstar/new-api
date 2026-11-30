@@ -18,14 +18,18 @@ For commercial licensing, please contact support@quantumnous.com
 */
 /* eslint-disable react-refresh/only-export-components */
 import { useQueryClient } from '@tanstack/react-query'
+import { useLocation } from '@tanstack/react-router'
 import React, {
   createContext,
   useContext,
   useState,
   useCallback,
   useMemo,
+  useEffect,
+  useRef,
 } from 'react'
 
+import { getChannel } from '../api'
 import { useChannelUpstreamUpdates } from '../hooks/use-channel-upstream-updates'
 import { channelsQueryKeys } from '../lib'
 import type { Channel } from '../types'
@@ -103,10 +107,62 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
   const [groupOrderSort, setGroupOrderSort] = useState(() => {
     return localStorage.getItem('channels-group-order-sort') === 'true'
   })
-  const [batchMode, setBatchMode] = useState(false)
+  const [batchMode, setBatchMode] = useState(() => {
+    return localStorage.getItem('channels-batch-mode') !== 'false'
+  })
+  const setBatchModePersist = useCallback(
+    (val: boolean | ((prev: boolean) => boolean)) => {
+      setBatchMode((prev) => {
+        const next = typeof val === 'function' ? val(prev) : val
+        try {
+          localStorage.setItem('channels-batch-mode', String(next))
+        } catch {}
+        return next
+      })
+    },
+    []
+  )
   const [sensitiveVisible, setSensitiveVisible] = useState(true)
 
   const queryClient = useQueryClient()
+  const location = useLocation()
+  const lastOpenedEditIdRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    const searchStr =
+      typeof location.searchStr === 'string'
+        ? location.searchStr
+        : typeof window !== 'undefined'
+          ? window.location.search
+          : ''
+    const params = new URLSearchParams(searchStr)
+    const rawEditId = params.get('editId')
+    const editId = rawEditId ? Number(rawEditId) : NaN
+    if (!Number.isFinite(editId) || editId <= 0) {
+      lastOpenedEditIdRef.current = null
+      return
+    }
+    if (lastOpenedEditIdRef.current === editId) {
+      return
+    }
+    lastOpenedEditIdRef.current = editId
+
+    let cancelled = false
+    getChannel(editId)
+      .then((res) => {
+        if (cancelled) return
+        if (res?.success && res.data) {
+          setCurrentRow(res.data)
+          setOpen('update-channel')
+        }
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
+  }, [location.searchStr])
+
   const refreshChannels = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: channelsQueryKeys.all })
   }, [queryClient])
@@ -134,7 +190,7 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       groupOrderSort,
       setGroupOrderSort,
       batchMode,
-      setBatchMode,
+      setBatchMode: setBatchModePersist,
       sensitiveVisible,
       setSensitiveVisible,
       upstream,
@@ -149,6 +205,7 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       groupSort,
       groupOrderSort,
       batchMode,
+      setBatchModePersist,
       sensitiveVisible,
       upstream,
     ]

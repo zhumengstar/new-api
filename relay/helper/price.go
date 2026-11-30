@@ -156,26 +156,43 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 
 const (
 	GroupCCAntigravityPerCall          = "cc反重力按次"
-	CCAntigravityPerCallMaxInputTokens = 200000
+	GroupCCAntigravityPerToken         = "cc反重力按量"
+	DefaultMaxInputTokensFallback      = 200000
+	AbsoluteMaxInputTokensCap          = 1000000 // 物理绝对硬顶，防恶意溢出
 )
+
+func isCCAntigravityPerCallName(g string) bool {
+	g = strings.ToLower(strings.TrimSpace(g))
+	if g == GroupCCAntigravityPerCall || strings.Contains(g, "反重力按次") {
+		return true
+	}
+	if strings.Contains(g, "按次") && (strings.Contains(g, "cc") || strings.Contains(g, "反重力") || strings.Contains(g, "opus") || strings.Contains(g, "claude") || strings.Contains(g, "anti")) {
+		return true
+	}
+	return false
+}
 
 func IsCCAntigravityPerCallGroup(info *relaycommon.RelayInfo) bool {
 	if info == nil {
 		return false
 	}
-	if strings.TrimSpace(info.UsingGroup) == GroupCCAntigravityPerCall {
+	if isCCAntigravityPerCallName(info.UsingGroup) {
 		return true
 	}
 	if strings.TrimSpace(info.UsingGroup) == "" {
-		if strings.TrimSpace(info.TokenGroup) == GroupCCAntigravityPerCall ||
-			strings.TrimSpace(info.UserGroup) == GroupCCAntigravityPerCall {
+		if isCCAntigravityPerCallName(info.TokenGroup) || isCCAntigravityPerCallName(info.UserGroup) {
 			return true
 		}
 	}
 	return false
 }
 
-func ValidateGroupInputTokenLimit(info *relaycommon.RelayInfo, promptTokens int) error {
+// ValidateGroupInputTokenLimit 根据按次收入与按量采购成本，动态评估并调控请求。
+// 若评估单次采购成本已超出按次实收金额（可能亏本），则坚决拦截请求以保障平台利益。
+// 支持灵活传参：
+//   - ValidateGroupInputTokenLimit(info, promptTokens)
+//   - ValidateGroupInputTokenLimit(info, promptTokens, modelPrice, usePrice, groupRatio)
+func ValidateGroupInputTokenLimit(info *relaycommon.RelayInfo, promptTokens int, optionalArgs ...interface{}) error {
 	if !IsCCAntigravityPerCallGroup(info) {
 		return nil
 	}
@@ -183,9 +200,410 @@ func ValidateGroupInputTokenLimit(info *relaycommon.RelayInfo, promptTokens int)
 	if info != nil && info.GetEstimatePromptTokens() > tokens {
 		tokens = info.GetEstimatePromptTokens()
 	}
-	if tokens > CCAntigravityPerCallMaxInputTokens {
-		return fmt.Errorf("分组 %s 限制单次请求输入不超过 %d Tokens（当前输入约 %d Tokens），请压缩上下文或切换至按量分组",
-			GroupCCAntigravityPerCall, CCAntigravityPerCallMaxInputTokens, tokens)
+
+	// 1. 物理安全硬顶防 DoS
+	if tokens > AbsoluteMaxInputTokensCap {
+		return fmt.Errorf("分组 %s 限制单次请求输入不超过 %d Tokens（当前输入约 %d Tokens），超长文本请压缩上下文",
+			GroupCCAntigravityPerCall, AbsoluteMaxInputTokensCap, tokens)
+	}
+
+	var modelPrice float64
+	var usePrice bool
+	var groupRatio float64 = 1.0
+
+	if len(optionalArgs) >= 3 {
+		if mp, ok := optionalArgs[0].(float64); ok {
+			modelPrice = mp
+		}
+		if up, ok := optionalArgs[1].(bool); ok {
+			usePrice = up
+		}
+		if gr, ok := optionalArgs[2].(float64); ok {
+			groupRatio = gr
+		}
+	} else {
+		// 从 info 中获取已有计价数据或重新查询
+		if info != nil && info.PriceData.UsePrice {
+			modelPrice = info.PriceData.ModelPrice
+			usePrice = true
+			groupRatio = info.PriceData.GroupRatioInfo.GroupRatio
+		} else if info != nil {
+			billingModelName := info.GetBillingModelName()
+			modelPrice, usePrice = ratio_setting.GetModelPrice(billingModelName, false)
+			if userPrice, ok := getUserPerCallModelPrice(info); ok {
+				modelPrice = userPrice
+				usePrice = true
+				groupRatio = 1.0
+			} else {
+				groupRatio = service.GetUserGroupRatioWithSetting(info.UserSetting, info.UserGroup, info.UsingGroup)
+			}
+		}
+	}
+
+	// 2. 若未配置固定按次价格（非按次），回退至默认安全上限
+	if !usePrice || modelPrice <= 0 {
+		if tokens > DefaultMaxInputTokensFallback {
+			return fmt.Errorf("分组 %s 限制单次请求输入不超过 %d Tokens（当前输入约 %d Tokens），请压缩上下文或切换至按量分组",
+				GroupCCAntigravityPerCall, DefaultMaxInputTokensFallback, tokens)
+		}
+		return nil
+	}
+
+	// 3. 用户按次实付收益 (USD 与 Quota)
+	effectiveRatio := groupRatio
+	if effectiveRatio <= 0 {
+		effectiveRatio = 1.0
+	}
+	userPaidUSD := modelPrice * effectiveRatio
+	userPaidQuota := userPaidUSD * float64(common.QuotaPerUnit)
+
+	// 4. 获取按量采购成本核算基准
+	billingModelName := ""
+	if info != nil {
+		billingModelName = info.GetBillingModelName()
+	}
+	cleanModelName := billingModelName
+	if strings.HasSuffix(cleanModelName, "-c") {
+		cleanModelName = strings.TrimSuffix(cleanModelName, "-c")
+	}
+
+	modelRatio, success, _ := ratio_setting.GetModelRatio(cleanModelName)
+	if !success || modelRatio <= 0 {
+		modelRatio, success, _ = ratio_setting.GetModelRatio(billingModelName)
+	}
+	if !success || modelRatio <= 0 {
+		modelRatio = 2.5 // 保底倍率基准
+	}
+
+	// 采购成本倍率：自动扫描上游档案中该分组或关联渠道的最优折算倍率，确保入口准入不误杀可盈利请求
+	costGroupRatio := 0.0
+	profiles := model.GetCachedUpstreamSourceProfiles()
+	for _, p := range profiles {
+		if r, ok := p.GroupCostRatios[GroupCCAntigravityPerCall]; ok && r > 0 {
+			if costGroupRatio == 0 || r < costGroupRatio {
+				costGroupRatio = r
+			}
+		}
+		for _, g := range p.UpstreamGroups {
+			if g.EffectiveRatio > 0 && strings.Contains(g.GroupName, "反重力") {
+				if costGroupRatio == 0 || g.EffectiveRatio < costGroupRatio {
+					costGroupRatio = g.EffectiveRatio
+				}
+			}
+		}
+	}
+	if costGroupRatio <= 0 {
+		costGroupRatio = ratio_setting.GetGroupRatio(GroupCCAntigravityPerToken)
+	}
+	if costGroupRatio <= 0 {
+		costGroupRatio = 0.15 // 以最优上游折算倍率 0.15 作为入口放行基准
+	}
+	effectiveCostRatio := modelRatio * costGroupRatio
+
+	// 预估输出成本（预留 1000 Tokens 输出）
+	completionRatio := ratio_setting.GetCompletionRatio(cleanModelName)
+	if completionRatio <= 0 {
+		completionRatio = ratio_setting.GetCompletionRatio(billingModelName)
+	}
+	if completionRatio <= 0 {
+		completionRatio = 5.0
+	}
+	estimatedOutputTokens := 1000.0
+	outputCostQuota := estimatedOutputTokens * effectiveCostRatio * completionRatio
+
+	// 5. 计算当前请求的预计采购总成本
+	inputCostQuota := float64(tokens) * effectiveCostRatio
+	estimatedTotalCostQuota := inputCostQuota + outputCostQuota
+
+	// 6. 核心亏本判定：预估成本是否超出实收（对外返回统一标准提示，绝不向用户透露任何采购成本或利润差额）
+	if estimatedTotalCostQuota > userPaidQuota {
+		maxAllowedTokens := int((userPaidQuota - outputCostQuota) / effectiveCostRatio)
+		if maxAllowedTokens < 10000 {
+			maxAllowedTokens = 10000
+		}
+		return fmt.Errorf("分组 %s 限制单次请求输入不超过约 %d Tokens（当前输入约 %d Tokens），超长文本请压缩上下文或切换至【按量分组】",
+			GroupCCAntigravityPerCall, maxAllowedTokens, tokens)
+	}
+
+	return nil
+}
+
+// ChannelCostResult 包含渠道成本核算的详细诊断指标
+type ChannelCostResult struct {
+	ChannelID        int
+	ChannelName      string
+	BaseURL          string
+	IsPerCall        bool
+	CostRatio        float64
+	InputPrice1M     float64
+	OutputPrice1M    float64
+	UserPaidUSD      float64
+	EstimatedCostUSD float64
+	MaxAllowedTokens int
+	IsDeficit        bool
+	CostSource       string
+}
+
+// EvaluateChannelCost 识别渠道上游 BaseURL、该上游在当前分组下的折算成本倍率与专属模型规则
+func EvaluateChannelCost(info *relaycommon.RelayInfo, channel *model.Channel, promptTokens int, optionalArgs ...interface{}) ChannelCostResult {
+	result := ChannelCostResult{
+		MaxAllowedTokens: AbsoluteMaxInputTokensCap,
+	}
+	if channel != nil {
+		result.ChannelID = channel.Id
+		result.ChannelName = channel.Name
+		result.BaseURL = channel.GetBaseURL()
+	}
+
+	tokens := promptTokens
+	if info != nil && info.GetEstimatePromptTokens() > tokens {
+		tokens = info.GetEstimatePromptTokens()
+	}
+
+	// 1. 获取实收收入
+	var modelPrice float64
+	var usePrice bool
+	var groupRatio float64 = 1.0
+
+	if len(optionalArgs) >= 3 {
+		if mp, ok := optionalArgs[0].(float64); ok {
+			modelPrice = mp
+		}
+		if up, ok := optionalArgs[1].(bool); ok {
+			usePrice = up
+		}
+		if gr, ok := optionalArgs[2].(float64); ok {
+			groupRatio = gr
+		}
+	} else if info != nil {
+		if info.PriceData.UsePrice {
+			modelPrice = info.PriceData.ModelPrice
+			usePrice = true
+			groupRatio = info.PriceData.GroupRatioInfo.GroupRatio
+		} else {
+			billingModelName := info.GetBillingModelName()
+			modelPrice, usePrice = ratio_setting.GetModelPrice(billingModelName, false)
+			if userPrice, ok := getUserPerCallModelPrice(info); ok {
+				modelPrice = userPrice
+				usePrice = true
+				groupRatio = 1.0
+			} else {
+				groupRatio = service.GetUserGroupRatioWithSetting(info.UserSetting, info.UserGroup, info.UsingGroup)
+			}
+		}
+	}
+	if groupRatio <= 0 {
+		groupRatio = 1.0
+	}
+	result.UserPaidUSD = modelPrice * groupRatio
+
+	if !usePrice || modelPrice <= 0 {
+		return result
+	}
+
+	// 2. 定位上游来源配置
+	cleanBaseURL := strings.TrimRight(strings.ToLower(strings.TrimSpace(result.BaseURL)), "/")
+	profiles := model.GetCachedUpstreamSourceProfiles()
+	profile, hasProfile := profiles[cleanBaseURL]
+	if !hasProfile && cleanBaseURL != "" {
+		siteKey := model.ExtractCanonicalSiteKey(cleanBaseURL, "")
+		for k, p := range profiles {
+			if model.ExtractCanonicalSiteKey(k, "") == siteKey {
+				profile = p
+				hasProfile = true
+				break
+			}
+		}
+	}
+
+	billingModelName := ""
+	if info != nil {
+		billingModelName = info.GetBillingModelName()
+	}
+	cleanModelName := billingModelName
+	if strings.HasSuffix(cleanModelName, "-c") {
+		cleanModelName = strings.TrimSuffix(cleanModelName, "-c")
+	}
+
+	// 3. 优先检查 model_cost_rules 专属模型规则
+	if hasProfile && len(profile.ModelCostRules) > 0 {
+		groupName := ""
+		if info != nil {
+			groupName = info.UsingGroup
+		}
+		for _, r := range profile.ModelCostRules {
+			matchGroup := r.Group == "*" || r.Group == groupName
+			if !matchGroup && channel != nil && channel.Group != "" {
+				for _, cg := range strings.Split(channel.Group, ",") {
+					if strings.TrimSpace(cg) == r.Group {
+						matchGroup = true
+						break
+					}
+				}
+			}
+			if !matchGroup {
+				continue
+			}
+			matchModel := false
+			for _, m := range r.Models {
+				if m == "*" || m == cleanModelName || m == billingModelName {
+					matchModel = true
+					break
+				}
+			}
+			if !matchModel {
+				continue
+			}
+
+			if r.Mode == "per_call" && r.Price > 0 {
+				result.IsPerCall = true
+				result.EstimatedCostUSD = r.Price
+				result.CostSource = "model_cost_rule_per_call"
+				result.IsDeficit = (result.EstimatedCostUSD > result.UserPaidUSD)
+				if result.IsDeficit {
+					result.MaxAllowedTokens = 0
+				}
+				return result
+			}
+			if r.Mode == "per_token" && r.InputPrice > 0 {
+				result.InputPrice1M = r.InputPrice
+				result.OutputPrice1M = r.OutputPrice
+				if result.OutputPrice1M <= 0 {
+					result.OutputPrice1M = r.InputPrice * 5.0
+				}
+				result.CostSource = "model_cost_rule_per_token"
+				inputCost := (float64(tokens) / 1_000_000.0) * result.InputPrice1M
+				outputCost := (1000.0 / 1_000_000.0) * result.OutputPrice1M
+				result.EstimatedCostUSD = inputCost + outputCost
+				result.IsDeficit = (result.EstimatedCostUSD > result.UserPaidUSD)
+				rem := result.UserPaidUSD - outputCost
+				if rem > 0 {
+					result.MaxAllowedTokens = int((rem / result.InputPrice1M) * 1_000_000.0)
+				} else {
+					result.MaxAllowedTokens = 10000
+				}
+				return result
+			}
+			if r.Mode == "ratio" && r.CostRatio > 0 {
+				result.CostRatio = r.CostRatio
+				result.CostSource = "model_cost_rule_ratio"
+				break
+			}
+		}
+	}
+
+	// 4. 若渠道在 channels 表配置了 input_price
+	if result.CostSource == "" && channel != nil && channel.InputPrice > 0 {
+		result.InputPrice1M = channel.InputPrice
+		result.OutputPrice1M = channel.OutputPrice
+		if result.OutputPrice1M <= 0 {
+			result.OutputPrice1M = channel.InputPrice * 5.0
+		}
+		result.CostSource = "channel_input_price"
+		inputCost := (float64(tokens) / 1_000_000.0) * result.InputPrice1M
+		outputCost := (1000.0 / 1_000_000.0) * result.OutputPrice1M
+		result.EstimatedCostUSD = inputCost + outputCost
+		result.IsDeficit = (result.EstimatedCostUSD > result.UserPaidUSD)
+		rem := result.UserPaidUSD - outputCost
+		if rem > 0 {
+			result.MaxAllowedTokens = int((rem / result.InputPrice1M) * 1_000_000.0)
+		} else {
+			result.MaxAllowedTokens = 10000
+		}
+		return result
+	}
+
+	// 5. 获取渠道折算成本倍率
+	if result.CostRatio <= 0 {
+		if channel != nil && channel.ChannelRatio != nil && *channel.ChannelRatio > 0 {
+			result.CostRatio = *channel.ChannelRatio
+			result.CostSource = "channel_ratio"
+		} else if hasProfile && channel != nil && profile.ChannelCostRatios != nil && profile.ChannelCostRatios[channel.Id] > 0 {
+			result.CostRatio = profile.ChannelCostRatios[channel.Id]
+			result.CostSource = "profile_channel_cost_ratio"
+		} else if hasProfile && profile.GroupCostRatios != nil {
+			groupName := ""
+			if info != nil {
+				groupName = info.UsingGroup
+			}
+			if r, ok := profile.GroupCostRatios[groupName]; ok && r > 0 {
+				result.CostRatio = r
+				result.CostSource = "profile_group_cost_ratio"
+			}
+		}
+		if result.CostRatio <= 0 && hasProfile && profile.DefaultCostRatio > 0 {
+			result.CostRatio = profile.DefaultCostRatio
+			result.CostSource = "profile_default_cost_ratio"
+		}
+		if result.CostRatio <= 0 {
+			result.CostRatio = ratio_setting.GetGroupRatio(GroupCCAntigravityPerToken)
+			if result.CostRatio <= 0 {
+				result.CostRatio = 0.33
+			}
+			result.CostSource = "fallback_group_ratio"
+		}
+	}
+
+	// 6. 按倍率核算按量采购成本
+	modelRatio, success, _ := ratio_setting.GetModelRatio(cleanModelName)
+	if !success || modelRatio <= 0 {
+		modelRatio, success, _ = ratio_setting.GetModelRatio(billingModelName)
+	}
+	if !success || modelRatio <= 0 {
+		modelRatio = 2.5
+	}
+	completionRatio := ratio_setting.GetCompletionRatio(cleanModelName)
+	if completionRatio <= 0 {
+		completionRatio = ratio_setting.GetCompletionRatio(billingModelName)
+	}
+	if completionRatio <= 0 {
+		completionRatio = 5.0
+	}
+
+	effectiveCostRatio := modelRatio * result.CostRatio
+	estimatedOutputTokens := 1000.0
+	outputCostQuota := estimatedOutputTokens * effectiveCostRatio * completionRatio
+	inputCostQuota := float64(tokens) * effectiveCostRatio
+	estimatedTotalCostQuota := inputCostQuota + outputCostQuota
+	result.EstimatedCostUSD = estimatedTotalCostQuota / float64(common.QuotaPerUnit)
+	userPaidQuota := result.UserPaidUSD * float64(common.QuotaPerUnit)
+
+	result.IsDeficit = (estimatedTotalCostQuota > userPaidQuota)
+	if result.IsDeficit {
+		maxTokens := int((userPaidQuota - outputCostQuota) / effectiveCostRatio)
+		if maxTokens < 10000 {
+			maxTokens = 10000
+		}
+		result.MaxAllowedTokens = maxTokens
+	}
+	return result
+}
+
+// ValidateChannelCostLimit 校验针对特定渠道的请求是否亏本
+func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channel, promptTokens int, optionalArgs ...interface{}) error {
+	if !IsCCAntigravityPerCallGroup(info) {
+		return nil
+	}
+	tokens := promptTokens
+	if info != nil && info.GetEstimatePromptTokens() > tokens {
+		tokens = info.GetEstimatePromptTokens()
+	}
+
+	// 1. 物理安全硬顶防 DoS
+	if tokens > AbsoluteMaxInputTokensCap {
+		return fmt.Errorf("分组 %s 限制单次请求输入不超过 %d Tokens（当前输入约 %d Tokens），超长文本请压缩上下文",
+			GroupCCAntigravityPerCall, AbsoluteMaxInputTokensCap, tokens)
+	}
+
+	// 若未指定具体渠道，走通用分组评估
+	if channel == nil {
+		return ValidateGroupInputTokenLimit(info, promptTokens, optionalArgs...)
+	}
+
+	res := EvaluateChannelCost(info, channel, tokens, optionalArgs...)
+	if res.IsDeficit {
+		return fmt.Errorf("分组 %s 限制单次请求输入不超过约 %d Tokens（当前输入约 %d Tokens），超长文本请压缩上下文或切换至【按量分组】",
+			GroupCCAntigravityPerCall, res.MaxAllowedTokens, tokens)
 	}
 	return nil
 }
@@ -200,9 +618,6 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	modelPrice, usePrice := ratio_setting.GetModelPrice(billingModelName, false)
 
 	groupRatioInfo := HandleGroupRatio(c, info)
-	if err := ValidateGroupInputTokenLimit(info, promptTokens); err != nil {
-		return hosttypes.PriceData{}, err
-	}
 
 	if userModelPrice, ok := getUserPerCallModelPrice(info); ok {
 		modelPrice = userModelPrice
@@ -212,6 +627,11 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		groupRatioInfo.HasSpecialRatio = true
 	} else if billing_setting.GetBillingMode(billingModelName) == billing_setting.BillingModeTieredExpr {
 		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, meta, groupRatioInfo)
+	}
+
+	// 动态成本评估与亏本拦截：在已确定实付按次单价与倍率后，核算预期采购成本
+	if err := ValidateGroupInputTokenLimit(info, promptTokens, modelPrice, usePrice, groupRatioInfo.GroupRatio); err != nil {
+		return hosttypes.PriceData{}, err
 	}
 
 	var preConsumedQuota int

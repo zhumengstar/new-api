@@ -27,7 +27,7 @@ import { quotaUnitsToDollars } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 
 import { DEFAULT_GROUP } from '../constants'
-import { type UserFormData, type User, type UserModelPriceRule } from '../types'
+import { type UserFormData, type User, type UserModelPriceRule, type UserChannelModelRule } from '../types'
 
 // ============================================================================
 // Form Schema
@@ -37,6 +37,13 @@ export const userModelPriceRuleSchema = z.object({
   group: z.string().min(1),
   models: z.array(z.string()).min(1),
   price: z.number().min(0),
+})
+
+export const userChannelModelRuleSchema = z.object({
+  channel_id: z.number().int().positive(),
+  models: z.array(z.string()).min(1),
+  group: z.string().optional(),
+  remark: z.string().optional(),
 })
 
 export const userFormSchema = z.object({
@@ -50,6 +57,7 @@ export const userFormSchema = z.object({
   user_model_price_rules: z.array(userModelPriceRuleSchema).optional(),
   disabled_groups: z.array(z.string()).optional(),
   user_group_channels: z.record(z.string(), z.array(z.number())).optional(),
+  user_channel_model_rules: z.array(userChannelModelRuleSchema).optional(),
   remark: z.string().optional(),
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
@@ -73,6 +81,7 @@ export const USER_FORM_DEFAULT_VALUES: UserFormValues = {
   user_model_price_rules: [],
   disabled_groups: [],
   user_group_channels: {},
+  user_channel_model_rules: [],
   remark: '',
   // Filled against the backend catalog at render time; see UsersMutateDrawer.
   admin_permissions: {},
@@ -186,6 +195,39 @@ export function parseUserModelPriceRules(
   }
 }
 
+export function parseUserChannelModelRules(
+  setting?: string
+): UserChannelModelRule[] {
+  if (!setting) return []
+  try {
+    const parsed = typeof setting === 'string' ? JSON.parse(setting) : setting
+    if (Array.isArray(parsed?.user_channel_model_rules)) {
+      return parsed.user_channel_model_rules
+        .filter(
+          (r: any) =>
+            r &&
+            typeof r.channel_id === 'number' &&
+            r.channel_id > 0 &&
+            Array.isArray(r.models) &&
+            r.models.length > 0
+        )
+        .map((r: any) => ({
+          channel_id: Number(r.channel_id),
+          models: Array.from(
+            new Set(
+              r.models.map((m: any) => String(m).trim()).filter(Boolean)
+            )
+          ),
+          group: r.group ? String(r.group).trim() : undefined,
+          remark: r.remark ? String(r.remark).trim() : undefined,
+        }))
+    }
+    return []
+  } catch {
+    return []
+  }
+}
+
 // ============================================================================
 // Form Data Transformation
 // ============================================================================
@@ -226,6 +268,7 @@ export function transformFormDataToPayload(
     payload.user_model_price_rules = data.user_model_price_rules
     payload.disabled_groups = data.disabled_groups
     payload.user_group_channels = data.user_group_channels
+    payload.user_channel_model_rules = data.user_channel_model_rules
     payload.remark = data.remark || undefined
     payload.id = userId
   }
@@ -247,6 +290,7 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
   const priceRules = parseUserModelPriceRules(user.setting, groups[0] || 'default')
   const disabledGroups = parseUserDisabledGroups(user.setting)
   const groupChannels = parseUserGroupChannels(user.setting)
+  const channelModelRules = parseUserChannelModelRules(user.setting)
 
   return {
     username: user.username,
@@ -259,6 +303,7 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     user_model_price_rules: priceRules,
     disabled_groups: disabledGroups,
     user_group_channels: groupChannels,
+    user_channel_model_rules: channelModelRules,
     remark: user.remark || '',
     admin_permissions: user.admin_permissions ?? {},
   }

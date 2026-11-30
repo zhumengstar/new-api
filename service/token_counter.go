@@ -177,12 +177,21 @@ func isGroupRequiringTokenCount(info *relaycommon.RelayInfo) bool {
 	if info == nil {
 		return false
 	}
-	if strings.TrimSpace(info.UsingGroup) == "cc反重力按次" {
+	isMatch := func(g string) bool {
+		g = strings.ToLower(strings.TrimSpace(g))
+		if g == "cc反重力按次" || strings.Contains(g, "反重力按次") {
+			return true
+		}
+		if strings.Contains(g, "按次") && (strings.Contains(g, "cc") || strings.Contains(g, "反重力") || strings.Contains(g, "opus") || strings.Contains(g, "claude") || strings.Contains(g, "anti")) {
+			return true
+		}
+		return false
+	}
+	if isMatch(info.UsingGroup) {
 		return true
 	}
 	if strings.TrimSpace(info.UsingGroup) == "" {
-		if strings.TrimSpace(info.TokenGroup) == "cc反重力按次" ||
-			strings.TrimSpace(info.UserGroup) == "cc反重力按次" {
+		if isMatch(info.TokenGroup) || isMatch(info.UserGroup) {
 			return true
 		}
 	}

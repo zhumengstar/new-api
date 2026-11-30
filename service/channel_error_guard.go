@@ -18,14 +18,14 @@ import (
 const (
 	channelErrorGuardDefaultWindow      = 10 * time.Minute
 	channelErrorGuardHardWindow         = 5 * time.Minute
-	channelErrorGuardQuotaWindow        = 2 * time.Minute
+	channelErrorGuardQuotaWindow        = 3 * time.Minute
 	channelErrorGuardMaxRows            = 20000
-	channelErrorGuardTransientThreshold = 5
-	channelErrorGuardTransientStreak    = 10
-	channelErrorGuardHardThreshold      = 3
-	channelErrorGuardHardStreak         = 2
-	channelErrorGuardRecentRequests     = 20
-	channelErrorGuardHardRecentRequests = 5
+	channelErrorGuardTransientThreshold = 35
+	channelErrorGuardTransientStreak    = 25
+	channelErrorGuardHardThreshold      = 10
+	channelErrorGuardHardStreak         = 6
+	channelErrorGuardRecentRequests     = 50
+	channelErrorGuardHardRecentRequests = 15
 )
 
 var channelErrorGuardMu sync.Mutex
@@ -217,7 +217,9 @@ func channelGuardSignature(event channelGuardEvent) (string, bool, bool) {
 	lower := strings.ToLower(event.Content)
 	category := ""
 	switch {
-	case strings.Contains(lower, "payload too large"), strings.Contains(lower, "request entity too large"), strings.Contains(lower, "model not found"), strings.Contains(lower, "no available channel"), strings.Contains(lower, "分组无权访问"):
+	case strings.Contains(lower, "payload too large"), strings.Contains(lower, "request entity too large"), strings.Contains(lower, "model not found"), strings.Contains(lower, "分组无权访问"):
+		return "", false, false
+	case strings.Contains(lower, "no available channel") && event.Status < 500:
 		return "", false, false
 	case types.IsChannelBalanceExhaustedMessage(lower):
 		category = "quota"

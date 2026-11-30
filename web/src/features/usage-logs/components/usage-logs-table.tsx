@@ -233,12 +233,25 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     let externalCostUSD = 0
     let count = 0
 
+    let recentMinuteIncomeUSD = 0
+    let recentMinuteCostUSD = 0
+    let recentMinuteCount = 0
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    let minTimestamp = Number.MAX_SAFE_INTEGER
+    let maxTimestamp = 0
+
     for (const rawLog of logs) {
       const log = rawLog as UsageLog
       if (log.type !== 2) continue
       const incomeUSD = (log.quota || 0) / 500_000
       totalIncomeUSD += incomeUSD
       count++
+
+      if (log.created_at) {
+        if (log.created_at < minTimestamp) minTimestamp = log.created_at
+        if (log.created_at > maxTimestamp) maxTimestamp = log.created_at
+      }
 
       const other = parseLogOther(log.other)
       const costResult = computeOriginalCostResult(log, other, pricingModels)
@@ -249,19 +262,41 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
         channelSourceLookup
       )
 
+      let c = 0
       if (costInfo?.mode === 'self') {
         selfIncomeUSD += incomeUSD
         // 自建渠道无需扣除外采成本
       } else {
-        const c = costInfo?.estimatedCostUSD ?? 0
+        c = costInfo?.estimatedCostUSD ?? 0
         externalCostUSD += c
         totalCostUSD += c
+      }
+
+      // 如果属于最近 60 秒内的调用
+      if (log.created_at && log.created_at >= nowSec - 60) {
+        recentMinuteIncomeUSD += incomeUSD
+        recentMinuteCostUSD += c
+        recentMinuteCount++
       }
     }
 
     const totalProfitUSD = totalIncomeUSD - totalCostUSD
     const profitMargin =
       totalIncomeUSD > 0 ? (totalProfitUSD / totalIncomeUSD) * 100 : 0
+
+    const recentMinuteProfitUSD = recentMinuteIncomeUSD - recentMinuteCostUSD
+    const timeSpanSeconds =
+      maxTimestamp >= minTimestamp && minTimestamp !== Number.MAX_SAFE_INTEGER
+        ? maxTimestamp - minTimestamp
+        : 0
+    const timeSpanMinutes = Math.max(1, Math.round(timeSpanSeconds / 60))
+
+    // 真正根据当前日志逐笔重新计算出来的 PPM (USD)
+    // 优先取最近一分钟内日志的实际净利润；若当前不是实时/跨越了历史区间，则取样本时间跨度的平均 PPM
+    const logPpmUSD =
+      recentMinuteCount > 0
+        ? recentMinuteProfitUSD
+        : totalProfitUSD / timeSpanMinutes
 
     setLogProfitSummary({
       totalIncomeUSD,
@@ -271,6 +306,11 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       externalCostUSD,
       profitMargin,
       logCount: count,
+      recentMinuteProfitUSD,
+      recentMinuteIncomeUSD,
+      recentMinuteCount,
+      logPpmUSD,
+      timeSpanMinutes,
     })
   }, [
     logs,

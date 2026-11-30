@@ -79,6 +79,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	var (
 		newAPIError *types.NewAPIError
 		ws          *websocket.Conn
+		relayInfo   *relaycommon.RelayInfo
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
@@ -98,9 +99,20 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				newAPIError.StatusCode = http.StatusServiceUnavailable
 				newAPIError.SetMessage(types.ChannelBalanceExhaustedMaskedMessage)
 			}
-			if !common.GetContextKeyBool(c, constant.ContextKeyErrorLogRecorded) {
-				recordChannelErrorLog(c, 0, newAPIError, nil)
+			adminReason := common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)
+			if isUpstreamContentFilterError(newAPIError) ||
+				newAPIError.GetErrorCode() == types.ErrorCodeSensitiveWordsDetected ||
+				newAPIError.GetErrorCode() == types.ErrorCodePromptBlocked ||
+				strings.Contains(adminReason, "sensitive") ||
+				strings.Contains(adminReason, "PROHIBITED_CONTENT") ||
+				strings.Contains(adminReason, "SAFETY") {
+				newAPIError.ResetAsSensitiveWordsError()
 			}
+			if !common.GetContextKeyBool(c, constant.ContextKeyErrorLogRecorded) {
+				recordChannelErrorLog(c, 0, newAPIError, relayInfo)
+			}
+			// 实际报错信息禁止透传到下游客户端，统一使用干净的默认报错
+			sanitizeClientFacingError(newAPIError)
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			if !c.Writer.Written() {
 				switch relayFormat {
@@ -115,6 +127,18 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 					c.JSON(newAPIError.StatusCode, gin.H{
 						"error": newAPIError.ToOpenAIError(),
 					})
+				}
+			} else {
+				isSensitiveErr := isUpstreamContentFilterError(newAPIError) ||
+					newAPIError.GetErrorCode() == types.ErrorCodeSensitiveWordsDetected ||
+					newAPIError.GetErrorCode() == types.ErrorCodePromptBlocked ||
+					strings.Contains(adminReason, "sensitive") ||
+					strings.Contains(adminReason, "PROHIBITED_CONTENT") ||
+					strings.Contains(adminReason, "SAFETY")
+				if relayFormat == types.RelayFormatOpenAIRealtime {
+					helper.WssError(c, ws, newAPIError.ToOpenAIError())
+				} else if isSensitiveErr {
+					writeStreamSensitiveError(c, relayFormat, relayInfo, newAPIError)
 				}
 			}
 		}
@@ -131,13 +155,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
-	relayInfo, err := relaycommon.GenRelayInfo(c, relayFormat, request, ws)
-	if err != nil {
-		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
+	var genErr error
+	relayInfo, genErr = relaycommon.GenRelayInfo(c, relayFormat, request, ws)
+	if genErr != nil {
+		newAPIError = types.NewError(genErr, types.ErrorCodeGenRelayInfoFailed)
 		return
 	}
 
-	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
+	needSensitiveCheck := setting.ShouldCheckPromptSensitiveForGroup(relayInfo.UsingGroup, relayInfo.TokenGroup, relayInfo.UserGroup)
 	needCountToken := constant.CountToken || helper.IsCCAntigravityPerCallGroup(relayInfo)
 	// Avoid building huge CombineText (strings.Join) when token counting and sensitive check are both disabled.
 	var meta *types.TokenCountMeta
@@ -145,15 +170,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		meta = request.GetTokenCountMeta()
 	} else {
 		meta = fastTokenCountMetaForPricing(request)
-	}
-
-	if needSensitiveCheck && meta != nil {
-		contains, words := service.CheckSensitiveText(meta.CombineText)
-		if contains {
-			logger.LogWarn(c, fmt.Sprintf("user sensitive words detected: %s", strings.Join(words, ", ")))
-			newAPIError = types.NewError(err, types.ErrorCodeSensitiveWordsDetected, types.ErrOptionWithSkipRetry(), types.ErrOptionWithStatusCode(http.StatusBadRequest))
-			return
-		}
 	}
 
 	tokens, err := service.EstimateRequestToken(c, meta, relayInfo)
@@ -192,13 +208,24 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
+	sensitiveDetected := false
+	var sensitiveWords []string
+	if needSensitiveCheck && meta != nil {
+		sensitiveDetected, sensitiveWords = service.CheckSensitiveText(meta.CombineText)
+		if sensitiveDetected {
+			logger.LogWarn(c, fmt.Sprintf("user sensitive words detected: %s", strings.Join(sensitiveWords, ", ")))
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("sensitive_words_detected: %s", strings.Join(sensitiveWords, ", ")))
+		}
+	}
+
 	retryParam := &service.RetryParam{
-		Ctx:            c,
-		TokenGroup:     relayInfo.TokenGroup,
-		ModelName:      relayInfo.OriginModelName,
-		RequestPath:    c.Request.URL.Path,
-		Retry:          common.GetPointer(0),
-		AllowMultiPass: false,
+		Ctx:             c,
+		TokenGroup:      relayInfo.TokenGroup,
+		ModelName:       relayInfo.OriginModelName,
+		RequestPath:     c.Request.URL.Path,
+		Retry:           common.GetPointer(0),
+		AllowMultiPass:  false,
+		RequirePaidCost: sensitiveDetected,
 	}
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
@@ -212,6 +239,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if channel != nil {
 				processChannelAttemptError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), channelErr, false, relayInfo)
 				relayInfo.LastError = channelErr
+				if types.IsChannelError(channelErr) || service.IsFastCircuitError(channelErr) || isChannelBalanceExhaustedError(channelErr) {
+					retryParam.MarkChannelHardExcluded(channel.Id)
+				}
 				if shouldRetry(c, channelErr, common.RetryTimes-retryParam.GetRetry()) {
 					retryParam.MarkChannelTried(channel.Id)
 					if !waitBeforeChannelRetry(c, channelErr, retryParam.GetRetry()) {
@@ -224,8 +254,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		addUsedChannel(c, channel.Id)
-		if limitErr := helper.ValidateGroupInputTokenLimit(relayInfo, relayInfo.GetEstimatePromptTokens()); limitErr != nil {
-			newAPIError = types.NewError(limitErr, types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
+		if limitErr := helper.ValidateChannelCostLimit(relayInfo, channel, relayInfo.GetEstimatePromptTokens()); limitErr != nil {
+			logger.LogWarn(c, fmt.Sprintf("channel #%d (%s) deficit intercepted: %v, attempting next candidate...", channel.Id, channel.Name, limitErr))
+			retryParam.MarkChannelTried(channel.Id)
+			retryParam.MarkChannelHardExcluded(channel.Id)
+			deficitErr := types.NewError(limitErr, types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
+			relayInfo.LastError = deficitErr
+			if retryParam.GetRetry() < common.RetryTimes {
+				continue
+			}
+			newAPIError = deficitErr
 			break
 		}
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
@@ -261,27 +299,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		newAPIError = runRelayFormatAttempt()
 
-		// 若渠道未配置模型映射导致上游返回 404 / 模型不支持，自动识别该渠道真实模型并原地重试一次
-		if newAPIError != nil && relayFormat != types.RelayFormatOpenAIRealtime &&
-			!shouldStopRetryAfterResponseStarted(c, relayInfo, newAPIError) &&
-			isUpstreamModelNotFoundError(newAPIError) {
-			if targetModel, verified, mappedOk := prepareAutoModelMappingForRetry(c, channel.Id, relayInfo.OriginModelName, relayInfo.GetUpstreamModelName()); mappedOk {
-				if relayInfo.DisarmFirstByteTimer != nil {
-					relayInfo.DisarmFirstByteTimer()
-					relayInfo.DisarmFirstByteTimer = nil
-				}
-				relayInfo.ReceivedResponseCount = 0
-				relayInfo.SendResponseCount = 0
-				relayInfo.StreamContentSent = false
-				relayInfo.StreamStatus = nil
-				relayInfo.ClaudeToChatStreamState = nil
-				relayInfo.ChatToGeminiStreamState = nil
-				c.Request.Body = io.NopCloser(bodyStorage)
-				newAPIError = runRelayFormatAttempt()
-				finalizeAutoModelMappingAfterRetry(c, channel.Id, relayInfo.OriginModelName, targetModel, verified, newAPIError)
-			}
-		}
-
 		if relayInfo.DisarmFirstByteTimer != nil {
 			relayInfo.DisarmFirstByteTimer()
 			relayInfo.DisarmFirstByteTimer = nil
@@ -289,12 +306,25 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		if newAPIError == nil {
 			relayInfo.LastError = nil
+			model.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName(), relayInfo.GetUpstreamModelName())
 			service.RecordChannelControlRequestMetric(c.Request.Context(), relayInfo.TokenGroup, true, int64(len(c.GetStringSlice("use_channel"))))
 			return
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
-		relayInfo.LastError = newAPIError
+		isUnsupported, _ := isChannelModelUnsupportedError(newAPIError)
+		if isUnsupported || service.IsFastCircuitError(newAPIError) || isChannelBalanceExhaustedError(newAPIError) || types.IsChannelError(newAPIError) {
+			retryParam.MarkChannelHardExcluded(channel.Id)
+		}
+		if isUnsupported && relayInfo.LastError != nil {
+			if prevUnsupported, _ := isChannelModelUnsupportedError(relayInfo.LastError); !prevUnsupported {
+				// 保留前序渠道的真实负载/限流错误（如 429），避免被缺少模型的兜底渠道 404 覆盖
+			} else {
+				relayInfo.LastError = newAPIError
+			}
+		} else {
+			relayInfo.LastError = newAPIError
+		}
 
 		processChannelAttemptError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, false, relayInfo)
 
@@ -325,6 +355,27 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			relaycommon.UniversalDownscaleImagesInRequest(c, relayInfo, safeDim)
 		}
 
+		errMsgLower := strings.ToLower(newAPIError.Error())
+		if strings.Contains(errMsgLower, "thought signature") || strings.Contains(errMsgLower, "thought_signature") {
+			if rawBytes, rErr := bodyStorage.Bytes(); rErr == nil && len(rawBytes) > 0 {
+				if stripped, sOk := relaycommon.StripGeminiThoughtSignatures(rawBytes); sOk {
+					_ = relaycommon.UpdatePrunedRequestBodyBytes(c, relayInfo, stripped)
+				}
+			}
+		}
+
+		if isUpstreamContentFilterError(newAPIError) {
+			retryParam.RequirePaidCost = true
+			logger.LogWarn(c, "捕获到敏感词/安全审查拦截，仅允许顺延重试带成本的商业渠道")
+		}
+
+		if isUpstreamContentFilterError(newAPIError) || newAPIError.GetErrorType() != types.ErrorTypeNewAPIError || types.IsChannelError(newAPIError) {
+			service.ClearCurrentChannelAffinityCache(c)
+			if relayInfo != nil && relayInfo.TaskRelayInfo != nil {
+				relayInfo.LockedChannel = nil
+			}
+		}
+
 		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
 			service.SettleInterruptedRequestIfNeeded(c, relayInfo, nil, newAPIError)
 			break
@@ -351,6 +402,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		logger.LogInfo(c, retryLogStr)
 	}
 	if newAPIError != nil {
+		if isUnsupported, _ := isChannelModelUnsupportedError(newAPIError); isUnsupported && relayInfo.LastError != nil {
+			if prevUnsupported, _ := isChannelModelUnsupportedError(relayInfo.LastError); !prevUnsupported {
+				newAPIError = relayInfo.LastError
+			}
+		}
 		service.RecordChannelControlRequestMetric(c.Request.Context(), relayInfo.TokenGroup, false, int64(len(useChannel)))
 		if shouldRecordFinalRelayError(hasUpstreamAttempt, newAPIError) {
 			recordChannelErrorLog(c, 0, newAPIError, relayInfo)
@@ -437,23 +493,36 @@ func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
 	if info.ChannelMeta == nil && retryParam.GetRetry() == 0 && len(retryParam.TriedChannelIds) == 0 && len(retryParam.TriedChannelCounts) == 0 {
-		autoBan := c.GetBool("auto_ban")
-		autoBanInt := 1
-		if !autoBan {
-			autoBanInt = 0
+		channelId := c.GetInt("channel_id")
+		usePreselected := channelId > 0
+		if retryParam.RequirePaidCost {
+			preChannel, _ := model.CacheGetChannel(channelId)
+			if preChannel == nil || !service.IsChannelWithCost(preChannel, info.TokenGroup, info.OriginModelName) {
+				usePreselected = false
+			}
 		}
-		return &model.Channel{
-			Id:      c.GetInt("channel_id"),
-			Type:    c.GetInt("channel_type"),
-			Name:    c.GetString("channel_name"),
-			AutoBan: &autoBanInt,
-		}, nil
+		if usePreselected {
+			autoBan := c.GetBool("auto_ban")
+			autoBanInt := 1
+			if !autoBan {
+				autoBanInt = 0
+			}
+			return &model.Channel{
+				Id:      channelId,
+				Type:    c.GetInt("channel_type"),
+				Name:    c.GetString("channel_name"),
+				AutoBan: &autoBanInt,
+			}, nil
+		}
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
-	if err != nil {
-		return nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %s", selectGroup, info.OriginModelName, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
-	}
-	if channel == nil {
+	if err != nil || channel == nil {
+		if retryParam.RequirePaidCost {
+			return nil, types.NewError(fmt.Errorf("sensitive_words_detected: no paid cost channel available"), types.ErrorCodeSensitiveWordsDetected, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+		}
+		if err != nil {
+			return nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %s", selectGroup, info.OriginModelName, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		}
 		return nil, types.NewError(fmt.Errorf("分组 %s 下模型 %s 的可用渠道不存在（retry）", selectGroup, info.OriginModelName), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 
@@ -484,9 +553,6 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if openaiErr == nil {
 		return false
 	}
-	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
-		return false
-	}
 	if retryTimes <= 0 {
 		return false
 	}
@@ -497,6 +563,14 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 		return false
 	}
 	if service.IsClientCanceled(c, openaiErr) {
+		return false
+	}
+	// 上游渠道返回的任何异常（非本机生成的客户端错误）或单渠道配置错误，
+	// 即使命中了渠道亲和性也自动解绑缓存，顺延同分组下的其他渠道重试
+	if isUpstreamContentFilterError(openaiErr) || openaiErr.GetErrorType() != types.ErrorTypeNewAPIError || types.IsChannelError(openaiErr) {
+		service.ClearCurrentChannelAffinityCache(c)
+	}
+	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		return false
 	}
 	if isTokenLimitExceededError(openaiErr) {
@@ -518,25 +592,22 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 		logger.LogWarn(c, "捕获到上游图片尺寸超限错误（单边>8000px），已自动等比例缩放图片并在重试中执行")
 		return true
 	}
+	if types.IsChannelError(openaiErr) {
+		return true
+	}
 	if isNonRetryableClientError(openaiErr) {
 		return false
 	}
 	if isFirstByteTimeoutError(openaiErr) {
 		firstByteRetryCount := c.GetInt("first_byte_retry_count")
-		if firstByteRetryCount >= 1 {
-			logger.LogWarn(c, "流式首字超时已达到单次请求最大重试限制 (1次切换)，停止继续重试避免客户端漫长等待")
-			return false
-		}
 		c.Set("first_byte_retry_count", firstByteRetryCount+1)
+		return true
 	}
-	if isCapacityUnavailableError(openaiErr) || isChannelBalanceExhaustedError(openaiErr) || isRetryableUpstreamError(openaiErr) || isRetryableImageDecodingError(openaiErr) || relaycommon.IsClaudeUnavailablePrompt(openaiErr.Error()) || isUpstream5xxContentFilterError(openaiErr) || isUpstreamChannelUnavailableError(openaiErr) {
+	if isCapacityUnavailableError(openaiErr) || isChannelBalanceExhaustedError(openaiErr) || isRetryableUpstreamError(openaiErr) || isRetryableImageDecodingError(openaiErr) || relaycommon.IsClaudeUnavailablePrompt(openaiErr.Error()) || isUpstreamContentFilterError(openaiErr) || isUpstreamChannelUnavailableError(openaiErr) {
 		return true
 	}
 	if types.IsSkipRetryError(openaiErr) {
 		return false
-	}
-	if types.IsChannelError(openaiErr) {
-		return true
 	}
 	code := openaiErr.StatusCode
 	if code >= 200 && code < 300 {
@@ -544,6 +615,13 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	}
 	if code < 100 || code > 599 {
 		return true
+	}
+	// 来自上游渠道返回的所有 4xx/5xx（非本机客户端请求体解析报错、非违禁扣费）均属于单渠道级别异常或限制，
+	// 始终允许顺延切换同分组下的其他渠道并支持多轮回环重试
+	if openaiErr.GetErrorType() != types.ErrorTypeNewAPIError && !service.IsViolationFeeCode(openaiErr.GetErrorCode()) {
+		if (code >= 400 && code <= 499) || (code >= 500 && code <= 599) {
+			return true
+		}
 	}
 	if operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode()) {
 		return false
@@ -604,12 +682,21 @@ func isNonRetryableClientError(err *types.NewAPIError) bool {
 	if err.StatusCode >= 500 && err.StatusCode < 600 {
 		return false
 	}
+	// 上游内容风控/敏感词/安全策略拦截（如 451 prompt or image unsafe、上游返回的 sensitive_words_detected 等）属于单渠道策略拦截，允许顺延重试其他渠道
+	if isUpstreamContentFilterError(err) {
+		return false
+	}
 	// 上游特定代理或能力不支持错误（如 AI Studio ProxyUnaryCall 返回 HTTP 400 PROXY_GENERATION_DISABLED）属于渠道端故障，允许重试顺延下一个渠道
 	if isUpstreamChannelUnavailableError(err) {
 		return false
 	}
 	if err.IsLocalUserQuotaError() {
 		return true
+	}
+	// 来自上游渠道响应的错误（非本机网关生成的 ErrorTypeNewAPIError），其 error_code（如上游 New-API 返回的 model_not_found / access_denied 等）
+	// 仅代表该上游渠道自身不可用或受限，不应视为本机客户端请求错误拦截重试
+	if err.GetErrorType() != types.ErrorTypeNewAPIError && !types.IsSkipRetryError(err) {
+		return false
 	}
 	switch err.GetErrorCode() {
 	case types.ErrorCodeInvalidRequest,
@@ -626,25 +713,18 @@ func isNonRetryableClientError(err *types.NewAPIError) bool {
 	}
 }
 
-func isUpstream5xxContentFilterError(err *types.NewAPIError) bool {
-	if err == nil {
+func isUpstreamContentFilterError(err *types.NewAPIError) bool {
+	if !service.IsUpstreamContentFilterError(err) {
 		return false
 	}
-	if err.StatusCode < 500 || err.StatusCode >= 600 {
+	if types.IsSkipRetryError(err) {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	code := strings.ToLower(string(err.GetErrorCode()))
-	if code == "sensitive_words_detected" || code == "prompt_blocked" || code == "content_filter" {
-		return true
+	// 本地网关主动生成的 4xx 错误不重试，仅针对 5xx 或上游渠道返回的错误生效
+	if err.StatusCode < 500 && err.GetErrorType() == types.ErrorTypeNewAPIError {
+		return false
 	}
-	return strings.Contains(msg, "sensitive_words_detected") ||
-		strings.Contains(msg, "sensitive words") ||
-		strings.Contains(msg, "prompt was blocked") ||
-		strings.Contains(msg, "blocked by safety") ||
-		strings.Contains(msg, "blocked by content filter") ||
-		strings.Contains(msg, "content filter") ||
-		strings.Contains(msg, "safety filter")
+	return true
 }
 
 func isUpstreamChannelUnavailableError(err *types.NewAPIError) bool {
@@ -665,6 +745,11 @@ func isUpstreamChannelUnavailableError(err *types.NewAPIError) bool {
 		"the requested resource was not found",
 		"was not found or your project",
 		"is not available",
+		"temporarily overloaded",
+		"temporarily unavailable",
+		"bad response status code 400",
+		"does not have a known",
+		"requires adaptive thinking",
 	} {
 		if strings.Contains(msg, marker) {
 			return true
@@ -726,6 +811,36 @@ func shouldStopRetryAfterResponseStarted(c *gin.Context, info *relaycommon.Relay
 	return c != nil && c.Writer != nil && c.Writer.Written()
 }
 
+// sanitizeClientFacingError 对返回给下游客户端的错误进行脱敏，防止泄露上游渠道私有报错、限流提示或服务商内部信息
+func sanitizeClientFacingError(err *types.NewAPIError) {
+	if err == nil {
+		return
+	}
+	// 1. 本地用户自身业务错误（额度不足、预扣失败、敏感词拦截等）保留明确的用户提示
+	if err.IsLocalUserQuotaError() || err.GetErrorCode() == types.ErrorCodeSensitiveWordsDetected {
+		return
+	}
+	// 2. 本地生成的客户端参数校验错误（如请求体格式错误、模型未找到等且非上游引发）保留
+	if (err.StatusCode == http.StatusBadRequest || err.StatusCode == http.StatusNotFound) &&
+		err.GetErrorType() == types.ErrorTypeNewAPIError &&
+		!types.IsChannelError(err) &&
+		!isUpstreamContentFilterError(err) {
+		errStr := strings.ToLower(err.Error())
+		if !strings.Contains(errStr, "upstream") &&
+			!strings.Contains(errStr, "channel") &&
+			!strings.Contains(errStr, "请求数限制") &&
+			!strings.Contains(errStr, "banned") {
+			return
+		}
+	}
+	// 3. 所有上游引发的错误（5xx 服务不可用、429 上游限流、403 上游封号/鉴权失败、渠道报错等）：
+	// 坚决屏蔽真实上游报错信息，统一归一化为标准的默认报错
+	if err.StatusCode == 0 || err.StatusCode < 500 {
+		err.StatusCode = http.StatusServiceUnavailable
+	}
+	err.SetMessage(types.ChannelBalanceExhaustedMaskedMessage)
+}
+
 func isFirstByteTimeoutError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
@@ -744,7 +859,10 @@ func isHostLevelFailure(err *types.NewAPIError) bool {
 		return true
 	}
 	errMsg := strings.ToLower(err.Error())
-	return strings.Contains(errMsg, "first-byte timeout") || strings.Contains(errMsg, "upstream service temporarily unavailable") || strings.Contains(errMsg, "upstream request failed")
+	return strings.Contains(errMsg, "first-byte timeout") ||
+		strings.Contains(errMsg, "upstream service temporarily unavailable") ||
+		strings.Contains(errMsg, "upstream request failed") ||
+		strings.Contains(errMsg, "upstream service request failed")
 }
 
 func isEmptyResponsesOutputError(err *types.NewAPIError) bool {
@@ -765,11 +883,11 @@ func isChannelBalanceExhaustedError(err *types.NewAPIError) bool {
 }
 
 func isCapacityUnavailableError(err *types.NewAPIError) bool {
-	if err == nil || err.StatusCode != http.StatusServiceUnavailable {
+	if err == nil {
 		return false
 	}
 	message := strings.ToLower(err.Error())
-	for _, marker := range []string{"容量", "capacity", "no available", "暂时无可用"} {
+	for _, marker := range []string{"容量", "capacity", "no available", "暂时无可用", "已达到总请求数限制", "总请求数限制", "最多请求"} {
 		if strings.Contains(message, marker) {
 			return true
 		}
@@ -818,11 +936,66 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	processChannelAttemptError(c, channelError, err, true, relayInfo)
 }
 
+func isChannelModelUnsupportedError(err *types.NewAPIError) (unsupported bool, immediate bool) {
+	if err == nil || err.GetErrorType() == types.ErrorTypeNewAPIError {
+		return false, false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"is not supported by any configured account",
+		"当前分组",
+		"无可用渠道",
+		"no available channel for model",
+		"no available channel in group",
+		"the model ",
+		"model_not_supported",
+	} {
+		if strings.Contains(msg, marker) && (strings.Contains(msg, "not supported") || strings.Contains(msg, "无可用渠道") || strings.Contains(msg, "no available channel") || strings.Contains(msg, "does not exist")) {
+			return true, true
+		}
+	}
+	if err.StatusCode == http.StatusNotFound {
+		for _, marker := range []string{
+			"404_not_found",
+			"model_not_found",
+			"model not found",
+			"requested entity was not found",
+			"not supported",
+			"does not exist",
+			"not found for api version",
+			"unsupported model",
+		} {
+			if strings.Contains(msg, marker) {
+				return true, false
+			}
+		}
+	}
+	return false, false
+}
+
 func processChannelAttemptError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, recordErrorLog bool, relayInfo *relaycommon.RelayInfo) {
 	if err == nil {
 		return
 	}
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.Error())))
+	if unsupported, immediate := isChannelModelUnsupportedError(err); unsupported && channelError.ChannelId > 0 {
+		originModel := ""
+		upstreamModel := ""
+		if relayInfo != nil {
+			originModel = relayInfo.GetOriginModelName()
+			upstreamModel = relayInfo.GetUpstreamModelName()
+		}
+		if originModel == "" && c != nil {
+			originModel = c.GetString("original_model")
+			if originModel == "" {
+				originModel = c.GetString("model")
+			}
+		}
+		model.RecordChannelModelUnsupportedFailure(channelError.ChannelId, immediate, originModel, upstreamModel)
+		if c != nil {
+			service.ClearCurrentChannelAffinityCache(c)
+		}
+	}
 	if service.IsFastCircuitError(err) {
 		until := common.GetTimestamp() + int64((5*time.Minute)/time.Second)
 		if cooldownErr := model.SetChannelErrorGuardCooldown(c.Request.Context(), channelError.ChannelId, until, string(err.GetErrorCode())); cooldownErr != nil {
@@ -848,6 +1021,21 @@ func recordChannelErrorLog(c *gin.Context, channelId int, err *types.NewAPIError
 	}
 	if common.GetContextKeyBool(c, constant.ContextKeyErrorLogRecorded) {
 		return
+	}
+	// 若开启了“拦截敏感词时开启收取输入费用”，且当前错误属于敏感词/安全审查拦截，
+	// 该请求将由 defer 统一结算并写入包含扣费详情的单条消费日志，禁止记录重复且混乱的 0 额度错误日志
+	adminReason := common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)
+	isSensitiveErr := isUpstreamContentFilterError(err) ||
+		err.GetErrorCode() == types.ErrorCodeSensitiveWordsDetected ||
+		err.GetErrorCode() == types.ErrorCodePromptBlocked ||
+		strings.Contains(adminReason, "sensitive") ||
+		strings.Contains(adminReason, "PROHIBITED_CONTENT") ||
+		strings.Contains(adminReason, "SAFETY")
+	if setting.ChargeSensitiveWordsPromptEnabled && isSensitiveErr && !service.IsImageGenerationRequest(relayInfo) {
+		return
+	}
+	if isSensitiveErr {
+		err.ResetAsSensitiveWordsError()
 	}
 	userId := c.GetInt("id")
 	tokenName := c.GetString("token_name")
@@ -1182,6 +1370,12 @@ func executeTaskSubmissionWith(
 		if !willRetry {
 			break
 		}
+		if isTaskUpstreamContentFilterError(taskErr) {
+			service.ClearCurrentChannelAffinityCache(c)
+			if relayInfo != nil && relayInfo.TaskRelayInfo != nil {
+				relayInfo.LockedChannel = nil
+			}
+		}
 		retryParam.MarkChannelTried(channel.Id)
 		if !waitBeforeChannelRetry(c, types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode), retryParam.GetRetry()) {
 			break
@@ -1362,17 +1556,35 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 	c.JSON(taskErr.StatusCode, taskErr)
 }
 
-func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskError, retryTimes int) bool {
-	if taskErr == nil || taskErr.NoRetry {
+func isTaskUpstreamContentFilterError(taskErr *taskdto.TaskError) bool {
+	if taskErr == nil || taskErr.LocalError {
 		return false
 	}
-	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
+	errObj := taskErr.Error
+	if errObj == nil && taskErr.Message != "" {
+		errObj = errors.New(taskErr.Message)
+	}
+	if errObj == nil {
+		return false
+	}
+	return isUpstreamContentFilterError(types.NewOpenAIError(errObj, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode))
+}
+
+func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskError, retryTimes int) bool {
+	if taskErr == nil || taskErr.NoRetry {
 		return false
 	}
 	if retryTimes <= 0 {
 		return false
 	}
 	if service.GetChannelConstraints(c).SuppressesRetry() {
+		return false
+	}
+	if isTaskUpstreamContentFilterError(taskErr) {
+		service.ClearCurrentChannelAffinityCache(c)
+		return true
+	}
+	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
 		return false
 	}
 	if taskErr.StatusCode == http.StatusPaymentRequired || types.IsChannelBalanceExhaustedMessage(taskErr.Message) {
@@ -1405,4 +1617,67 @@ func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskEr
 		return false
 	}
 	return true
+}
+
+func writeStreamSensitiveError(c *gin.Context, relayFormat types.RelayFormat, relayInfo *relaycommon.RelayInfo, newAPIError *types.NewAPIError) {
+	if c == nil || c.Writer == nil || newAPIError == nil {
+		return
+	}
+	modelName := ""
+	if relayInfo != nil {
+		modelName = relayInfo.GetOriginModelName()
+	}
+	if modelName == "" {
+		modelName = c.GetString("original_model")
+	}
+	if modelName == "" {
+		modelName = c.GetString("model")
+	}
+
+	switch relayFormat {
+	case types.RelayFormatClaude:
+		claudeErrJson, err := common.Marshal(gin.H{
+			"type":  "error",
+			"error": newAPIError.ToClaudeError(),
+		})
+		if err == nil {
+			_ = helper.StringData(c, fmt.Sprintf("event: error\ndata: %s", string(claudeErrJson)))
+		}
+	case types.RelayFormatGemini:
+		safetyBlockResp := gin.H{
+			"candidates": []gin.H{
+				{
+					"content": gin.H{
+						"role": "model",
+						"parts": []gin.H{
+							{"text": "抱歉，由于触发内容安全审查策略，请求已被拦截。"},
+						},
+					},
+					"finishReason": "SAFETY",
+				},
+			},
+		}
+		_ = helper.ObjectData(c, safetyBlockResp)
+	default:
+		// 通用 OpenAI 兼容 SSE 格式
+		if relayInfo == nil || !relayInfo.HasStreamContentSent() {
+			choice := dto.ChatCompletionsStreamResponseChoice{
+				Index:        0,
+				FinishReason: &types.FinishReasonContentFilter,
+			}
+			choice.Delta.SetContentString("抱歉，由于触发内容安全审查策略，请求已被拦截。")
+			refusalChunk := dto.ChatCompletionsStreamResponse{
+				Id:      helper.GetResponseID(c),
+				Created: common.GetTimestamp(),
+				Model:   modelName,
+				Choices: []dto.ChatCompletionsStreamResponseChoice{choice},
+			}
+			_ = helper.ObjectData(c, refusalChunk)
+		}
+		_ = helper.ObjectData(c, gin.H{
+			"error": newAPIError.ToOpenAIError(),
+		})
+	}
+	helper.Done(c)
+	_ = helper.FlushWriter(c)
 }

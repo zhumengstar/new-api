@@ -36,7 +36,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	err = helper.ModelMappedHelper(c, info, request)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+		return types.NewError(err, types.ErrorCodeChannelModelMappedError)
 	}
 	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
 		return newConvertRequestFailedError(c, info, err)
@@ -235,6 +235,17 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 	}
 
+	settleClaudeResponse := func(targetResp *http.Response) *types.NewAPIError {
+		usage, resErr := adaptor.DoResponse(c, targetResp, info)
+		if resErr != nil {
+			service.ResetStatusCode(resErr, statusCodeMappingStr)
+			service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
+			return resErr
+		}
+		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+		return nil
+	}
+
 	if resp != nil {
 		httpResp = resp.(*http.Response)
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
@@ -242,6 +253,29 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
 			// reset status code 重置状态码
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
+
+			retryInPlace := func(payload []byte, okLog string, updatePruned bool) (bool, *types.NewAPIError) {
+				if updatePruned {
+					_ = relaycommon.UpdatePrunedRequestBody(c, info)
+				}
+				newBody, closer, bErr := relaycommon.NewOutboundJSONBody(payload)
+				if bErr != nil {
+					return false, nil
+				}
+				defer closer.Close()
+				retryResp, rErr := adaptor.DoRequest(c, info, newBody)
+				if rErr != nil || retryResp == nil {
+					return false, nil
+				}
+				retryHttpResp := retryResp.(*http.Response)
+				if retryHttpResp.StatusCode == http.StatusOK {
+					logger.LogInfo(c, okLog)
+					return true, settleClaudeResponse(retryHttpResp)
+				}
+				newAPIError = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
+				service.ResetStatusCode(newAPIError, statusCodeMappingStr)
+				return false, nil
+			}
 
 			// 只要出现 Token 超限报错，则就进行智能裁剪重试请求！
 			if !c.GetBool("claude_token_limit_retried") {
@@ -256,32 +290,12 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 					}
 					if relaycommon.AutoPruneClaudeRequest(c, info, request, limit) {
 						logger.LogWarn(c, fmt.Sprintf("收到 Claude 上游 Token 超限报错 (%s)，已自动滑动裁剪历史对话并立即重试...", newAPIError.Error()))
-						newJsonData, mErr := common.Marshal(request)
-						if mErr == nil {
+						if newJsonData, mErr := common.Marshal(request); mErr == nil {
 							if repaired, repErr := relaycommon.EnsureClaudeToolIDs(newJsonData); repErr == nil && len(repaired) > 0 {
 								newJsonData = repaired
 							}
-							_ = relaycommon.UpdatePrunedRequestBody(c, info)
-							newBody, closer, bErr := relaycommon.NewOutboundJSONBody(newJsonData)
-							if bErr == nil {
-								defer closer.Close()
-								retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-								if rErr == nil && retryResp != nil {
-									retryHttpResp := retryResp.(*http.Response)
-									if retryHttpResp.StatusCode == http.StatusOK {
-										logger.LogInfo(c, "Claude Token 超限就地滑动裁剪重试成功，已拿到上游 200 OK 响应")
-										usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-										if resErr != nil {
-											service.ResetStatusCode(resErr, statusCodeMappingStr)
-											service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-											return resErr
-										}
-										service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-										return nil
-									}
-									newAPIError = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-									service.ResetStatusCode(newAPIError, statusCodeMappingStr)
-								}
+							if done, doneErr := retryInPlace(newJsonData, "Claude Token 超限就地滑动裁剪重试成功，已拿到上游 200 OK 响应", true); done {
+								return doneErr
 							}
 						}
 					}
@@ -294,32 +308,12 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 				safeDim := relaycommon.ParseMaxImageDimensionFromError(newAPIError.Error())
 				if relaycommon.DownscaleOversizedImagesInClaudeRequest(c, request, safeDim) {
 					logger.LogWarn(c, fmt.Sprintf("收到 Claude 上游图片尺寸超限报错 (%s)，已自动等比例缩放图片并立即重试...", newAPIError.Error()))
-					newJsonData, mErr := common.Marshal(request)
-					if mErr == nil {
+					if newJsonData, mErr := common.Marshal(request); mErr == nil {
 						if repaired, repErr := relaycommon.EnsureClaudeToolIDs(newJsonData); repErr == nil && len(repaired) > 0 {
 							newJsonData = repaired
 						}
-						_ = relaycommon.UpdatePrunedRequestBody(c, info)
-						newBody, closer, bErr := relaycommon.NewOutboundJSONBody(newJsonData)
-						if bErr == nil {
-							defer closer.Close()
-							retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-							if rErr == nil && retryResp != nil {
-								retryHttpResp := retryResp.(*http.Response)
-								if retryHttpResp.StatusCode == http.StatusOK {
-									logger.LogInfo(c, "Claude 图片尺寸超限就地缩放重试成功，已拿到上游 200 OK 响应")
-									usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-									if resErr != nil {
-										service.ResetStatusCode(resErr, statusCodeMappingStr)
-										service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-										return resErr
-									}
-									service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-									return nil
-								}
-								newAPIError = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-								service.ResetStatusCode(newAPIError, statusCodeMappingStr)
-							}
+						if done, doneErr := retryInPlace(newJsonData, "Claude 图片尺寸超限就地缩放重试成功，已拿到上游 200 OK 响应", true); done {
+							return doneErr
 						}
 					}
 				}
@@ -355,27 +349,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 					}
 				}
 				logger.LogWarn(c, fmt.Sprintf("收到 Claude 上游消息格式报错 (%s)，已自动深度自愈补齐 tool ID 与清洗空白 text block，正在立即重试...", newAPIError.Error()))
-				_ = relaycommon.UpdatePrunedRequestBody(c, info)
-				newBody, closer, bErr := relaycommon.NewOutboundJSONBody(repaired)
-				if bErr == nil {
-					defer closer.Close()
-					retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-					if rErr == nil && retryResp != nil {
-						retryHttpResp := retryResp.(*http.Response)
-						if retryHttpResp.StatusCode == http.StatusOK {
-							logger.LogInfo(c, "Claude 消息格式就地自愈重试成功，已拿到上游 200 OK 响应")
-							usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-							if resErr != nil {
-								service.ResetStatusCode(resErr, statusCodeMappingStr)
-								service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-								return resErr
-							}
-							service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-							return nil
-						}
-						newAPIError = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-						service.ResetStatusCode(newAPIError, statusCodeMappingStr)
-					}
+				if done, doneErr := retryInPlace(repaired, "Claude 消息格式就地自愈重试成功，已拿到上游 200 OK 响应", true); done {
+					return doneErr
 				}
 			}
 
@@ -420,27 +395,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 					}
 				}
 				logger.LogWarn(c, fmt.Sprintf("收到 Claude 上游不支持 assistant prefill 报错 (%s)，已自动剥离末尾 assistant 消息，正在立即重试...", newAPIError.Error()))
-				_ = relaycommon.UpdatePrunedRequestBody(c, info)
-				newBody, closer, bErr := relaycommon.NewOutboundJSONBody(repaired)
-				if bErr == nil {
-					defer closer.Close()
-					retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-					if rErr == nil && retryResp != nil {
-						retryHttpResp := retryResp.(*http.Response)
-						if retryHttpResp.StatusCode == http.StatusOK {
-							logger.LogInfo(c, "Claude 剔除尾部 prefill assistant 就地自愈重试成功，已拿到上游 200 OK 响应")
-							usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-							if resErr != nil {
-								service.ResetStatusCode(resErr, statusCodeMappingStr)
-								service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-								return resErr
-							}
-							service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-							return nil
-						}
-						newAPIError = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-						service.ResetStatusCode(newAPIError, statusCodeMappingStr)
-					}
+				if done, doneErr := retryInPlace(repaired, "Claude 剔除尾部 prefill assistant 就地自愈重试成功，已拿到上游 200 OK 响应", true); done {
+					return doneErr
 				}
 			}
 
@@ -449,8 +405,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 				c.Set("claude_size_limit_retried", true)
 				if relaycommon.AutoPruneClaudeRequest(c, info, request, 0) {
 					logger.LogWarn(c, fmt.Sprintf("收到 Claude 上游单包体积超限报错 (%s)，已自动滑动裁剪历史对话并立即重试...", newAPIError.Error()))
-					newJsonData, mErr := common.Marshal(request)
-					if mErr == nil {
+					if newJsonData, mErr := common.Marshal(request); mErr == nil {
 						if repaired, repErr := relaycommon.EnsureClaudeToolIDs(newJsonData); repErr == nil && len(repaired) > 0 {
 							newJsonData = repaired
 						}
@@ -462,27 +417,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 								newJsonData = overridden
 							}
 						}
-						_ = relaycommon.UpdatePrunedRequestBody(c, info)
-						newBody, closer, bErr := relaycommon.NewOutboundJSONBody(newJsonData)
-						if bErr == nil {
-							defer closer.Close()
-							retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-							if rErr == nil && retryResp != nil {
-								retryHttpResp := retryResp.(*http.Response)
-								if retryHttpResp.StatusCode == http.StatusOK {
-									logger.LogInfo(c, "Claude 单包体积超限就地滑动裁剪重试成功，已拿到上游 200 OK 响应")
-									usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-									if resErr != nil {
-										service.ResetStatusCode(resErr, statusCodeMappingStr)
-										service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-										return resErr
-									}
-									service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-									return nil
-								}
-								newAPIError = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-								service.ResetStatusCode(newAPIError, statusCodeMappingStr)
-							}
+						if done, doneErr := retryInPlace(newJsonData, "Claude 单包体积超限就地滑动裁剪重试成功，已拿到上游 200 OK 响应", true); done {
+							return doneErr
 						}
 					}
 				}
@@ -501,26 +437,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 				}
 				if healedBytes, ruleID, healedOk := relaycommon.TryAISelfHealRequest(c, info, rawBytes, newAPIError.Error()); healedOk {
 					logger.LogWarn(c, fmt.Sprintf("触发 Claude AI 动态脚本自愈 (rule=%s, err=%s)，正在立即重试请求...", ruleID, newAPIError.Error()))
-					newBody, closer, bErr := relaycommon.NewOutboundJSONBody(healedBytes)
-					if bErr == nil {
-						defer closer.Close()
-						retryResp, rErr := adaptor.DoRequest(c, info, newBody)
-						if rErr == nil && retryResp != nil {
-							retryHttpResp := retryResp.(*http.Response)
-							if retryHttpResp.StatusCode == http.StatusOK {
-								logger.LogInfo(c, fmt.Sprintf("Claude AI 动态脚本自愈重试成功 (rule=%s)，已拿到上游 200 OK 响应", ruleID))
-								usage, resErr := adaptor.DoResponse(c, retryHttpResp, info)
-								if resErr != nil {
-									service.ResetStatusCode(resErr, statusCodeMappingStr)
-									service.SettleInterruptedRequestIfNeeded(c, info, usage, resErr)
-									return resErr
-								}
-								service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-								return nil
-							}
-							newAPIError = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
-							service.ResetStatusCode(newAPIError, statusCodeMappingStr)
-						}
+					if done, doneErr := retryInPlace(healedBytes, fmt.Sprintf("Claude AI 动态脚本自愈重试成功 (rule=%s)，已拿到上游 200 OK 响应", ruleID), false); done {
+						return doneErr
 					}
 				}
 			}
@@ -534,14 +452,5 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return unavailErr
 	}
 
-	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
-	if newAPIError != nil {
-		// reset status code 重置状态码
-		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
-		service.SettleInterruptedRequestIfNeeded(c, info, usage, newAPIError)
-		return newAPIError
-	}
-
-	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-	return nil
+	return settleClaudeResponse(httpResp)
 }

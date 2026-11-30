@@ -19,6 +19,8 @@ func TestRoutingMatchModelNameStripsThenWildcards(t *testing.T) {
 	assert.Equal(t, "claude-3-7-sonnet", RoutingMatchModelName("claude-3-7-sonnet-thinking"))
 	assert.Equal(t, "gemini-2.5-flash-thinking-*", RoutingMatchModelName("gemini-2.5-flash-thinking-8192"))
 	assert.Equal(t, "gpt-5.1-codex-max", RoutingMatchModelName("gpt-5.1-codex-max"))
+	assert.Equal(t, "claude-opus-4-6", RoutingMatchModelName("claude-opus-4-6-c"))
+	assert.Equal(t, "claude-opus-4-6", RoutingMatchModelName("claude-opus-4-6-thinking-c"))
 
 	geminiSettings := model_setting.GetGeminiSettings()
 	old := geminiSettings.ThinkingAdapterEnabled

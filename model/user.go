@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -480,23 +481,50 @@ func getTodayUserConsumptionMap() (map[int]int64, []int, error) {
 		Quota  int64 `gorm:"column:today_quota"`
 	}
 	var rows []userQuotaRow
-	err := quotaDB.Table("logs").
-		Select("user_id, COALESCE(SUM(quota), 0) AS today_quota").
-		Where("type = ? AND created_at >= ?", LogTypeConsume, todayStart).
-		Group("user_id").
-		Having("SUM(quota) > 0").
-		Order("today_quota DESC").
-		Scan(&rows).Error
-	if err != nil {
-		return nil, nil, err
+	var err error
+	if DB != nil {
+		err = DB.Table("quota_data").
+			Select("user_id, COALESCE(SUM(quota), 0) AS today_quota").
+			Where("created_at >= ? AND user_id > 0", todayStart).
+			Group("user_id").
+			Having("SUM(quota) > 0").
+			Order("today_quota DESC").
+			Scan(&rows).Error
+	}
+	if (err != nil || len(rows) == 0) && quotaDB != nil {
+		err = quotaDB.Table("logs").
+			Select("user_id, COALESCE(SUM(quota), 0) AS today_quota").
+			Where("type = ? AND created_at >= ?", LogTypeConsume, todayStart).
+			Group("user_id").
+			Having("SUM(quota) > 0").
+			Order("today_quota DESC").
+			Scan(&rows).Error
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
-	quotaMap := make(map[int]int64, len(rows))
-	sortedIDs := make([]int, 0, len(rows))
+	quotaMap := make(map[int]int64, len(rows)+16)
 	for _, row := range rows {
-		quotaMap[row.UserID] = row.Quota
-		sortedIDs = append(sortedIDs, row.UserID)
+		if row.UserID > 0 && row.Quota > 0 {
+			quotaMap[row.UserID] += row.Quota
+		}
 	}
+	CacheQuotaDataLock.Lock()
+	for _, item := range CacheQuotaData {
+		if item != nil && item.CreatedAt >= todayStart && item.UserID > 0 && item.Quota > 0 {
+			quotaMap[item.UserID] += int64(item.Quota)
+		}
+	}
+	CacheQuotaDataLock.Unlock()
+
+	sortedIDs := make([]int, 0, len(quotaMap))
+	for uid := range quotaMap {
+		sortedIDs = append(sortedIDs, uid)
+	}
+	sort.Slice(sortedIDs, func(i, j int) bool {
+		return quotaMap[sortedIDs[i]] > quotaMap[sortedIDs[j]]
+	})
 
 	userTodayQuotaCache = userTodayQuotaCacheEntry{
 		lastUpdate:    time.Now(),
@@ -520,117 +548,192 @@ var (
 	todayConsumptionUsersCache    []UserConsumptionCandidate
 	todayConsumptionUsersCacheExp time.Time
 	todayConsumptionUsersCacheMu  sync.RWMutex
+	todayConsumptionUsersGroup    singleflight.Group
 )
+
+func refreshTodayConsumptionUsers() ([]UserConsumptionCandidate, error) {
+	val, err, _ := todayConsumptionUsersGroup.Do("today_consumption_users", func() (any, error) {
+		now := time.Now()
+		todayStart := shanghaiTodayStartUnix()
+		yesterdayStart := todayStart - 86400
+		last24hStart := now.Unix() - 86400
+
+		var quotaDB *gorm.DB = LOG_DB
+		if quotaDB == nil {
+			quotaDB = DB
+		}
+
+		type userQuotaRow struct {
+			Username       string `gorm:"column:username"`
+			TodayQuota     int64  `gorm:"column:today_quota"`
+			YesterdayQuota int64  `gorm:"column:yesterday_quota"`
+			Last24hQuota   int64  `gorm:"column:last_24h_quota"`
+		}
+		var rows []userQuotaRow
+		var err error
+		if DB != nil {
+			err = DB.Table("quota_data").
+				Select(
+					"username, "+
+						"COALESCE(SUM(CASE WHEN created_at >= ? THEN quota ELSE 0 END), 0) AS today_quota, "+
+						"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN quota ELSE 0 END), 0) AS yesterday_quota, "+
+						"COALESCE(SUM(CASE WHEN created_at >= ? THEN quota ELSE 0 END), 0) AS last_24h_quota",
+					todayStart, yesterdayStart, todayStart, last24hStart,
+				).
+				Where("created_at >= ? AND username != ''", yesterdayStart).
+				Group("username").
+				Having("SUM(quota) > 0").
+				Order("today_quota DESC, last_24h_quota DESC").
+				Scan(&rows).Error
+		}
+		if (err != nil || len(rows) == 0) && quotaDB != nil {
+			err = quotaDB.Table("logs").
+				Select(
+					"username, "+
+						"COALESCE(SUM(CASE WHEN created_at >= ? THEN quota ELSE 0 END), 0) AS today_quota, "+
+						"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN quota ELSE 0 END), 0) AS yesterday_quota, "+
+						"COALESCE(SUM(CASE WHEN created_at >= ? THEN quota ELSE 0 END), 0) AS last_24h_quota",
+					todayStart, yesterdayStart, todayStart, last24hStart,
+				).
+				Where("type = ? AND created_at >= ? AND username != ''", LogTypeConsume, yesterdayStart).
+				Group("username").
+				Having("SUM(quota) > 0").
+				Order("today_quota DESC, last_24h_quota DESC").
+				Scan(&rows).Error
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		rowMap := make(map[string]*userQuotaRow, len(rows)+16)
+		orderedRows := make([]*userQuotaRow, 0, len(rows)+16)
+		for i := range rows {
+			r := &rows[i]
+			if r.Username == "" {
+				continue
+			}
+			rowMap[r.Username] = r
+			orderedRows = append(orderedRows, r)
+		}
+		CacheQuotaDataLock.Lock()
+		for _, item := range CacheQuotaData {
+			if item == nil || item.Username == "" || item.Quota <= 0 || item.CreatedAt < yesterdayStart {
+				continue
+			}
+			r, exists := rowMap[item.Username]
+			if !exists {
+				r = &userQuotaRow{Username: item.Username}
+				rowMap[item.Username] = r
+				orderedRows = append(orderedRows, r)
+			}
+			q := int64(item.Quota)
+			if item.CreatedAt >= todayStart {
+				r.TodayQuota += q
+			} else if item.CreatedAt >= yesterdayStart {
+				r.YesterdayQuota += q
+			}
+			if item.CreatedAt >= last24hStart {
+				r.Last24hQuota += q
+			}
+		}
+		CacheQuotaDataLock.Unlock()
+		sort.Slice(orderedRows, func(i, j int) bool {
+			if orderedRows[i].TodayQuota != orderedRows[j].TodayQuota {
+				return orderedRows[i].TodayQuota > orderedRows[j].TodayQuota
+			}
+			return orderedRows[i].Last24hQuota > orderedRows[j].Last24hQuota
+		})
+
+		type userMetaRow struct {
+			Username  string `gorm:"column:username"`
+			UsedQuota int64  `gorm:"column:used_quota"`
+			Quota     int64  `gorm:"column:quota"`
+			Group     string `gorm:"column:group"`
+		}
+		var userMetas []userMetaRow
+		userMetaMap := make(map[string]userMetaRow)
+		if err := DB.Unscoped().Model(&User{}).
+			Select("username, used_quota, quota, \"group\"").
+			Where("status = 1 AND username != ''").
+			Order("used_quota DESC, id DESC").
+			Scan(&userMetas).Error; err == nil {
+			userMetaMap = make(map[string]userMetaRow, len(userMetas))
+			for _, m := range userMetas {
+				if m.Username != "" {
+					userMetaMap[m.Username] = m
+				}
+			}
+		}
+
+		seenUsernames := make(map[string]bool, len(orderedRows)+len(userMetas))
+		candidates := make([]UserConsumptionCandidate, 0, len(orderedRows)+len(userMetas))
+
+		for _, row := range orderedRows {
+			if row.Username != "" && !seenUsernames[row.Username] {
+				seenUsernames[row.Username] = true
+				meta := userMetaMap[row.Username]
+				dailyQuota := row.TodayQuota
+				if row.YesterdayQuota > dailyQuota {
+					dailyQuota = row.YesterdayQuota
+				}
+				if row.Last24hQuota > dailyQuota {
+					dailyQuota = row.Last24hQuota
+				}
+				candidates = append(candidates, UserConsumptionCandidate{
+					Username:           row.Username,
+					TodayConsumedQuota: row.TodayQuota,
+					DailyConsumedQuota: dailyQuota,
+					TotalConsumedQuota: meta.UsedQuota,
+					RemainQuota:        meta.Quota,
+					Group:              meta.Group,
+				})
+			}
+		}
+
+		for _, meta := range userMetas {
+			if meta.Username != "" && !seenUsernames[meta.Username] {
+				seenUsernames[meta.Username] = true
+				candidates = append(candidates, UserConsumptionCandidate{
+					Username:           meta.Username,
+					TodayConsumedQuota: 0,
+					DailyConsumedQuota: 0,
+					TotalConsumedQuota: meta.UsedQuota,
+					RemainQuota:        meta.Quota,
+					Group:              meta.Group,
+				})
+			}
+		}
+
+		todayConsumptionUsersCacheMu.Lock()
+		todayConsumptionUsersCache = candidates
+		todayConsumptionUsersCacheExp = time.Now().Add(30 * time.Second)
+		todayConsumptionUsersCacheMu.Unlock()
+
+		return candidates, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return val.([]UserConsumptionCandidate), nil
+}
 
 func GetTodayConsumptionUsers() ([]UserConsumptionCandidate, error) {
 	now := time.Now()
 	todayConsumptionUsersCacheMu.RLock()
-	if now.Before(todayConsumptionUsersCacheExp) && todayConsumptionUsersCache != nil {
-		res := todayConsumptionUsersCache
-		todayConsumptionUsersCacheMu.RUnlock()
-		return res, nil
-	}
+	cached := todayConsumptionUsersCache
+	exp := todayConsumptionUsersCacheExp
 	todayConsumptionUsersCacheMu.RUnlock()
 
-	todayStart := shanghaiTodayStartUnix()
-	yesterdayStart := todayStart - 86400
-	last24hStart := now.Unix() - 86400
-
-	var quotaDB *gorm.DB = LOG_DB
-	if quotaDB == nil {
-		quotaDB = DB
-	}
-
-	type userQuotaRow struct {
-		Username       string `gorm:"column:username"`
-		TodayQuota     int64  `gorm:"column:today_quota"`
-		YesterdayQuota int64  `gorm:"column:yesterday_quota"`
-		Last24hQuota   int64  `gorm:"column:last_24h_quota"`
-	}
-	var rows []userQuotaRow
-	err := quotaDB.Table("logs").
-		Select(
-			"username, "+
-				"COALESCE(SUM(CASE WHEN created_at >= ? THEN quota ELSE 0 END), 0) AS today_quota, "+
-				"COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN quota ELSE 0 END), 0) AS yesterday_quota, "+
-				"COALESCE(SUM(CASE WHEN created_at >= ? THEN quota ELSE 0 END), 0) AS last_24h_quota",
-			todayStart, yesterdayStart, todayStart, last24hStart,
-		).
-		Where("type = ? AND created_at >= ? AND username != ''", LogTypeConsume, yesterdayStart).
-		Group("username").
-		Having("SUM(quota) > 0").
-		Order("today_quota DESC, last_24h_quota DESC").
-		Scan(&rows).Error
-	if err != nil {
-		return nil, err
-	}
-
-	type userMetaRow struct {
-		Username  string `gorm:"column:username"`
-		UsedQuota int64  `gorm:"column:used_quota"`
-		Quota     int64  `gorm:"column:quota"`
-		Group     string `gorm:"column:group"`
-	}
-	var userMetas []userMetaRow
-	userMetaMap := make(map[string]userMetaRow)
-	if err := DB.Unscoped().Model(&User{}).
-		Select("username, used_quota, quota, \"group\"").
-		Where("status = 1 AND username != ''").
-		Order("used_quota DESC, id DESC").
-		Scan(&userMetas).Error; err == nil {
-		userMetaMap = make(map[string]userMetaRow, len(userMetas))
-		for _, m := range userMetas {
-			if m.Username != "" {
-				userMetaMap[m.Username] = m
-			}
+	if cached != nil {
+		if now.After(exp) {
+			go func() {
+				_, _ = refreshTodayConsumptionUsers()
+			}()
 		}
+		return cached, nil
 	}
 
-	seenUsernames := make(map[string]bool, len(rows)+len(userMetas))
-	candidates := make([]UserConsumptionCandidate, 0, len(rows)+len(userMetas))
-
-	for _, row := range rows {
-		if row.Username != "" && !seenUsernames[row.Username] {
-			seenUsernames[row.Username] = true
-			meta := userMetaMap[row.Username]
-			dailyQuota := row.TodayQuota
-			if row.YesterdayQuota > dailyQuota {
-				dailyQuota = row.YesterdayQuota
-			}
-			if row.Last24hQuota > dailyQuota {
-				dailyQuota = row.Last24hQuota
-			}
-			candidates = append(candidates, UserConsumptionCandidate{
-				Username:           row.Username,
-				TodayConsumedQuota: row.TodayQuota,
-				DailyConsumedQuota: dailyQuota,
-				TotalConsumedQuota: meta.UsedQuota,
-				RemainQuota:        meta.Quota,
-				Group:              meta.Group,
-			})
-		}
-	}
-
-	for _, meta := range userMetas {
-		if meta.Username != "" && !seenUsernames[meta.Username] {
-			seenUsernames[meta.Username] = true
-			candidates = append(candidates, UserConsumptionCandidate{
-				Username:           meta.Username,
-				TodayConsumedQuota: 0,
-				DailyConsumedQuota: 0,
-				TotalConsumedQuota: meta.UsedQuota,
-				RemainQuota:        meta.Quota,
-				Group:              meta.Group,
-			})
-		}
-	}
-
-	todayConsumptionUsersCacheMu.Lock()
-	todayConsumptionUsersCache = candidates
-	todayConsumptionUsersCacheExp = now.Add(15 * time.Second)
-	todayConsumptionUsersCacheMu.Unlock()
-
-	return candidates, nil
+	return refreshTodayConsumptionUsers()
 }
 
 func applyUserConsumedQuota(users []*User) {

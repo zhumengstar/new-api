@@ -299,6 +299,7 @@ export const channelFormSchema = z
     allow_inference_geo: z.boolean().optional(), // OpenAI/Anthropic: inference geography
     allow_speed: z.boolean().optional(), // Anthropic: speed mode control
     claude_beta_query: z.boolean().optional(), // Anthropic: beta query passthrough
+    direct_empty_response_enabled: z.boolean().optional(), // Direct empty response without retrying
     disable_task_polling_sleep: z.boolean().optional(),
     // Upstream model update settings (stored in settings JSON)
     upstream_model_update_check_enabled: z.boolean().optional(),
@@ -508,6 +509,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   allow_inference_geo: false,
   allow_speed: false,
   claude_beta_query: false,
+  direct_empty_response_enabled: false,
   disable_task_polling_sleep: false,
   upstream_model_update_check_enabled: false,
   upstream_model_update_auto_sync_enabled: false,
@@ -582,6 +584,7 @@ export function transformChannelToFormDefaults(
   let allowedUserIds: number[] = []
   let allowBindUsersOtherChannels = false
   let allowOtherUsers = false
+  let directEmptyResponseEnabled = false
 
   if (channel.settings) {
     try {
@@ -605,6 +608,7 @@ export function transformChannelToFormDefaults(
       allowInferenceGeo = parsed.allow_inference_geo === true
       allowSpeed = parsed.allow_speed === true
       claudeBetaQuery = parsed.claude_beta_query === true
+      directEmptyResponseEnabled = parsed.direct_empty_response_enabled === true
       disableTaskPollingSleep = parsed.disable_task_polling_sleep === true
       upstreamModelUpdateCheckEnabled =
         parsed.upstream_model_update_check_enabled === true
@@ -684,6 +688,7 @@ export function transformChannelToFormDefaults(
     allowed_user_ids: allowedUserIds,
     allow_bind_users_other_channels: allowBindUsersOtherChannels,
     allow_other_users: allowOtherUsers,
+    direct_empty_response_enabled: directEmptyResponseEnabled,
   }
 }
 
@@ -816,6 +821,12 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
 
   settingsObj.disable_task_polling_sleep =
     formData.disable_task_polling_sleep === true
+
+  if (formData.direct_empty_response_enabled) {
+    settingsObj.direct_empty_response_enabled = true
+  } else if ('direct_empty_response_enabled' in settingsObj) {
+    delete settingsObj.direct_empty_response_enabled
+  }
 
   // Upstream model update settings (for model-fetchable channel types)
   if (MODEL_FETCHABLE_TYPES.has(formData.type)) {

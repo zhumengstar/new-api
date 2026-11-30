@@ -16,7 +16,7 @@ func TestUpdateGroupGlobalRenameAndRatio(t *testing.T) {
 
 	// 1. Setup channel and abilities
 	ch := Channel{
-		Name:   "gemini-ch",
+		Name:   "gemini-ch-old-group",
 		Key:    "test-key",
 		Group:  "old-group,other-group",
 		Status: common.ChannelStatusEnabled,
@@ -42,7 +42,7 @@ func TestUpdateGroupGlobalRenameAndRatio(t *testing.T) {
 	// 3. Setup token
 	tok := Token{
 		UserId:     u.Id,
-		Name:       "tok-1",
+		Name:       "tok-old-group-test",
 		Key:        "tok-key-1",
 		Group:      "old-group",
 		AutoGroups: `["old-group","default"]`,
@@ -61,6 +61,7 @@ func TestUpdateGroupGlobalRenameAndRatio(t *testing.T) {
 	var updatedCh Channel
 	require.NoError(t, DB.First(&updatedCh, ch.Id).Error)
 	assert.Equal(t, "new-renamed-group,other-group", updatedCh.Group)
+	assert.Equal(t, "gemini-ch-new-renamed-group", updatedCh.Name)
 
 	// Verify Ability
 	var updatedAb Ability
@@ -79,6 +80,7 @@ func TestUpdateGroupGlobalRenameAndRatio(t *testing.T) {
 	var updatedTok Token
 	require.NoError(t, DB.First(&updatedTok, tok.Id).Error)
 	assert.Equal(t, "new-renamed-group", updatedTok.Group)
+	assert.Equal(t, "tok-new-renamed-group-test", updatedTok.Name)
 	assert.Contains(t, updatedTok.AutoGroups, `"new-renamed-group"`)
 	assert.NotContains(t, updatedTok.AutoGroups, `"old-group"`)
 

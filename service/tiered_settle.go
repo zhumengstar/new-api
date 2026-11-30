@@ -95,17 +95,8 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 		if usedVars["cc1h"] {
 			p -= cc1h
 		}
-		if usedVars["img"] {
-			p -= img
-		}
-		if usedVars["img_cr"] {
-			p -= imgCR
-		}
 		if usedVars["ai"] {
 			p -= ai
-		}
-		if usedVars["img_o"] {
-			c -= imgO
 		}
 		if usedVars["ao"] {
 			c -= ao

@@ -87,8 +87,31 @@ func platformRequest(channel *model.Channel, method, path string, headers http.H
 	return platformBalanceResponse{status: res.StatusCode, body: data, cookies: res.Cookies()}, nil
 }
 
+func splitExplicitUserIDToken(raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	idx := strings.IndexByte(trimmed, ':')
+	if idx > 0 {
+		prefix := strings.TrimSpace(trimmed[:idx])
+		rest := strings.TrimSpace(trimmed[idx+1:])
+		if rest != "" && !strings.EqualFold(prefix, "cookie") && !strings.EqualFold(prefix, "bearer") {
+			allDigits := true
+			for _, ch := range prefix {
+				if ch < '0' || ch > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return prefix, rest
+			}
+		}
+	}
+	return "", trimmed
+}
+
 func platformTokenHeaders(token string) http.Header {
 	h := make(http.Header)
+	_, token = splitExplicitUserIDToken(token)
 	token = strings.TrimSpace(token)
 	if strings.HasPrefix(strings.ToLower(token), "cookie:") {
 		token = strings.TrimSpace(token[len("cookie:"):])
@@ -123,12 +146,13 @@ func isPlatformCookie(value string) bool {
 }
 
 func platformAuthHeaders(token string, explicitUserID ...string) http.Header {
-	h := platformTokenHeaders(token)
-	userID := ""
-	if len(explicitUserID) > 0 {
+	prefixUID, cleanToken := splitExplicitUserIDToken(token)
+	h := platformTokenHeaders(cleanToken)
+	userID := prefixUID
+	if len(explicitUserID) > 0 && strings.TrimSpace(explicitUserID[0]) != "" {
 		userID = strings.TrimSpace(explicitUserID[0])
 	}
-	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(token), "Bearer "), ".")
+	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(cleanToken), "Bearer "), ".")
 	if userID == "" && len(parts) == 3 {
 		payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 		if err == nil {
@@ -421,11 +445,22 @@ func updatePlatformChannelBalance(channel *model.Channel) (float64, error) {
 		username = profile.UpstreamUsername
 		password = profile.UpstreamPassword
 	}
+	if token == "" && hasProfile && profile.UpstreamAccessToken != "" {
+		if profile.UpstreamUserID != "" {
+			token = strings.TrimSpace(profile.UpstreamUserID) + ":" + strings.TrimSpace(profile.UpstreamAccessToken)
+		} else {
+			token = strings.TrimSpace(profile.UpstreamAccessToken)
+		}
+	} else if token != "" && hasProfile && profile.UpstreamUserID != "" {
+		if pfx, _ := splitExplicitUserIDToken(token); pfx == "" {
+			token = strings.TrimSpace(profile.UpstreamUserID) + ":" + strings.TrimSpace(token)
+		}
+	}
 
 	configuredToken := token
 	loginConfigured := username != "" && password != ""
 	if loginConfigured {
-		// Prefer a normal login; a token remains available as a CAPTCHA fallback.
+		// Prefer a normal login; a token remains available as a CAPTCHA / CF fallback.
 		token = ""
 	}
 	siteType := ""
@@ -507,14 +542,17 @@ func updatePlatformChannelBalance(channel *model.Channel) (float64, error) {
 		channel.UpdateBalance(balance)
 		nowTs := common.GetTimestamp()
 		if cleanKey != "" {
-			profile.BaseURL = cleanKey
-			profile.UpstreamBalance = &balance
-			profile.UpstreamUpdatedAt = nowTs
-			if siteType == "newapi" || siteType == "sub2api" {
-				profile.UpstreamPlatform = siteType
-			}
-			savedProfiles[cleanKey] = profile
-			saveUpstreamSourceCostProfiles(savedProfiles)
+			updateUpstreamSourceCostProfilesAtomic(func(fresh map[string]SourceCostProfile) []string {
+				p := fresh[cleanKey]
+				p.BaseURL = cleanKey
+				p.UpstreamBalance = &balance
+				p.UpstreamUpdatedAt = nowTs
+				if siteType == "newapi" || siteType == "sub2api" {
+					p.UpstreamPlatform = siteType
+				}
+				fresh[cleanKey] = p
+				return []string{cleanKey}
+			})
 		}
 	}
 	return balance, err

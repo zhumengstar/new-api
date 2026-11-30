@@ -126,6 +126,8 @@ export function EditGroupDialog({
           queryClient.invalidateQueries({ queryKey: ['groups'] }),
           queryClient.invalidateQueries({ queryKey: ['group-details'] }),
           queryClient.invalidateQueries({ queryKey: ['users'] }),
+          queryClient.invalidateQueries({ queryKey: ['keys'] }),
+          queryClient.invalidateQueries({ queryKey: ['user-groups'] }),
         ])
         onOpenChange(false)
       } else {

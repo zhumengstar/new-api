@@ -2619,6 +2619,16 @@ func CopyChannel(c *gin.Context) {
 		suffix := c.DefaultQuery("suffix", "_复制")
 		clone.Name = origin.Name + suffix
 	}
+	if baseURLVal, hasBaseURL := c.GetQuery("base_url"); hasBaseURL {
+		cleanBaseURL := strings.TrimSpace(baseURLVal)
+		if cleanBaseURL != "" {
+			clone.BaseURL = &cleanBaseURL
+		}
+	} else if customName != "" && (strings.HasPrefix(customName, "http://") || strings.HasPrefix(customName, "https://")) {
+		// 智能同步：当未显式传 base_url，但新渠道名称本身为 http/https 网址时，
+		// 自动将内部 API 地址 (BaseURL) 同步更新为该网址，避免名称改了新地址但里面 API 地址依然是旧地址
+		clone.BaseURL = &customName
+	}
 	if contactVal, hasContact := c.GetQuery("contact"); hasContact {
 		clone.Contact = strings.TrimSpace(contactVal)
 	}
@@ -3461,3 +3471,90 @@ func GetChannelApiAddresses(c *gin.Context) {
 		"data":    items,
 	})
 }
+
+type ChannelGroupRatioRequest struct {
+	Group        string   `json:"group"`
+	ChannelRatio *float64 `json:"channel_ratio"`
+	ChannelIds   []int    `json:"channel_ids,omitempty"`
+}
+
+func UpdateChannelGroupRatio(c *gin.Context) {
+	var req ChannelGroupRatioRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	cleanGroup := strings.TrimSpace(req.Group)
+	if cleanGroup == "" && len(req.ChannelIds) == 0 {
+		common.ApiError(c, fmt.Errorf("分组名称或渠道ID不能为空"))
+		return
+	}
+
+	ratio := req.ChannelRatio
+	if ratio != nil && *ratio < 0 {
+		common.ApiError(c, fmt.Errorf("渠道倍率不能为负数"))
+		return
+	}
+
+	var updatedCount int64
+
+	if len(req.ChannelIds) > 0 {
+		tx := model.DB.Model(&model.Channel{}).Where("id IN ?", req.ChannelIds)
+		var err error
+		if ratio != nil && *ratio >= 0 {
+			res := tx.Update("channel_ratio", *ratio)
+			err = res.Error
+			updatedCount = res.RowsAffected
+		} else {
+			res := tx.Update("channel_ratio", nil)
+			err = res.Error
+			updatedCount = res.RowsAffected
+		}
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	} else if cleanGroup != "" {
+		query := model.DB.Model(&model.Channel{}).Where(
+			"\"group\" = ? OR \"group\" LIKE ? OR \"group\" LIKE ? OR \"group\" LIKE ?",
+			cleanGroup, cleanGroup+",%", "%,"+cleanGroup, "%,"+cleanGroup+",%",
+		)
+		var err error
+		if ratio != nil && *ratio >= 0 {
+			res := query.Update("channel_ratio", *ratio)
+			err = res.Error
+			updatedCount = res.RowsAffected
+		} else {
+			res := query.Update("channel_ratio", nil)
+			err = res.Error
+			updatedCount = res.RowsAffected
+		}
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+
+		sources := model.LoadAllUpstreamSourceProfiles()
+		for bURL, prof := range sources {
+			if prof.GroupCostRatios == nil {
+				prof.GroupCostRatios = make(map[string]float64)
+			}
+			if ratio != nil && *ratio >= 0 {
+				prof.GroupCostRatios[cleanGroup] = *ratio
+			} else {
+				delete(prof.GroupCostRatios, cleanGroup)
+			}
+			_ = model.SaveUpstreamSourceProfile(bURL, prof)
+		}
+	}
+
+	model.InvalidateUpstreamSourceProfilesCache()
+	model.InitChannelCache()
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": fmt.Sprintf("已成功全局更新 %d 个渠道的分组倍率", updatedCount),
+		"data":    updatedCount,
+	})
+}
+

@@ -439,6 +439,21 @@ export async function copyChannel(
   return res.data
 }
 
+export async function sortChannelsPriorityByRatio(
+  group?: string
+): Promise<{
+  success: boolean
+  message?: string
+  data?: { updated: number; group: string }
+}> {
+  const res = await api.post(
+    '/api/channel/group/sort-priority-by-ratio',
+    { group: group || '' },
+    channelActionConfig()
+  )
+  return res.data
+}
+
 /**
  * Fix channel abilities
  */
@@ -909,6 +924,26 @@ export async function updateGroup(
   data?: { old_group: string; new_group: string; ratio: number }
 }> {
   const res = await api.put('/api/group/', payload)
+  return res.data
+}
+
+/**
+ * 全局批量更新指定分组下所有渠道与来源配置的成本倍率
+ */
+export async function updateChannelGroupRatio(data: {
+  group: string
+  channel_ratio: number | null
+  channel_ids?: number[]
+}): Promise<{
+  success: boolean
+  message?: string
+  data?: number
+}> {
+  const res = await api.put(
+    '/api/channel/group_ratio',
+    data,
+    channelActionConfig()
+  )
   return res.data
 }
 

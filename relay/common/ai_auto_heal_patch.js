@@ -157,7 +157,7 @@ function autoHealRequest(body, ctx) {
       delete gc.topK;
       markRule("gemini_delete_invalid_top_k");
     }
-    if (err.indexOf("thinking") !== -1 || err.indexOf("budget") !== -1) {
+    if (err.indexOf("thinking") !== -1 || err.indexOf("budget") !== -1 || err.indexOf("invalid argument") !== -1) {
       if (gc.thinkingConfig || gc.thinking_config) {
         delete gc.thinkingConfig;
         delete gc.thinking_config;

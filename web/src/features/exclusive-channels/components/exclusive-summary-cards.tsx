@@ -17,19 +17,26 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
-  CheckCircle2,
-  Layers,
+  AlertTriangle,
   BadgeDollarSign,
-  RefreshCw,
+  Coins,
   Globe,
+  RefreshCw,
+  TrendingUp,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
-import type { ChannelTodayIncomeResponse, EnrichedChannel } from '../types'
+import { cn } from '@/lib/utils'
+import type {
+  ChannelTodayIncomeResponse,
+  EnrichedChannel,
+  UpstreamSourceDTO,
+} from '../types'
 
 interface ExclusiveSummaryCardsProps {
   channels: EnrichedChannel[]
+  sources?: UpstreamSourceDTO[]
   todayIncomeData?: ChannelTodayIncomeResponse | null
   isRefreshingIncome?: boolean
   onRefreshIncome?: () => void
@@ -46,7 +53,7 @@ function formatQuota(quota: number) {
 }
 
 export function ExclusiveSummaryCards({
-  channels,
+  sources = [],
   todayIncomeData,
   isRefreshingIncome = false,
   onRefreshIncome,
@@ -55,22 +62,41 @@ export function ExclusiveSummaryCards({
 }: ExclusiveSummaryCardsProps) {
   const { t } = useTranslation()
 
-  const totalChannels = channels.length
-  const enabledChannels = channels.filter((c) => c.status === 1).length
-  const exclusiveChannels = channels.filter((c) => c.isExclusive)
-  const exclusiveCount = exclusiveChannels.length
-
-  // 去重统计专属用户
-  const exclusiveUserSet = new Set<number>()
-  for (const c of exclusiveChannels) {
-    for (const uid of c.allowedUserIds) {
-      exclusiveUserSet.add(uid)
-    }
-  }
-  const uniqueUsersCount = exclusiveUserSet.size
-
-  const totalIncome = todayIncomeData?.total_income || 0
+  const sourceList = Array.isArray(sources) ? sources : []
+  const sumSourceIncome = sourceList.reduce(
+    (acc, s) => acc + (s.today_income || 0),
+    0
+  )
+  const sumSourceCost = sourceList.reduce(
+    (acc, s) => acc + (s.today_estimated_cost || 0),
+    0
+  )
+  const totalIncome =
+    todayIncomeData?.total_income && todayIncomeData.total_income > 0
+      ? todayIncomeData.total_income
+      : sumSourceIncome
   const totalQuota = todayIncomeData?.total_quota || 0
+  const totalProfit = totalIncome - sumSourceCost
+  const grossMargin =
+    totalIncome > 0 ? Math.round((totalProfit / totalIncome) * 1000) / 10 : 0
+
+  const lowBalanceCount = sourceList.filter((s) => {
+    const key = (s.display_base_url || '').toLowerCase()
+    if (
+      s.upstream_platform === 'internal' ||
+      s.upstream_platform === 'official' ||
+      key.includes('147.124.216.251') ||
+      key.includes('127.0.0.1') ||
+      key.includes('googleapis.com')
+    ) {
+      return false
+    }
+    return (
+      typeof s.upstream_balance === 'number' &&
+      Number.isFinite(s.upstream_balance) &&
+      s.upstream_balance < 20
+    )
+  }).length
 
   return (
     <div className='flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-card/60 px-3.5 py-2 text-xs shadow-2xs'>
@@ -81,12 +107,15 @@ export function ExclusiveSummaryCards({
             <BadgeDollarSign className='size-3.5' />
           </div>
           <div className='flex items-baseline gap-1.5'>
-            <span className='text-xs text-muted-foreground font-medium'>{t('Today Revenue', '今日总收入')}:</span>
+            <span className='text-xs text-muted-foreground font-medium'>
+              {t('Today Revenue', '今日总收入')}:
+            </span>
             <span className='font-mono font-black text-emerald-600 dark:text-emerald-400 text-sm'>
               ${totalIncome.toFixed(2)}
             </span>
             <span className='text-[11px] text-muted-foreground font-mono'>
-              (≈¥{(totalIncome * 7.3).toFixed(2)} · {formatQuota(totalQuota)})
+              (≈¥{(totalIncome * 7.3).toFixed(0)}
+              {totalQuota > 0 ? ` · ${formatQuota(totalQuota)}` : ''})
             </span>
             {onRefreshIncome && (
               <Button
@@ -97,7 +126,9 @@ export function ExclusiveSummaryCards({
                 className='size-4 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10'
                 title={t('Refresh today revenue', '强制刷新今日收入缓存')}
               >
-                <RefreshCw className={`size-2.5 ${isRefreshingIncome ? 'animate-spin' : ''}`} />
+                <RefreshCw
+                  className={`size-2.5 ${isRefreshingIncome ? 'animate-spin' : ''}`}
+                />
               </Button>
             )}
           </div>
@@ -105,38 +136,63 @@ export function ExclusiveSummaryCards({
 
         <div className='h-3.5 w-px bg-border hidden sm:block' />
 
-        {/* 2. 供应商来源与微信标记 */}
+        {/* 2. 今日预计总成本 & 净毛利 */}
         <div className='flex items-center gap-2'>
-          <div className='flex size-6 shrink-0 items-center justify-center rounded-md bg-blue-500/10 text-blue-600 dark:text-blue-400'>
-            <Globe className='size-3.5' />
+          <div className='flex size-6 shrink-0 items-center justify-center rounded-md bg-indigo-500/10 text-indigo-600 dark:text-indigo-400'>
+            <Coins className='size-3.5' />
           </div>
           <div className='flex items-baseline gap-1.5'>
-            <span className='text-xs text-muted-foreground font-medium'>{t('Upstream Sources', '聚合来源')}:</span>
-            <span className='font-mono font-bold text-foreground'>
-              {typeof totalSourcesCount === 'number' ? totalSourcesCount : '--'}
+            <span className='text-xs text-muted-foreground font-medium'>
+              预计成本:
             </span>
-            <span className='text-muted-foreground text-[11px]'>个地址</span>
-            <span className='text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/50 px-1 rounded ml-0.5'>
-              {typeof wechatConfiguredCount === 'number' ? wechatConfiguredCount : 0} 微信标记
+            <span className='font-mono font-bold text-indigo-600 dark:text-indigo-400 text-sm'>
+              ~${sumSourceCost.toFixed(2)}
+            </span>
+            <span
+              className={cn(
+                'inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold',
+                totalProfit >= 0
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+              )}
+            >
+              <TrendingUp className='size-2.5' />
+              {totalProfit >= 0
+                ? `毛利 +$${totalProfit.toFixed(2)} (${grossMargin}%)`
+                : `倒挂 -$${Math.abs(totalProfit).toFixed(2)}`}
             </span>
           </div>
         </div>
 
         <div className='h-3.5 w-px bg-border hidden sm:block' />
 
-        {/* 3. 全局渠道在线率与专属通道 */}
+        {/* 3. 供应商来源与余额告警 */}
         <div className='flex items-center gap-2'>
-          <div className='flex size-6 shrink-0 items-center justify-center rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'>
-            <CheckCircle2 className='size-3.5' />
+          <div className='flex size-6 shrink-0 items-center justify-center rounded-md bg-blue-500/10 text-blue-600 dark:text-blue-400'>
+            <Globe className='size-3.5' />
           </div>
           <div className='flex items-baseline gap-1.5'>
-            <span className='text-xs text-muted-foreground font-medium'>{t('Channels Online', '渠道在线')}:</span>
-            <span className='font-mono font-bold text-emerald-600 dark:text-emerald-400'>
-              {enabledChannels} / {totalChannels}
+            <span className='text-xs text-muted-foreground font-medium'>
+              {t('Upstream Sources', '来源站点')}:
             </span>
-            <span className='text-[11px] text-muted-foreground'>
-              ({exclusiveCount} 专属 / {uniqueUsersCount} 客户)
+            <span className='font-mono font-bold text-foreground'>
+              {typeof totalSourcesCount === 'number'
+                ? totalSourcesCount
+                : sourceList.length}
             </span>
+            <span className='text-muted-foreground text-[11px]'>个</span>
+            <span className='text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/50 px-1 rounded ml-0.5'>
+              {typeof wechatConfiguredCount === 'number'
+                ? wechatConfiguredCount
+                : 0}{' '}
+              已标微信
+            </span>
+            {lowBalanceCount > 0 && (
+              <span className='inline-flex items-center gap-0.5 text-[10px] font-semibold text-rose-700 dark:text-rose-300 bg-rose-500/10 border border-rose-500/30 px-1.5 rounded'>
+                <AlertTriangle className='size-2.5 text-rose-500' />
+                {lowBalanceCount} 余额不足
+              </span>
+            )}
           </div>
         </div>
       </div>

@@ -17,6 +17,47 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// IsImageGenerationRequest identifies image output, not vision input. Check the
+// mapped identity too, because public channel aliases can hide image models.
+func IsImageGenerationRequest(info *relaycommon.RelayInfo) bool {
+	if info == nil {
+		return false
+	}
+	switch req := info.Request.(type) {
+	case *dto.ImageRequest:
+		return req != nil
+	case *dto.GeneralOpenAIRequest:
+		if req != nil {
+			var modalities []string
+			if common.Unmarshal(req.Modalities, &modalities) == nil {
+				for _, modality := range modalities {
+					if strings.EqualFold(modality, "image") {
+						return true
+					}
+				}
+			}
+		}
+	case *dto.GeminiChatRequest:
+		if req != nil {
+			for _, modality := range req.GenerationConfig.ResponseModalities {
+				if strings.EqualFold(modality, "IMAGE") {
+					return true
+				}
+			}
+		}
+	}
+	if strings.HasPrefix(info.RequestURLPath, "/v1/images/") {
+		return true
+	}
+	for _, name := range []string{info.GetOriginModelName(), info.GetBillingModelName(), info.GetUpstreamModelName()} {
+		name = strings.ToLower(name)
+		if (strings.HasPrefix(name, "gemini-") && strings.Contains(name, "-image")) || strings.Contains(name, "nano-banana") || strings.HasPrefix(name, "gpt-image") || strings.HasPrefix(name, "dall-e") || strings.HasPrefix(name, "imagen") || strings.HasPrefix(name, "flux") || strings.Contains(name, "seedream") {
+			return true
+		}
+	}
+	return false
+}
+
 // IsClientCanceled 判断请求是否是由下游客户端断开连接或超时主动取消
 func IsClientCanceled(c *gin.Context, err error) bool {
 	// 1. 核心判定：下游客户端的 HTTP 连接已断开/取消（真正的客户中断）
@@ -151,13 +192,19 @@ func IsUpstreamContentFilterError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	msg := strings.ToLower(err.Error())
+	oaiMsg := strings.ToLower(err.ToOpenAIError().Message)
+	combined := msg + " " + oaiMsg
+
+	// 模型正常完成推理但未产出媒体文件（如仅返回了纯文本说明），并非内容违规或安全拦截
+	if strings.Contains(combined, "no_media_after_stop") || strings.Contains(combined, "no media after stop") {
+		return false
+	}
+
 	// HTTP 451 (Unavailable For Legal Reasons) 均来自上游渠道端的内容/合规风控（如 prompt or image unsafe）
 	if err.StatusCode == 451 {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
-	oaiMsg := strings.ToLower(err.ToOpenAIError().Message)
-	combined := msg + " " + oaiMsg
 	code := strings.ToLower(string(err.GetErrorCode()))
 	oaiCode := strings.ToLower(fmt.Sprintf("%v", err.ToOpenAIError().Code))
 
@@ -211,7 +258,7 @@ func IsUpstreamContentFilterError(err *types.NewAPIError) bool {
 
 // ShouldSettleSensitiveWords 检查是否为敏感词/安全审查拦截并且启用了敏感词收取输入费用
 func ShouldSettleSensitiveWords(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) bool {
-	if !setting.ChargeSensitiveWordsPromptEnabled {
+	if !setting.ChargeSensitiveWordsPromptEnabled || IsImageGenerationRequest(info) {
 		return false
 	}
 	if info == nil {
@@ -219,6 +266,10 @@ func ShouldSettleSensitiveWords(c *gin.Context, info *relaycommon.RelayInfo, api
 	}
 	if c != nil {
 		adminReason := common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)
+		lowerReason := strings.ToLower(adminReason)
+		if strings.Contains(lowerReason, "no_media_after_stop") || strings.Contains(lowerReason, "no media after stop") {
+			return false
+		}
 		if strings.Contains(adminReason, "PROHIBITED_CONTENT") ||
 			strings.Contains(adminReason, "SAFETY") ||
 			strings.Contains(adminReason, "content_filter") ||
@@ -269,6 +320,10 @@ func SettleSensitiveWords(c *gin.Context, info *relaycommon.RelayInfo, usage any
 
 // SettleInterruptedRequestIfNeeded 统一检查并结算因客户端断连或流式中途中断的请求
 func SettleInterruptedRequestIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, usage any, apiErr *types.NewAPIError) bool {
+	// Failed image generation is refundable, including safety rejection and partial streams.
+	if IsImageGenerationRequest(info) {
+		return false
+	}
 	// 1. 敏感词/安全策略拦截：按配置正常扣除输入 Token 费用
 	if ShouldSettleSensitiveWords(c, info, apiErr) {
 		return SettleSensitiveWords(c, info, usage, apiErr)
@@ -304,6 +359,9 @@ func settleInterruptedRequest(c *gin.Context, info *relaycommon.RelayInfo, usage
 }
 
 func settleInterruptedRequestWithMode(c *gin.Context, info *relaycommon.RelayInfo, usage any, logMsg string, extraContent []string, isSensitive bool) bool {
+	if IsImageGenerationRequest(info) {
+		return false
+	}
 	if info == nil {
 		return false
 	}
@@ -398,4 +456,3 @@ func SettleClientCanceled(c *gin.Context, info *relaycommon.RelayInfo, usage any
 
 	return settleInterruptedRequest(c, info, usage, logMsg, extraContent)
 }
-

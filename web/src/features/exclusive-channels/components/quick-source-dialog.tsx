@@ -98,11 +98,15 @@ export function QuickSourceDialog({
   const queryClient = useQueryClient()
   const { copyToClipboard } = useCopyToClipboard()
 
+  const [manualBaseUrl, setManualBaseUrl] = useState('')
   const [wechatName, setWechatName] = useState('')
   const [dashboardUrl, setDashboardUrl] = useState('')
   const [upstreamUsername, setUpstreamUsername] = useState('')
   const [upstreamPassword, setUpstreamPassword] = useState('')
+  const [upstreamUserId, setUpstreamUserId] = useState('')
+  const [upstreamAccessToken, setUpstreamAccessToken] = useState('')
   const [showPassword, setShowPassword] = useState(false)
+  const [showAccessToken, setShowAccessToken] = useState(false)
   const [upstreamPlatform, setUpstreamPlatform] = useState<string>('auto')
   const [costDiscountScale, setCostDiscountScale] = useState<string>('1')
   const [upstreamBalance, setUpstreamBalance] = useState<string>('')
@@ -138,109 +142,139 @@ export function QuickSourceDialog({
   >({})
 
   useEffect(() => {
-    if (source && open) {
-      setWechatName(source.wechat_name || '')
-      setDashboardUrl(
-        source.dashboard_url || resolveUpstreamConsoleUrl(source) || ''
-      )
-      setUpstreamUsername(source.upstream_username || '')
-      setUpstreamPassword(source.upstream_password || '')
-      setShowPassword(false)
-      setUpstreamPlatform(source.upstream_platform || 'auto')
-      setCostDiscountScale(
-        source.cost_discount_scale && source.cost_discount_scale > 0
-          ? String(source.cost_discount_scale)
-          : '1'
-      )
-      setUpstreamBalance(
-        source.upstream_balance !== undefined &&
-          source.upstream_balance !== null
-          ? String(source.upstream_balance)
-          : ''
-      )
-      const defRatio =
-        source.default_cost_ratio ??
-        (source.channel_ratio > 0 ? source.channel_ratio : undefined)
-      setDefaultCostRatio(
-        defRatio !== undefined && defRatio > 0 ? String(defRatio) : ''
-      )
-      setCostTier(source.cost_tier || 0)
-
-      // 初始化各分组成本倍率
-      const initGroupRatios: Record<string, string> = {}
-      if (source.group_cost_ratios) {
-        for (const [g, r] of Object.entries(source.group_cost_ratios)) {
-          if (typeof r === 'number' && r >= 0) {
-            initGroupRatios[g] = String(r)
-          }
-        }
-      }
-      setGroupCostRatios(initGroupRatios)
-
-      // 初始化下属渠道独立倍率与启停状态
-      const initChRatios: Record<number, string> = {}
-      const initChStatuses: Record<number, number> = {}
-      if (source.channels) {
-        for (const ch of source.channels) {
-          initChStatuses[ch.id] = ch.status
-          const savedOverride = source.channel_cost_ratios?.[ch.id]
-          if (typeof savedOverride === 'number' && savedOverride > 0) {
-            initChRatios[ch.id] = String(savedOverride)
-          } else if (ch.channel_ratio > 0) {
-            initChRatios[ch.id] = String(ch.channel_ratio)
-          }
-        }
-      }
-      setChannelCostRatios(initChRatios)
-      setChannelStatuses(initChStatuses)
-      setShowChannelsPanel(false)
-
-      // 初始化模型成本规则
-      if (source.model_cost_rules && source.model_cost_rules.length > 0) {
-        setModelCostRules(
-          source.model_cost_rules.map((r) => ({
-            group: r.group || '*',
-            models: [...(r.models || [])],
-            mode:
-              r.mode === 'per_token'
-                ? 'per_token'
-                : r.mode === 'ratio'
-                  ? 'ratio'
-                  : 'per_call',
-            price: r.price,
-            input_price: r.input_price,
-            output_price: r.output_price,
-            cost_ratio: r.cost_ratio,
-            cache_read_ratio: r.cache_read_ratio,
-            cache_create_ratio: r.cache_create_ratio,
-          }))
+    if (open) {
+      if (source) {
+        setManualBaseUrl(source.base_url || '')
+        setWechatName(source.wechat_name || '')
+        setDashboardUrl(
+          source.dashboard_url || resolveUpstreamConsoleUrl(source) || ''
         )
-      } else if (
-        source.model_prices &&
-        Object.keys(source.model_prices).length > 0
-      ) {
-        const byPrice: Record<string, string[]> = {}
-        for (const [m, p] of Object.entries(source.model_prices)) {
-          if (typeof p === 'number' && p >= 0) {
-            const k = String(p)
-            if (!byPrice[k]) byPrice[k] = []
-            byPrice[k].push(m)
+        setUpstreamUsername(source.upstream_username || '')
+        setUpstreamPassword(source.upstream_password || '')
+        setUpstreamUserId(source.upstream_user_id || '')
+        setUpstreamAccessToken(source.upstream_access_token || '')
+        setShowPassword(false)
+        setShowAccessToken(false)
+        setUpstreamPlatform(source.upstream_platform || 'auto')
+        setCostDiscountScale(
+          source.cost_discount_scale && source.cost_discount_scale > 0
+            ? String(source.cost_discount_scale)
+            : '1'
+        )
+        const rawOrRealBal =
+          source.upstream_raw_balance ?? source.upstream_balance
+        setUpstreamBalance(
+          rawOrRealBal !== undefined && rawOrRealBal !== null
+            ? String(rawOrRealBal)
+            : ''
+        )
+        const defRatio =
+          source.default_cost_ratio ??
+          (source.channel_ratio > 0 ? source.channel_ratio : undefined)
+        setDefaultCostRatio(
+          defRatio !== undefined && defRatio > 0 ? String(defRatio) : ''
+        )
+        setCostTier(source.cost_tier || 0)
+
+        // 初始化各分组成本倍率
+        const initGroupRatios: Record<string, string> = {}
+        if (source.group_cost_ratios) {
+          for (const [g, r] of Object.entries(source.group_cost_ratios)) {
+            if (typeof r === 'number' && r >= 0) {
+              initGroupRatios[g] = String(r)
+            }
           }
         }
-        setModelCostRules(
-          Object.entries(byPrice).map(([pStr, ms]) => ({
-            group: '*',
-            models: ms.sort(),
-            mode: 'per_call',
-            price: Number(pStr),
-          }))
-        )
+        setGroupCostRatios(initGroupRatios)
+
+        // 初始化下属渠道独立倍率与启停状态
+        const initChRatios: Record<number, string> = {}
+        const initChStatuses: Record<number, number> = {}
+        if (source.channels) {
+          for (const ch of source.channels) {
+            initChStatuses[ch.id] = ch.status
+            const savedOverride = source.channel_cost_ratios?.[ch.id]
+            if (typeof savedOverride === 'number' && savedOverride > 0) {
+              initChRatios[ch.id] = String(savedOverride)
+            } else if (ch.channel_ratio > 0) {
+              initChRatios[ch.id] = String(ch.channel_ratio)
+            }
+          }
+        }
+        setChannelCostRatios(initChRatios)
+        setChannelStatuses(initChStatuses)
+        setShowChannelsPanel(false)
+
+        // 初始化模型成本规则
+        if (source.model_cost_rules && source.model_cost_rules.length > 0) {
+          setModelCostRules(
+            source.model_cost_rules.map((r) => ({
+              group: r.group || '*',
+              models: [...(r.models || [])],
+              mode:
+                r.mode === 'per_token'
+                  ? 'per_token'
+                  : r.mode === 'ratio'
+                    ? 'ratio'
+                    : 'per_call',
+              price: r.price,
+              input_price: r.input_price,
+              output_price: r.output_price,
+              cost_ratio: r.cost_ratio,
+              cache_read_ratio: r.cache_read_ratio,
+              cache_create_ratio: r.cache_create_ratio,
+            }))
+          )
+        } else if (
+          source.model_prices &&
+          Object.keys(source.model_prices).length > 0
+        ) {
+          const byPrice: Record<string, string[]> = {}
+          for (const [m, p] of Object.entries(source.model_prices)) {
+            if (typeof p === 'number' && p >= 0) {
+              const k = String(p)
+              if (!byPrice[k]) byPrice[k] = []
+              byPrice[k].push(m)
+            }
+          }
+          setModelCostRules(
+            Object.entries(byPrice).map(([pStr, ms]) => ({
+              group: '*',
+              models: ms.sort(),
+              mode: 'per_call',
+              price: Number(pStr),
+            }))
+          )
+        } else {
+          setModelCostRules([])
+        }
+
+        const perCallGrp = (source.groups || []).find((g) => g.includes('按次'))
+        setDraftGroup(perCallGrp || '*')
       } else {
+        // 创建 / 手动导入新站点模式
+        setManualBaseUrl('')
+        setWechatName('')
+        setDashboardUrl('')
+        setUpstreamUsername('')
+        setUpstreamPassword('')
+        setUpstreamUserId('')
+        setUpstreamAccessToken('')
+        setShowPassword(false)
+        setShowAccessToken(false)
+        setUpstreamPlatform('auto')
+        setCostDiscountScale('1')
+        setUpstreamBalance('')
+        setDefaultCostRatio('')
+        setCostTier(0)
+        setGroupCostRatios({})
+        setChannelCostRatios({})
+        setChannelStatuses({})
+        setShowChannelsPanel(false)
         setModelCostRules([])
+        setDraftGroup('*')
       }
 
-      const perCallGrp = (source.groups || []).find((g) => g.includes('按次'))
-      setDraftGroup(perCallGrp || '*')
       setDraftMode('per_call')
       setDraftModels([])
       setCustomModelInput('')
@@ -505,21 +539,29 @@ export function QuickSourceDialog({
 
   const probeMutation = useMutation({
     mutationFn: async () => {
-      if (!source) throw new Error('未选择来源')
+      const targetUrl = (source?.base_url || manualBaseUrl).trim()
+      if (!targetUrl) throw new Error('请输入上游 API 地址')
+      let finalProbeUrl = targetUrl
+      if (!/^https?:\/\//i.test(finalProbeUrl)) {
+        finalProbeUrl = 'https://' + finalProbeUrl
+      }
       const scaleNum = parseFloat(costDiscountScale)
       return await probeUpstreamSource({
-        base_url: source.base_url,
+        base_url: finalProbeUrl,
         dashboard_url: dashboardUrl.trim(),
         upstream_username: upstreamUsername.trim(),
         upstream_password: upstreamPassword.trim(),
+        upstream_user_id: upstreamUserId.trim(),
+        upstream_access_token: upstreamAccessToken.trim(),
         upstream_platform: upstreamPlatform,
         cost_discount_scale: !isNaN(scaleNum) && scaleNum > 0 ? scaleNum : 1,
       })
     },
     onSuccess: (res) => {
       const d = res.data
-      if (d.upstream_balance !== undefined && d.upstream_balance !== null) {
-        setUpstreamBalance(String(d.upstream_balance))
+      const probedRawBal = d.upstream_raw_balance ?? d.upstream_balance
+      if (probedRawBal !== undefined && probedRawBal !== null) {
+        setUpstreamBalance(String(probedRawBal))
       }
       if (d.platform && d.platform !== 'auto') {
         setUpstreamPlatform(d.platform)
@@ -535,8 +577,25 @@ export function QuickSourceDialog({
           return next
         })
       }
-      toast.success(res.message || '探测上游余额与真实倍率成功')
-      queryClient.invalidateQueries({ queryKey: ['channel-sources-list'] })
+      if (
+        d.balance_updated &&
+        d.upstream_balance !== undefined &&
+        d.upstream_balance !== null
+      ) {
+        toast.success(
+          `✅ 余额获取并更新成功！当前实时余额: $${Number(d.upstream_balance).toFixed(2)}`,
+          {
+            description: res.message,
+            duration: 4500,
+          }
+        )
+      } else {
+        toast.warning(res.message || '未获取到实时余额，请检查账号密码或访问令牌')
+      }
+      void queryClient.invalidateQueries({ queryKey: ['channel-sources-list'] })
+      void queryClient.invalidateQueries({
+        queryKey: ['channel-api-addresses'],
+      })
     },
     onError: (err: any) => {
       toast.error(err?.message || '探测上游失败')
@@ -545,7 +604,13 @@ export function QuickSourceDialog({
 
   const updateMutation = useMutation({
     mutationFn: async () => {
-      if (!source) return
+      const targetUrl = (source?.base_url || manualBaseUrl).trim()
+      if (!targetUrl) throw new Error('请输入上游站点 API 地址 (Base URL)')
+      let finalUrl = targetUrl
+      if (!/^https?:\/\//i.test(finalUrl)) {
+        finalUrl = 'https://' + finalUrl
+      }
+
       const defRatioNum =
         defaultCostRatio.trim() !== '' ? parseFloat(defaultCostRatio) : 0
       const scaleNum =
@@ -570,11 +635,13 @@ export function QuickSourceDialog({
       }
 
       await updateChannelSource({
-        base_url: source.base_url,
+        base_url: finalUrl,
         wechat_name: wechatName.trim(),
         dashboard_url: dashboardUrl.trim(),
         upstream_username: upstreamUsername.trim(),
         upstream_password: upstreamPassword.trim(),
+        upstream_user_id: upstreamUserId.trim(),
+        upstream_access_token: upstreamAccessToken.trim(),
         upstream_platform: upstreamPlatform,
         cost_discount_scale: !isNaN(scaleNum) && scaleNum > 0 ? scaleNum : 1,
         upstream_balance:
@@ -592,10 +659,12 @@ export function QuickSourceDialog({
     },
     onSuccess: () => {
       toast.success(
-        t(
-          'Source cost configuration saved',
-          '来源分组成本倍率、登录信息与模型成本单价已保存生效'
-        )
+        source
+          ? t(
+              'Source cost configuration saved',
+              '来源分组成本倍率、登录信息与模型成本单价已保存生效'
+            )
+          : '🎉 成功导入新站点档案！已加入系统监控与自动巡检'
       )
       queryClient.invalidateQueries({ queryKey: ['channel-sources-list'] })
       queryClient.invalidateQueries({ queryKey: ['channels'] })
@@ -610,7 +679,7 @@ export function QuickSourceDialog({
     },
   })
 
-  if (!source) return null
+  if (!source && !open) return null
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -632,13 +701,22 @@ export function QuickSourceDialog({
                 </Button>
               )}
               <DialogTitle className='flex items-center gap-2 text-base font-semibold'>
-                <Globe className='size-4 text-primary' />
-                <span>
-                  {t(
-                    'Configure Source Cost (Groups & Models)',
-                    '配置来源分组成本倍率、控制台登录与模型单价'
-                  )}
-                </span>
+                {source ? (
+                  <>
+                    <Globe className='size-4 text-primary' />
+                    <span>
+                      {t(
+                        'Configure Source Cost (Groups & Models)',
+                        '配置来源分组成本倍率、控制台登录与模型单价'
+                      )}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className='size-4 text-violet-600' />
+                    <span>手动导入 / 新建上游站点档案</span>
+                  </>
+                )}
               </DialogTitle>
             </div>
 
@@ -681,75 +759,113 @@ export function QuickSourceDialog({
           </div>
 
           <DialogDescription className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground pt-1'>
-            <span>{t('Upstream Address', '来源地址')}:</span>
-            <button
-              type='button'
-              onClick={() =>
-                openUpstreamOneClickLogin(source, {
-                  dashboardUrl,
-                  username: upstreamUsername,
-                  password: upstreamPassword,
-                  platform: upstreamPlatform,
-                })
-              }
-              className='group inline-flex items-center gap-1.5 font-mono font-semibold text-foreground bg-muted hover:bg-primary/10 hover:text-primary hover:border-primary/40 px-2 py-0.5 rounded border border-border/60 cursor-pointer transition-colors'
-              title='点击一键登录该上游控制台'
-            >
-              <span>{source.display_base_url}</span>
-              <span className='inline-flex items-center gap-0.5 rounded bg-primary text-primary-foreground px-1.5 py-0 text-[10px] font-sans font-medium'>
-                <LogIn className='size-2.5' />
-                一键登录
-              </span>
-            </button>
-
-            <Badge variant='outline' className='text-[10px] font-mono'>
-              {source.channel_count} 个关联渠道 ({source.enabled_channel_count}{' '}
-              启用)
-            </Badge>
-
-            {source.today_income !== undefined && source.today_income > 0 && (
-              <Badge
-                variant='outline'
-                className='text-[10px] font-mono border-emerald-300 text-emerald-700 bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:bg-emerald-950/40'
-              >
-                今日消耗 ${source.today_income.toFixed(2)}
-              </Badge>
-            )}
-
-            {source.today_estimated_cost !== undefined &&
-              source.today_estimated_cost > 0 && (
-                <Badge
-                  variant='outline'
-                  className='text-[10px] font-mono border-indigo-300 text-indigo-700 bg-indigo-50 dark:border-indigo-800 dark:text-indigo-300 dark:bg-indigo-950/40'
+            {source ? (
+              <>
+                <span>{t('Upstream Address', '来源地址')}:</span>
+                <button
+                  type='button'
+                  onClick={() =>
+                    openUpstreamOneClickLogin(source, {
+                      dashboardUrl,
+                      username: upstreamUsername,
+                      password: upstreamPassword,
+                      platform: upstreamPlatform,
+                    })
+                  }
+                  className='group inline-flex items-center gap-1.5 font-mono font-semibold text-foreground bg-muted hover:bg-primary/10 hover:text-primary hover:border-primary/40 px-2 py-0.5 rounded border border-border/60 cursor-pointer transition-colors'
+                  title='点击一键登录该上游控制台'
                 >
-                  预计成本 ~${source.today_estimated_cost.toFixed(2)}
-                </Badge>
-              )}
+                  <span>{source.display_base_url}</span>
+                  <span className='inline-flex items-center gap-0.5 rounded bg-primary text-primary-foreground px-1.5 py-0 text-[10px] font-sans font-medium'>
+                    <LogIn className='size-2.5' />
+                    一键登录
+                  </span>
+                </button>
 
-            {source.today_gross_profit !== undefined &&
-              source.today_income !== undefined &&
-              source.today_income > 0 &&
-              source.today_estimated_cost !== undefined &&
-              source.today_estimated_cost > 0 && (
-                <Badge
-                  variant='outline'
-                  className={cn(
-                    'text-[10px] font-mono gap-0.5',
-                    source.today_gross_profit >= 0
-                      ? 'border-emerald-300 text-emerald-700 bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:bg-emerald-950/40'
-                      : 'border-rose-300 text-rose-700 bg-rose-50 dark:border-rose-800 dark:text-rose-300 dark:bg-rose-950/40'
+                <Badge variant='outline' className='text-[10px] font-mono'>
+                  {source.channel_count} 个关联渠道 ({source.enabled_channel_count}{' '}
+                  启用)
+                </Badge>
+
+                {source.today_income !== undefined && source.today_income > 0 && (
+                  <Badge
+                    variant='outline'
+                    className='text-[10px] font-mono border-emerald-300 text-emerald-700 bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:bg-emerald-950/40'
+                  >
+                    今日消耗 ${source.today_income.toFixed(2)}
+                  </Badge>
+                )}
+
+                {source.today_estimated_cost !== undefined &&
+                  source.today_estimated_cost > 0 && (
+                    <Badge
+                      variant='outline'
+                      className='text-[10px] font-mono border-indigo-300 text-indigo-700 bg-indigo-50 dark:border-indigo-800 dark:text-indigo-300 dark:bg-indigo-950/40'
+                    >
+                      预计成本 ~${source.today_estimated_cost.toFixed(2)}
+                    </Badge>
                   )}
-                >
-                  <TrendingUp className='size-2.5' />
-                  {source.today_gross_profit >= 0
-                    ? `净毛利 +$${source.today_gross_profit.toFixed(2)} (${source.today_gross_margin ?? 0}%)`
-                    : `倒挂亏损 -$${Math.abs(source.today_gross_profit).toFixed(2)}`}
-                </Badge>
-              )}
+
+                {source.today_gross_profit !== undefined &&
+                  source.today_income !== undefined &&
+                  source.today_income > 0 &&
+                  source.today_estimated_cost !== undefined &&
+                  source.today_estimated_cost > 0 && (
+                    <Badge
+                      variant='outline'
+                      className={cn(
+                        'text-[10px] font-mono gap-0.5',
+                        source.today_gross_profit >= 0
+                          ? 'border-emerald-300 text-emerald-700 bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:bg-emerald-950/40'
+                          : 'border-rose-300 text-rose-700 bg-rose-50 dark:border-rose-800 dark:text-rose-300 dark:bg-rose-950/40'
+                      )}
+                    >
+                      <TrendingUp className='size-2.5' />
+                      {source.today_gross_profit >= 0
+                        ? `净毛利 +$${source.today_gross_profit.toFixed(2)} (${source.today_gross_margin ?? 0}%)`
+                        : `倒挂亏损 -$${Math.abs(source.today_gross_profit).toFixed(2)}`}
+                    </Badge>
+                  )}
+              </>
+            ) : (
+              <span>
+                手动录入上游 API 接口地址与控制台登录凭据，系统将自动加入定时余额巡检、分组倍率同步与一键免密登录。
+              </span>
+            )}
           </DialogDescription>
         </DialogHeader>
 
         <div className='space-y-4 py-1'>
+          {/* 手动导入新站点模式：输入 Base URL */}
+          {!source && (
+            <div className='rounded-xl border border-violet-500/40 bg-violet-500/5 p-3.5 space-y-2 shadow-2xs'>
+              <div className='flex items-center justify-between'>
+                <Label className='text-xs font-semibold flex items-center gap-1.5 text-foreground'>
+                  <Globe className='size-3.5 text-violet-600' />
+                  <span>上游站点 API 地址 (Base URL)</span>
+                  <span className='text-rose-500'>*</span>
+                </Label>
+                <span className='text-[10px] text-muted-foreground'>
+                  例如: https://api.openai-hk.com 或 http://159.195.233.85:8880
+                </span>
+              </div>
+              <Input
+                placeholder='请输入完整的上游 API 接口地址，如 https://api.example.com'
+                value={manualBaseUrl}
+                onChange={(e) => {
+                  const val = e.target.value
+                  setManualBaseUrl(val)
+                  if (!dashboardUrl && val.trim().startsWith('http')) {
+                    try {
+                      const u = new URL(val.trim())
+                      setDashboardUrl(`${u.protocol}//${u.host}`)
+                    } catch (_) {}
+                  }
+                }}
+                className='h-8.5 text-xs font-mono bg-background focus-visible:ring-violet-500/50'
+              />
+            </div>
+          )}
           {/* 1. 供应商微信备注 + 默认兜底倍率 + 充值汇率折算系数 + 控制台一键登录信息 */}
           <div className='rounded-xl border border-border/70 bg-muted/20 p-3 space-y-3'>
             <div className='grid grid-cols-1 gap-3 sm:grid-cols-4'>
@@ -906,7 +1022,7 @@ export function QuickSourceDialog({
                   </button>
                 </div>
                 <Input
-                  placeholder={source.display_base_url}
+                  placeholder={source?.display_base_url || 'https://api.example.com'}
                   value={dashboardUrl}
                   onChange={(e) => setDashboardUrl(e.target.value)}
                   className='h-7.5 text-xs font-mono bg-background'
@@ -978,6 +1094,64 @@ export function QuickSourceDialog({
                 />
               </div>
             </div>
+
+            {/* 第三排：Cloudflare (CF) 站点免验证访问令牌 & 用户 ID */}
+            <div className='grid grid-cols-1 gap-2.5 sm:grid-cols-12 pt-1 border-t border-border/40'>
+              <div className='sm:col-span-3 space-y-1'>
+                <Label className='text-[11px] font-medium flex items-center gap-1 text-muted-foreground'>
+                  <UserCheck className='size-3 text-sky-600' />
+                  <span>用户 ID (New-API-User)</span>
+                </Label>
+                <Input
+                  placeholder='CF站点必填，如 271'
+                  value={upstreamUserId}
+                  onChange={(e) => setUpstreamUserId(e.target.value)}
+                  className='h-7.5 text-xs font-mono bg-background'
+                />
+              </div>
+
+              <div className='sm:col-span-9 space-y-1'>
+                <div className='flex items-center justify-between'>
+                  <Label className='text-[11px] font-medium flex items-center gap-1 text-muted-foreground'>
+                    <KeyRound className='size-3 text-violet-600' />
+                    <span>
+                      系统访问令牌 Access Token (有 CF 验证码站点自动使用令牌直读实时余额)
+                    </span>
+                  </Label>
+                  <div className='flex items-center gap-1.5'>
+                    {upstreamAccessToken && (
+                      <button
+                        type='button'
+                        onClick={() => copyToClipboard(upstreamAccessToken)}
+                        className='text-[10px] text-muted-foreground hover:text-foreground cursor-pointer flex items-center gap-0.5'
+                        title='复制访问令牌'
+                      >
+                        <Copy className='size-2.5' />
+                        <span>复制</span>
+                      </button>
+                    )}
+                    <button
+                      type='button'
+                      onClick={() => setShowAccessToken(!showAccessToken)}
+                      className='text-[10px] text-muted-foreground hover:text-foreground cursor-pointer'
+                    >
+                      {showAccessToken ? (
+                        <EyeOff className='size-3' />
+                      ) : (
+                        <Eye className='size-3' />
+                      )}
+                    </button>
+                  </div>
+                </div>
+                <Input
+                  type={showAccessToken ? 'text' : 'password'}
+                  placeholder='无 CF 站点直接用账号密码获取；有 CF 盾站点填入系统访问令牌 (Access Token / PAT) 即可实时获取余额'
+                  value={upstreamAccessToken}
+                  onChange={(e) => setUpstreamAccessToken(e.target.value)}
+                  className='h-7.5 text-xs font-mono bg-background'
+                />
+              </div>
+            </div>
           </div>
 
           {/* 2. 该地址下的分组成本倍率配置 */}
@@ -1014,18 +1188,18 @@ export function QuickSourceDialog({
                   const family = inferGroupFamily(
                     grp,
                     undefined,
-                    source.group_models?.[grp]
+                    source?.group_models?.[grp]
                   )
-                  const chCount = source.group_channel_counts?.[grp] || 0
-                  const grpQuota = source.group_incomes?.[grp]?.today_quota || 0
+                  const chCount = source?.group_channel_counts?.[grp] || 0
+                  const grpQuota = source?.group_incomes?.[grp]?.today_quota || 0
                   const effectiveQuota =
                     grpQuota > 0
                       ? grpQuota
                       : sourceGroups.length === 1
-                        ? source.today_quota || 0
+                        ? source?.today_quota || 0
                         : 0
                   const effectiveIncome = effectiveQuota / 500000
-                  const custRatio = source.group_customer_ratios?.[grp]
+                  const custRatio = source?.group_customer_ratios?.[grp]
                   const costStr = groupCostRatios[grp] ?? ''
                   const costNum =
                     costStr.trim() !== ''
@@ -1159,7 +1333,7 @@ export function QuickSourceDialog({
           </div>
 
           {/* 3. 下属关联渠道明细与单渠道独立倍率/启停控制 */}
-          {source.channels && source.channels.length > 0 && (
+          {source?.channels && (source.channels.length ?? 0) > 0 && (
             <div className='rounded-xl border border-border/80 bg-card/40 overflow-hidden'>
               <button
                 type='button'
@@ -1169,7 +1343,7 @@ export function QuickSourceDialog({
                 <div className='flex items-center gap-1.5'>
                   <Server className='size-3.5 text-indigo-500' />
                   <span>
-                    下属关联渠道明细 ({source.channels.length} 个渠道，可单独覆盖倍率或一键启停)
+                    下属关联渠道明细 ({source?.channels?.length || 0} 个渠道，可单独覆盖倍率或一键启停)
                   </span>
                 </div>
                 <div className='flex items-center gap-1 text-[11px] text-muted-foreground font-normal'>
@@ -1184,7 +1358,7 @@ export function QuickSourceDialog({
 
               {showChannelsPanel && (
                 <div className='divide-y divide-border/50 border-t border-border/60 max-h-48 overflow-y-auto'>
-                  {source.channels.map((ch) => {
+                  {source?.channels?.map((ch) => {
                     const currentStatus = channelStatuses[ch.id] ?? ch.status
                     const isEnabled = currentStatus === 1
                     const chRatioStr = channelCostRatios[ch.id] ?? ''
@@ -1214,9 +1388,17 @@ export function QuickSourceDialog({
                             {isEnabled ? '🟢 启用' : '⏸️ 停用'}
                           </button>
 
-                          <span className='font-mono font-semibold text-muted-foreground shrink-0'>
+                          <button
+                            type='button'
+                            onClick={() => {
+                              onOpenChange(false)
+                              window.location.href = `/channels?filter=${ch.id}&editId=${ch.id}`
+                            }}
+                            title={`点击跳转并编辑渠道 #${ch.id}`}
+                            className='font-mono font-semibold text-primary hover:underline cursor-pointer shrink-0'
+                          >
                             #{ch.id}
-                          </span>
+                          </button>
                           <span
                             className='truncate font-medium text-foreground'
                             title={ch.name}
@@ -1325,7 +1507,7 @@ export function QuickSourceDialog({
                           value={g}
                           className='text-xs font-mono'
                         >
-                          {g} ({source.group_models?.[g]?.length || 0} 个模型)
+                          {g} ({source?.group_models?.[g]?.length || 0} 个模型)
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -1536,9 +1718,9 @@ export function QuickSourceDialog({
                       : rule.models.slice(0, maxShow)
                     const moreCount = rule.models.length - shownModels.length
                     const matchedGroupsForWildcard =
-                      rule.group === '*' && source.group_models
+                      rule.group === '*' && source?.group_models
                         ? sourceGroups.filter((g) => {
-                            const gModels = source.group_models?.[g] || []
+                            const gModels = source?.group_models?.[g] || []
                             return rule.models.some((m) => gModels.includes(m))
                           })
                         : []
@@ -1771,11 +1953,14 @@ export function QuickSourceDialog({
               size='sm'
               disabled={updateMutation.isPending}
               onClick={() => updateMutation.mutate()}
+              className='gap-1.5'
             >
-              {updateMutation.isPending && (
-                <Loader2 className='size-3.5 mr-1.5 animate-spin' />
+              {updateMutation.isPending ? (
+                <Loader2 className='size-3.5 animate-spin' />
+              ) : (
+                <CheckCheck className='size-3.5' />
               )}
-              {t('Save Source Cost Config', '保存来源成本配置')}
+              <span>{source ? t('Save Source Cost Config', '保存来源成本配置') : '确认导入并保存站点档案'}</span>
             </Button>
           </div>
         </DialogFooter>

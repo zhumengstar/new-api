@@ -54,6 +54,7 @@ export function CopyChannelDialog({
   const { currentRow } = useChannels()
   const queryClient = useQueryClient()
   const [name, setName] = useState('')
+  const [baseUrl, setBaseUrl] = useState('')
   const [contact, setContact] = useState('')
   const [channelRatio, setChannelRatio] = useState<string>('')
   const [targetGroups, setTargetGroups] = useState<string[]>([])
@@ -74,7 +75,10 @@ export function CopyChannelDialog({
 
   useEffect(() => {
     if (open && currentRow) {
-      setName(currentRow.name || '')
+      const initialName = currentRow.name || ''
+      const initialUrl = currentRow.base_url || (initialName.startsWith('http') ? initialName : '')
+      setName(initialName)
+      setBaseUrl(initialUrl)
       setContact(currentRow.contact || '')
       setTargetGroups(splitGroupStr(currentRow.group))
       setChannelRatio(
@@ -142,10 +146,17 @@ export function CopyChannelDialog({
     const parsedRatio =
       channelRatio.trim() !== '' ? Number(channelRatio.trim()) : null
 
+    const effectiveBaseUrl =
+      baseUrl.trim() ||
+      (trimmedName.startsWith('http://') || trimmedName.startsWith('https://')
+        ? trimmedName
+        : undefined)
+
     await handleCopyChannel(
       currentRow.id,
       {
         name: trimmedName,
+        base_url: effectiveBaseUrl,
         contact: contact.trim(),
         reset_balance: resetBalance,
         group: targetGroups.length > 0 ? targetGroups.join(',') : undefined,
@@ -196,9 +207,44 @@ export function CopyChannelDialog({
             id='channel-name'
             placeholder={t('Enter channel name')}
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              const nextName = e.target.value
+              setName(nextName)
+              // 智能联动：如果输入的是以 http 开头的有效地址，且 API 地址为空或之前与名称相同，自动同步 API 地址
+              if (
+                nextName.startsWith('http://') ||
+                nextName.startsWith('https://')
+              ) {
+                if (!baseUrl || baseUrl === name) {
+                  setBaseUrl(nextName)
+                }
+              }
+            }}
             disabled={isCopying}
             autoFocus
+          />
+        </div>
+
+        <div className='space-y-2'>
+          <Label htmlFor='channel-base-url' className='flex items-center gap-1.5'>
+            <span>{t('API Address / Base URL', 'API 地址')}</span>
+            <span className='text-xs font-normal text-muted-foreground'>
+              ({t('同步更新渠道转发接口地址')})
+            </span>
+          </Label>
+          <Input
+            id='channel-base-url'
+            placeholder='https://...'
+            value={baseUrl}
+            onChange={(e) => {
+              const nextUrl = e.target.value
+              setBaseUrl(nextUrl)
+              // 智能联动：如果名称之前与 API 地址一致或为空，自动同步名称
+              if (!name || name === baseUrl) {
+                setName(nextUrl)
+              }
+            }}
+            disabled={isCopying}
           />
         </div>
 

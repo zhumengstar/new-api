@@ -77,16 +77,6 @@ func ClaudeMessagesRequestToOpenAIChat(claudeRequest dto.ClaudeRequest, info con
 		if err := reasoning.ApplyToOpenAIChat(&openAIRequest, reasoningIntent); err != nil {
 			return nil, reasoning.AsClientError(err)
 		}
-		if info != nil {
-			// Keep the outgoing -thinking suffix so a cascaded downstream
-			// new-api can recover reasoning intent from the model name. This
-			// is an emission-side policy, not converter-side suffix parsing.
-			thinkingSuffix := "-thinking"
-			if strings.HasSuffix(info.GetOriginModelName(), thinkingSuffix) &&
-				!strings.HasSuffix(openAIRequest.Model, thinkingSuffix) {
-				openAIRequest.Model = openAIRequest.Model + thinkingSuffix
-			}
-		}
 	}
 	if info != nil && effectiveEffort != "" {
 		info.SetReasoningEffort(string(effectiveEffort))
