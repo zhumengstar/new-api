@@ -35,6 +35,46 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const (
+	tinyPromptProbeMaxTokens    = 10
+	tinyPromptProbeMaxPerMinute = 10
+)
+
+// checkTinyPromptProbeRateLimit blocks high-frequency health-check probes
+// (prompt_tokens <= 10, >10 req/min per non-admin user) before channel selection
+// so probe floods never hit upstream channels.
+func checkTinyPromptProbeRateLimit(c *gin.Context, relayInfo *relaycommon.RelayInfo, promptTokens int) *types.NewAPIError {
+	if relayInfo == nil || relayInfo.UserId <= 0 || promptTokens <= 0 || promptTokens > tinyPromptProbeMaxTokens {
+		return nil
+	}
+	if c.GetInt("role") >= common.RoleAdminUser {
+		return nil
+	}
+	if !common.RedisEnabled || common.RDB == nil {
+		return nil
+	}
+	ctx := c.Request.Context()
+	key := fmt.Sprintf("rateLimit:tinyProbe:%d", relayInfo.UserId)
+	cnt, err := common.RDB.Incr(ctx, key).Result()
+	if err != nil {
+		return nil
+	}
+	if cnt == 1 {
+		common.RDB.Expire(ctx, key, time.Minute)
+	}
+	if cnt > tinyPromptProbeMaxPerMinute {
+		logger.LogWarn(c, fmt.Sprintf("TINY_PROMPT_PROBE_BLOCKED: user=%d model=%s prompt_tokens=%d rpm_1m=%d",
+			relayInfo.UserId, relayInfo.OriginModelName, promptTokens, cnt))
+		return types.NewError(
+			fmt.Errorf("高频探活请求已被拦截（极小输入 %d tokens，当前分钟已达 %d/%d 次）", promptTokens, cnt, tinyPromptProbeMaxPerMinute),
+			types.ErrorCode("rate_limit_exceeded"),
+			types.ErrOptionWithStatusCode(http.StatusTooManyRequests),
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	return nil
+}
+
 func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	var err *types.NewAPIError
 	switch info.RelayMode {
@@ -179,6 +219,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 
 	relayInfo.SetEstimatePromptTokens(tokens)
+
+	if probeErr := checkTinyPromptProbeRateLimit(c, relayInfo, tokens); probeErr != nil {
+		newAPIError = probeErr
+		return
+	}
 
 	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
 	if err != nil {
