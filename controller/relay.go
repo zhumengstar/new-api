@@ -37,7 +37,7 @@ import (
 
 const (
 	tinyPromptProbeMaxTokens    = 10
-	tinyPromptProbeMaxPerMinute = 10
+	tinyPromptProbeMaxPerMinute = 5
 )
 
 // checkTinyPromptProbeRateLimit blocks high-frequency health-check probes
