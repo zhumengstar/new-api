@@ -75,8 +75,9 @@ type Log struct {
 	CompletionTokens  int    `json:"completion_tokens" gorm:"default:0"`
 	UseTime           int    `json:"use_time" gorm:"default:0"`
 	IsStream          bool   `json:"is_stream"`
-	ChannelId         int    `json:"channel" gorm:"index;index:idx_channel_type_created_at,priority:1"`
-	ChannelName       string `json:"channel_name" gorm:"->"`
+	ChannelId         int      `json:"channel" gorm:"index;index:idx_channel_type_created_at,priority:1"`
+	ChannelName       string   `json:"channel_name" gorm:"->"`
+	ChannelRatio      *float64 `json:"channel_ratio,omitempty" gorm:"-"`
 	TokenId           int    `json:"token_id" gorm:"default:0;index"`
 	Group             string `json:"group" gorm:"index"`
 	Ip                string `json:"ip" gorm:"index;default:''"`
@@ -166,6 +167,7 @@ func formatUserLogs(logs []*Log, startIdx int) {
 	for i := range logs {
 		logs[i].ChannelId = 0
 		logs[i].ChannelName = ""
+		logs[i].ChannelRatio = nil
 		logs[i].UpstreamRequestId = ""
 		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityUser)
 	}
@@ -732,34 +734,40 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 
 	if channelIds.Len() > 0 {
 		var channels []struct {
-			Id   int    `gorm:"column:id"`
-			Name string `gorm:"column:name"`
+			Id           int      `gorm:"column:id"`
+			Name         string   `gorm:"column:name"`
+			ChannelRatio *float64 `gorm:"column:channel_ratio"`
 		}
 		if common.MemoryCacheEnabled {
 			// Cache get channel
 			for _, channelId := range channelIds.Items() {
 				if cacheChannel, err := CacheGetChannel(channelId); err == nil {
 					channels = append(channels, struct {
-						Id   int    `gorm:"column:id"`
-						Name string `gorm:"column:name"`
+						Id           int      `gorm:"column:id"`
+						Name         string   `gorm:"column:name"`
+						ChannelRatio *float64 `gorm:"column:channel_ratio"`
 					}{
-						Id:   channelId,
-						Name: cacheChannel.Name,
+						Id:           channelId,
+						Name:         cacheChannel.Name,
+						ChannelRatio: cacheChannel.ChannelRatio,
 					})
 				}
 			}
 		} else {
 			// Bulk query channels from DB
-			if err = DB.Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
+			if err = DB.Table("channels").Select("id, name, channel_ratio").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
 				return logs, total, err
 			}
 		}
 		channelMap := make(map[int]string, len(channels))
+		channelRatioMap := make(map[int]*float64, len(channels))
 		for _, channel := range channels {
 			channelMap[channel.Id] = channel.Name
+			channelRatioMap[channel.Id] = channel.ChannelRatio
 		}
 		for i := range logs {
 			logs[i].ChannelName = channelMap[logs[i].ChannelId]
+			logs[i].ChannelRatio = channelRatioMap[logs[i].ChannelId]
 		}
 	}
 

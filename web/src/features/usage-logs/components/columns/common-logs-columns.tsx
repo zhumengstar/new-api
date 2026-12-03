@@ -338,7 +338,7 @@ export function useCommonLogsColumns(
 ): ColumnDef<UsageLog>[] {
   const { t } = useTranslation()
   const { models: pricingModels } = usePricingData()
-  const { data: upstreamSourcesList, isLoading: isSourcesLoading } = useQuery({
+  const { data: upstreamSourcesList } = useQuery({
     queryKey: ['channel-sources-list', 'brief'],
     queryFn: async () => {
       try {
@@ -433,16 +433,12 @@ export function useCommonLogsColumns(
             log.type === 2
               ? computeOriginalCostResult(log, other, pricingModels)
               : { originalQuota: 0 }
-          const sourcesReady =
-            !isSourcesLoading && channelSourceLookup.byChannelId.size > 0
-          const channelCostInfo = sourcesReady
-            ? resolveLogChannelCost(
-                log,
-                other,
-                costResult.originalQuota,
-                channelSourceLookup
-              )
-            : null
+          const channelCostInfo = resolveLogChannelCost(
+            log,
+            other,
+            costResult.originalQuota,
+            channelSourceLookup
+          )
           const channelInfo = channelSourceLookup.byChannelId.get(log.channel)
           let source = channelInfo?.source
           if (!source && log.channel_name) {
@@ -930,10 +926,8 @@ export function useCommonLogsColumns(
           isAdmin && log.type === 2
             ? computeOriginalCostResult(log, other, pricingModels)
             : { originalQuota: 0, isCalculatedFromModel: false }
-        const sourcesReady =
-          !isSourcesLoading && channelSourceLookup.byChannelId.size > 0
         const channelCostInfo =
-          isAdmin && log.type === 2 && sourcesReady
+          isAdmin && log.type === 2
             ? resolveLogChannelCost(
                 log,
                 other,

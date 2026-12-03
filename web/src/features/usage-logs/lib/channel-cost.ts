@@ -395,7 +395,7 @@ export function resolveLogChannelCost(
     log.channel
   )
 
-  const costRatio = resolveChannelGroupCostRatio(
+  let costRatio = resolveChannelGroupCostRatio(
     log.channel,
     group,
     source,
@@ -403,6 +403,13 @@ export function resolveLogChannelCost(
     matchedRule,
     isSelfHosted
   )
+  if (
+    costRatio == null &&
+    typeof log.channel_ratio === 'number' &&
+    log.channel_ratio >= 0
+  ) {
+    costRatio = log.channel_ratio
+  }
 
   if (isSelfHosted && !matchedRule) {
     const hasExplicitChannelRatio =
