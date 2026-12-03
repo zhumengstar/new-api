@@ -56,9 +56,7 @@ export function ChannelRatioQuickEdit({
   const [costMode, setCostMode] = useState<'ratio' | 'per_call'>(
     isInitialPerCall ? 'per_call' : 'ratio'
   )
-  const [scope, setScope] = useState<'group' | 'channel' | 'source'>(
-    group ? 'group' : 'channel'
-  )
+  const [scope, setScope] = useState<'group' | 'channel' | 'source'>('channel')
 
   const [localRatio, setLocalRatio] = useState<number | null>(currentRatio)
   const [localPerCall, setLocalPerCall] = useState<number | null>(
@@ -88,7 +86,7 @@ export function ChannelRatioQuickEdit({
       setDraftPerCall(
         perCallPrice != null && perCallPrice > 0 ? String(perCallPrice) : ''
       )
-      if (group) setScope('group')
+      setScope('channel')
     }
   }, [currentRatio, perCallPrice, badgeMode, open, group])
 
