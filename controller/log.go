@@ -160,7 +160,8 @@ func GetLogsStat(c *gin.Context) {
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
 	baseURL := strings.TrimSpace(c.Query("base_url"))
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL)
+	requestId := strings.TrimSpace(c.Query("request_id"))
+	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId)
 	if err != nil {
 		common.ApiError(c, err)
 		return

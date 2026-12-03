@@ -162,6 +162,9 @@ export function CommonLogsStats() {
                   if (!logProfitSummary || logProfitSummary.logCount === 0) {
                     return '$0'
                   }
+                  if ((stats?.quota ?? 0) === 0 && (stats?.mpm ?? 0) === 0) {
+                    return '$0'
+                  }
                   // 1. 全局分钟流水金额 (USD)
                   const mpmUSD = (stats?.mpm ?? 0) / 500_000
                   // 2. 样本日志的实际销售利润率 (Profit Margin)

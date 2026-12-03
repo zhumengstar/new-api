@@ -635,7 +635,9 @@ export function resolveLogChannelCost(
 
     if (costRatio != null && costRatio >= 0) {
       const callCostUSD =
-        baseCallPriceUSD > 0 ? baseCallPriceUSD * costRatio : 0
+        baseCallPriceUSD > 0
+          ? Math.round(baseCallPriceUSD * costRatio * 1e6) / 1e6
+          : 0
       const label = `${formatRatioCompact(costRatio)}x`
       return {
         badgeLabel: label,

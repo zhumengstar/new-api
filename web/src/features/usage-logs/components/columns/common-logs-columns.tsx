@@ -461,7 +461,7 @@ export function useCommonLogsColumns(
             <Tooltip>
                 <TooltipTrigger
                   render={
-                    <div className='flex max-w-[190px] flex-col gap-0.5' />
+                    <div className='flex max-w-[220px] flex-col gap-0.5' />
                   }
                 >
                   <div className='relative flex items-center gap-1.5 flex-nowrap'>
@@ -472,7 +472,7 @@ export function useCommonLogsColumns(
                       size='sm'
                       showDot={false}
                       title={`点击编辑渠道 #${log.channel}`}
-                      className='font-mono cursor-pointer hover:underline hover:brightness-95 active:scale-95'
+                      className='font-mono cursor-pointer shrink-0 hover:underline hover:brightness-95 active:scale-95'
                       onClick={(e) => {
                         e.stopPropagation()
                         if (log.channel > 0) {
@@ -828,13 +828,22 @@ export function useCommonLogsColumns(
           return <span className='text-muted-foreground text-xs'>-</span>
         }
 
-        const cacheReadTokens = other?.cache_tokens || 0
+        const upstreamUsage = other?.admin_info?.upstream_usage as
+          | {
+              cache_read_tokens?: number
+              cache_creation_tokens?: number
+            }
+          | undefined
+        const cacheReadTokens =
+          other?.cache_tokens || upstreamUsage?.cache_read_tokens || 0
         const cacheWrite5m = other?.cache_creation_tokens_5m || 0
         const cacheWrite1h = other?.cache_creation_tokens_1h || 0
         const hasSplitCache = cacheWrite5m > 0 || cacheWrite1h > 0
         const cacheWriteTokens = hasSplitCache
           ? cacheWrite5m + cacheWrite1h
-          : other?.cache_creation_tokens || 0
+          : other?.cache_creation_tokens ||
+            upstreamUsage?.cache_creation_tokens ||
+            0
 
         return (
           <div className='flex flex-col gap-0.5'>

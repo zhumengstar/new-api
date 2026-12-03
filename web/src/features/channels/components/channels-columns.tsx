@@ -775,7 +775,7 @@ export function UsedQuotaCell({ channel }: { channel: Channel }) {
       digitsLarge: 2,
       digitsSmall: 4,
       abbreviate: true,
-      showSymbol: layout !== 'card',
+      showSymbol: true,
     })
   )
   const usedDisplay =
@@ -783,8 +783,8 @@ export function UsedQuotaCell({ channel }: { channel: Channel }) {
       ? withSuffix(
           formatQuotaWithCurrency(usedQuota, {
             compact: true,
-            locale,
-            showSymbol: layout !== 'card',
+            locale: 'en-US',
+            showSymbol: true,
           })
         )
       : usedFull
@@ -839,7 +839,7 @@ export function SiteBalanceCell({ channel }: { channel: Channel }) {
     digitsLarge: 2,
     digitsSmall: 4,
     abbreviate: false,
-    showSymbol: layout !== 'card',
+    showSymbol: true,
   } as const
   const remainingFull = hasSiteBalance
     ? withSuffix(formatCurrencyFromUSD(balance, balanceFormatOptions))
@@ -849,8 +849,8 @@ export function SiteBalanceCell({ channel }: { channel: Channel }) {
       ? withSuffix(
           formatCurrencyFromUSD(balance, {
             compact: true,
-            locale,
-            showSymbol: layout !== 'card',
+            locale: 'en-US',
+            showSymbol: true,
           })
         )
       : remainingFull

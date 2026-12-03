@@ -316,7 +316,7 @@ export function ChannelRatioQuickEdit({
   let displayLabel = badgeLabel || '1x'
   if (costMode === 'per_call') {
     if (localPerCall != null) {
-      displayLabel = `$${localPerCall}/次`
+      displayLabel = `$${Number(localPerCall.toFixed(6))}/次`
     } else if (badgeLabel && badgeLabel.includes('/次')) {
       displayLabel = badgeLabel
     }

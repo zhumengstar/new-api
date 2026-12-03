@@ -864,9 +864,9 @@ var (
 	logStatGroup   singleflight.Group
 )
 
-func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, baseURL string) (Stat, error) {
+func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, baseURL string, requestId string) (Stat, error) {
 	val, err, _ := logStatGroup.Do(cacheKey, func() (interface{}, error) {
-		res, queryErr := sumUsedQuotaFromDB(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL)
+		res, queryErr := sumUsedQuotaFromDB(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId)
 		if queryErr != nil {
 			return Stat{}, queryErr
 		}
@@ -904,12 +904,16 @@ func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, end
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, extra ...string) (stat Stat, err error) {
 	var baseURL string
+	var requestId string
 	if len(extra) > 0 {
 		baseURL = strings.TrimSpace(extra[0])
 	}
+	if len(extra) > 1 {
+		requestId = strings.TrimSpace(extra[1])
+	}
 	normStart := normalizeTimestampForCountCache(startTimestamp)
 	normEnd := normalizeTimestampForCountCache(endTimestamp)
-	cacheKey := fmt.Sprintf("%d:%s:%s:%s:%s:%s:%d:%s:%s", logType, normStart, normEnd, modelName, username, tokenName, channel, group, baseURL)
+	cacheKey := fmt.Sprintf("%d:%s:%s:%s:%s:%s:%d:%s:%s:%s", logType, normStart, normEnd, modelName, username, tokenName, channel, group, baseURL, requestId)
 	now := time.Now()
 
 	logStatCacheMu.RLock()
@@ -921,19 +925,23 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 		}
 		if now.Before(item.staleUntil) {
 			go func() {
-				_, _ = refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL)
+				_, _ = refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId)
 			}()
 			return item.stat, nil
 		}
 	}
 
-	return refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL)
+	return refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId)
 }
 
 func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, extra ...string) (stat Stat, err error) {
 	var baseURL string
+	var requestId string
 	if len(extra) > 0 {
 		baseURL = strings.TrimSpace(extra[0])
+	}
+	if len(extra) > 1 {
+		requestId = strings.TrimSpace(extra[1])
 	}
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
@@ -984,11 +992,20 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 		}
 	}
 
-	tx = tx.Where("type = ?", LogTypeConsume)
-	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
-	if logType == LogTypeEmptyResponse {
-		tx = tx.Where("completion_tokens = 0")
-		rpmTpmQuery = rpmTpmQuery.Where("completion_tokens = 0")
+	if requestId != "" {
+		tx = tx.Where("request_id = ?", requestId)
+		rpmTpmQuery = rpmTpmQuery.Where("request_id = ?", requestId)
+	}
+	if logType == LogTypeUnknown || logType == LogTypeConsume || logType == LogTypeEmptyResponse {
+		tx = tx.Where("type = ?", LogTypeConsume)
+		rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
+		if logType == LogTypeEmptyResponse {
+			tx = tx.Where("completion_tokens = 0")
+			rpmTpmQuery = rpmTpmQuery.Where("completion_tokens = 0")
+		}
+	} else {
+		tx = tx.Where("type = ?", logType)
+		rpmTpmQuery = rpmTpmQuery.Where("type = ?", logType)
 	}
 
 	// 只统计最近60秒的rpm、tpm和mpm
