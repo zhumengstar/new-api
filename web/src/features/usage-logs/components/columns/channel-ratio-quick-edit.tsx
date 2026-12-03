@@ -136,6 +136,7 @@ export function ChannelRatioQuickEdit({
           await updateChannelSource({
             base_url: source.base_url,
             default_cost_ratio: nextRatio ?? undefined,
+            channel_cost_ratios: {},
           })
           toast.success(
             nextRatio != null

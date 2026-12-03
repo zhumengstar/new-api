@@ -2042,6 +2042,24 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
+	if _, hasRatio := requestData["channel_ratio"]; hasRatio {
+		cleanKey, _ := normalizeSourceURL(originChannel.GetBaseURL())
+		if cleanKey != "" {
+			sources := model.LoadAllUpstreamSourceProfiles()
+			if prof, ok := sources[cleanKey]; ok {
+				if prof.ChannelCostRatios == nil {
+					prof.ChannelCostRatios = make(map[int]float64)
+				}
+				if channel.ChannelRatio != nil && *channel.ChannelRatio >= 0 {
+					prof.ChannelCostRatios[channel.Id] = *channel.ChannelRatio
+				} else {
+					delete(prof.ChannelCostRatios, channel.Id)
+				}
+				_ = model.SaveUpstreamSourceProfile(cleanKey, prof)
+				model.InvalidateUpstreamSourceProfilesCache()
+			}
+		}
+	}
 	if proxyChanged {
 		service.InvalidateProxyClient(originProxy)
 	}
