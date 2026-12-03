@@ -988,7 +988,14 @@ export function ChannelRatioCell({ channel }: { channel: Channel }) {
   // 尝试获取来源档案列表（利用 queryClient 共享缓存）
   const { data: sourcesData } = useQuery({
     queryKey: ['channel-sources-list'],
-    queryFn: () => getChannelSources(),
+    queryFn: async () => {
+      try {
+        const data = await getChannelSources()
+        return Array.isArray(data) ? data : []
+      } catch {
+        return []
+      }
+    },
     staleTime: 60 * 1000,
   })
 

@@ -53,7 +53,8 @@ export async function getChannelSources(
   }>('/api/channel/sources', {
     params: brief ? { brief: 1 } : undefined,
   })
-  return requireServerSuccess(response.data).data
+  const payload = requireServerSuccess(response.data)
+  return Array.isArray(payload?.data) ? payload.data : []
 }
 
 export async function getChannelSourceDetail(

@@ -313,24 +313,41 @@ func ensureUpstreamSourceExtraColumns() {
 	})
 }
 
+const upstreamSecretEncPrefix = "enc:v1:"
+const maxUpstreamSecretLen = 2048
+
 func decryptOrPlaintext(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || len(trimmed) > maxUpstreamSecretLen*2 {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, upstreamSecretEncPrefix) {
+		if dec, err := common.DecryptSecret(strings.TrimPrefix(trimmed, upstreamSecretEncPrefix)); err == nil {
+			return dec
+		}
+		// 解密失败绝不把密文原样返回，彻底杜绝二次加密指数膨胀
 		return ""
 	}
 	if dec, err := common.DecryptSecret(trimmed); err == nil {
 		return dec
+	}
+	// 兼容旧版未加密明文，但超过长度上限的直接视作损坏密文丢弃
+	if len(trimmed) > maxUpstreamSecretLen {
+		return ""
 	}
 	return trimmed
 }
 
 func encryptOrFallback(plain string) string {
 	trimmed := strings.TrimSpace(plain)
-	if trimmed == "" {
+	if trimmed == "" || len(trimmed) > maxUpstreamSecretLen {
 		return ""
 	}
+	if strings.HasPrefix(trimmed, upstreamSecretEncPrefix) {
+		return trimmed
+	}
 	if enc, err := common.EncryptSecret(trimmed); err == nil {
-		return enc
+		return upstreamSecretEncPrefix + enc
 	}
 	return trimmed
 }
