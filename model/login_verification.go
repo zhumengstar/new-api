@@ -53,6 +53,8 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 		return ErrUserSessionInvalid
 	}
 	cacheDeadline := userSessionCacheDeadline()
+	var evictedSessions []UserSession
+	var evictTimestamp int64
 	_, err := ConsumeAuthFlowWithAction(token, AuthFlowMatch{
 		Purpose: AuthFlowPurposeLoginVerification, UserId: session.UserID,
 	}, func(tx *gorm.DB, flow *AuthFlow) error {
@@ -72,7 +74,32 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 			return err
 		}
 		if activeCount >= int64(common.UserSessionActiveLimit) {
-			return ErrUserSessionLimit
+			excess := int(activeCount) - common.UserSessionActiveLimit + 1
+			if excess > 0 {
+				var oldest []UserSession
+				if err := lockForUpdate(tx).
+					Where("user_id = ? AND status = ? AND expires_at > ?", session.UserID, UserSessionStatusActive, now).
+					Order("last_active_at ASC, created_at ASC, sid ASC").
+					Limit(excess).
+					Find(&oldest).Error; err != nil {
+					return err
+				}
+				if len(oldest) > 0 {
+					evictSIDs := make([]string, 0, len(oldest))
+					for i := range oldest {
+						evictSIDs = append(evictSIDs, oldest[i].SID)
+					}
+					if err := tx.Model(&UserSession{}).Where("sid IN ? AND status = ?", evictSIDs, UserSessionStatusActive).Updates(map[string]any{
+						"status":         UserSessionStatusRevoked,
+						"revoked_at":     now,
+						"revoked_reason": "session_limit_evicted",
+					}).Error; err != nil {
+						return err
+					}
+					evictTimestamp = now
+					evictedSessions = append(evictedSessions, oldest...)
+				}
+			}
 		}
 		if err := tx.Model(&UserSession{}).Where("user_id = ? AND created_at > ?", session.UserID, now-common.UserSessionIssuanceWindowSeconds).Count(&issuanceCount).Error; err != nil {
 			return err
@@ -84,6 +111,14 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 	})
 	if err != nil {
 		return err
+	}
+	for i := range evictedSessions {
+		evictedSessions[i].Status = UserSessionStatusRevoked
+		evictedSessions[i].RevokedAt = evictTimestamp
+		evictedSessions[i].RevokedReason = "session_limit_evicted"
+		if err := writeUserSessionCache(evictedSessions[i].cacheEntry(), time.Time{}); err != nil {
+			common.SysLog("failed to write evicted user session revoke tombstone: " + err.Error())
+		}
 	}
 	return publishCreatedUserSession(session, cacheDeadline)
 }
