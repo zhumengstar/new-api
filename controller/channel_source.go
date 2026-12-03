@@ -323,7 +323,10 @@ func GetChannelSources(c *gin.Context) {
 	customerGroupRatios := ratio_setting.GetGroupRatioCopy()
 	customerModelPrices := ratio_setting.GetModelPriceCopy()
 	savedProfiles := loadUpstreamSourceCostProfiles()
-	incomeDetail := model.GetCachedChannelTodayIncomeDetailFast(3000 * time.Millisecond)
+	var incomeDetail *model.ChannelTodayIncomeDetail
+	if !isBrief {
+		incomeDetail = model.GetCachedChannelTodayIncomeDetailFast(3000 * time.Millisecond)
+	}
 
 	sourceMap := make(map[string]*UpstreamSourceDTO)
 	groupSets := make(map[string]map[string]struct{})
