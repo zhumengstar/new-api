@@ -593,9 +593,99 @@ func LoadAllUpstreamSourceProfiles() map[string]SourceCostProfile {
 	return profiles
 }
 
+func floatPtrEqual(a, b *float64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return math.Abs(*a-*b) < 1e-9
+}
+
+func reuseEncryptedIfUnchanged(oldEnc, newPlain, newEnc string) string {
+	trimmedPlain := strings.TrimSpace(newPlain)
+	if trimmedPlain == "" {
+		return ""
+	}
+	if strings.HasPrefix(oldEnc, upstreamSecretEncPrefix) && decryptOrPlaintext(oldEnc) == trimmedPlain {
+		return oldEnc
+	}
+	return newEnc
+}
+
+func buildUpstreamSourceDiffUpdates(oldRec, newRec UpstreamSource, profile SourceCostProfile) map[string]any {
+	newRec.UpstreamPassword = reuseEncryptedIfUnchanged(oldRec.UpstreamPassword, profile.UpstreamPassword, newRec.UpstreamPassword)
+	newRec.UpstreamAccessToken = reuseEncryptedIfUnchanged(oldRec.UpstreamAccessToken, profile.UpstreamAccessToken, newRec.UpstreamAccessToken)
+	newRec.UpstreamRefreshToken = reuseEncryptedIfUnchanged(oldRec.UpstreamRefreshToken, profile.UpstreamRefreshToken, newRec.UpstreamRefreshToken)
+
+	updates := make(map[string]any)
+	if oldRec.WechatName != newRec.WechatName {
+		updates["wechat_name"] = newRec.WechatName
+	}
+	if oldRec.DashboardURL != newRec.DashboardURL {
+		updates["dashboard_url"] = newRec.DashboardURL
+	}
+	if oldRec.UpstreamUsername != newRec.UpstreamUsername {
+		updates["upstream_username"] = newRec.UpstreamUsername
+	}
+	if oldRec.UpstreamPassword != newRec.UpstreamPassword {
+		updates["upstream_password"] = newRec.UpstreamPassword
+	}
+	if oldRec.UpstreamUserID != newRec.UpstreamUserID {
+		updates["upstream_user_id"] = newRec.UpstreamUserID
+	}
+	if oldRec.UpstreamAccessToken != newRec.UpstreamAccessToken {
+		updates["upstream_access_token"] = newRec.UpstreamAccessToken
+	}
+	if oldRec.UpstreamRefreshToken != newRec.UpstreamRefreshToken {
+		updates["upstream_refresh_token"] = newRec.UpstreamRefreshToken
+	}
+	if oldRec.UpstreamPlatform != newRec.UpstreamPlatform {
+		updates["upstream_platform"] = newRec.UpstreamPlatform
+	}
+	if math.Abs(oldRec.CostDiscountScale-newRec.CostDiscountScale) > 1e-9 {
+		updates["cost_discount_scale"] = newRec.CostDiscountScale
+	}
+	if !floatPtrEqual(oldRec.UpstreamBalance, newRec.UpstreamBalance) {
+		updates["upstream_balance"] = newRec.UpstreamBalance
+	}
+	if !floatPtrEqual(oldRec.UpstreamUsedQuota, newRec.UpstreamUsedQuota) {
+		updates["upstream_used_quota"] = newRec.UpstreamUsedQuota
+	}
+	if oldRec.UpstreamUpdatedAt != newRec.UpstreamUpdatedAt {
+		updates["upstream_updated_at"] = newRec.UpstreamUpdatedAt
+	}
+	if math.Abs(oldRec.DefaultCostRatio-newRec.DefaultCostRatio) > 1e-9 {
+		updates["default_cost_ratio"] = newRec.DefaultCostRatio
+	}
+	if oldRec.CostTier != newRec.CostTier {
+		updates["cost_tier"] = newRec.CostTier
+	}
+	if oldRec.GroupCostRatiosJSON != newRec.GroupCostRatiosJSON {
+		updates["group_cost_ratios"] = newRec.GroupCostRatiosJSON
+	}
+	if oldRec.ChannelCostRatiosJSON != newRec.ChannelCostRatiosJSON {
+		updates["channel_cost_ratios"] = newRec.ChannelCostRatiosJSON
+	}
+	if oldRec.ModelCostRulesJSON != newRec.ModelCostRulesJSON {
+		updates["model_cost_rules"] = newRec.ModelCostRulesJSON
+	}
+	if oldRec.ModelPricesJSON != newRec.ModelPricesJSON {
+		updates["model_prices"] = newRec.ModelPricesJSON
+	}
+	if oldRec.UpstreamGroupsJSON != newRec.UpstreamGroupsJSON {
+		updates["upstream_groups"] = newRec.UpstreamGroupsJSON
+	}
+	if oldRec.RatioChangeAlertsJSON != newRec.RatioChangeAlertsJSON {
+		updates["ratio_change_alerts"] = newRec.RatioChangeAlertsJSON
+	}
+	return updates
+}
+
 func SaveUpstreamSourceProfile(cleanKey string, profile SourceCostProfile) error {
-	InvalidateUpstreamSourceProfilesCache()
 	if DB == nil {
+		InvalidateUpstreamSourceProfilesCache()
 		return nil
 	}
 	ensureUpstreamSourceExtraColumns()
@@ -603,6 +693,18 @@ func SaveUpstreamSourceProfile(cleanKey string, profile SourceCostProfile) error
 	if rec.BaseURL == "" {
 		return nil
 	}
+	var existing UpstreamSource
+	err := DB.Where("base_url = ?", rec.BaseURL).First(&existing).Error
+	if err == nil {
+		updates := buildUpstreamSourceDiffUpdates(existing, rec, profile)
+		if len(updates) == 0 {
+			return nil
+		}
+		updates["updated_at"] = time.Now().Unix()
+		InvalidateUpstreamSourceProfilesCache()
+		return DB.Model(&UpstreamSource{}).Where("base_url = ?", rec.BaseURL).Updates(updates).Error
+	}
+	InvalidateUpstreamSourceProfilesCache()
 	return DB.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "base_url"}},
 		DoUpdates: clause.AssignmentColumns(upstreamSourceUpsertColumns),
@@ -610,25 +712,53 @@ func SaveUpstreamSourceProfile(cleanKey string, profile SourceCostProfile) error
 }
 
 func SaveAllUpstreamSourceProfiles(profiles map[string]SourceCostProfile) error {
-	InvalidateUpstreamSourceProfilesCache()
 	if DB == nil || len(profiles) == 0 {
+		InvalidateUpstreamSourceProfilesCache()
 		return nil
 	}
 	ensureUpstreamSourceExtraColumns()
-	records := make([]UpstreamSource, 0, len(profiles))
+	var existingRows []UpstreamSource
+	_ = DB.Find(&existingRows).Error
+	existingMap := make(map[string]UpstreamSource, len(existingRows))
+	for _, r := range existingRows {
+		existingMap[r.BaseURL] = r
+	}
+
+	toInsert := make([]UpstreamSource, 0)
+	dirtyCount := 0
+	nowTs := time.Now().Unix()
 	for k, p := range profiles {
 		rec := UpstreamSourceFromProfile(k, p)
-		if rec.BaseURL != "" {
-			records = append(records, rec)
+		if rec.BaseURL == "" {
+			continue
+		}
+		if oldRec, exists := existingMap[rec.BaseURL]; exists {
+			updates := buildUpstreamSourceDiffUpdates(oldRec, rec, p)
+			if len(updates) == 0 {
+				continue
+			}
+			updates["updated_at"] = nowTs
+			if err := DB.Model(&UpstreamSource{}).Where("base_url = ?", rec.BaseURL).Updates(updates).Error; err != nil {
+				return err
+			}
+			dirtyCount++
+		} else {
+			toInsert = append(toInsert, rec)
 		}
 	}
-	if len(records) == 0 {
-		return nil
+	if len(toInsert) > 0 {
+		if err := DB.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "base_url"}},
+			DoUpdates: clause.AssignmentColumns(upstreamSourceUpsertColumns),
+		}).CreateInBatches(&toInsert, 50).Error; err != nil {
+			return err
+		}
+		dirtyCount += len(toInsert)
 	}
-	return DB.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "base_url"}},
-		DoUpdates: clause.AssignmentColumns(upstreamSourceUpsertColumns),
-	}).CreateInBatches(&records, 50).Error
+	if dirtyCount > 0 {
+		InvalidateUpstreamSourceProfilesCache()
+	}
+	return nil
 }
 
 func DeleteUpstreamSourceProfiles(cleanKeys []string) error {
