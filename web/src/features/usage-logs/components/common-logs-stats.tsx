@@ -162,7 +162,7 @@ export function CommonLogsStats() {
                   if (!logProfitSummary || logProfitSummary.logCount === 0) {
                     return '$0'
                   }
-                  if ((stats?.quota ?? 0) === 0 && (stats?.mpm ?? 0) === 0) {
+                  if ((stats?.mpm ?? 0) === 0) {
                     return '$0'
                   }
                   // 1. 全局分钟流水金额 (USD)

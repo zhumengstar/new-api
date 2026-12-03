@@ -231,9 +231,11 @@ export function CostComparisonDialog({
   // 3. 提取并计算【上游渠道外采成本】各个维度
   const isSelf = channelCostInfo?.mode === 'self'
   const isCustomerPerCall =
-    (typeof other?.model_price === 'number' && other.model_price > 0) ||
-    matchedPricing?.quota_type === 1 ||
-    group.includes('按次')
+    other?.billing_unit === 'token'
+      ? false
+      : (typeof other?.model_price === 'number' && other.model_price > 0) ||
+        matchedPricing?.quota_type === 1 ||
+        group.includes('按次')
   const isUpstreamPerCall =
     channelCostInfo?.mode === 'per_call' ||
     Boolean(channelCostInfo?.perCallUnitCostUSD && channelCostInfo.perCallUnitCostUSD > 0) ||

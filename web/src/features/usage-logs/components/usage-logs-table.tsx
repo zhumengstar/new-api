@@ -222,7 +222,13 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
 
   // 实时根据当前日志计算收入、成本与利润（自建渠道不计外采成本）
   useEffect(() => {
-    if (!isAdmin || logCategory !== 'common' || !logs || logs.length === 0) {
+    if (
+      !isAdmin ||
+      logCategory !== 'common' ||
+      !logs ||
+      logs.length === 0 ||
+      channelSourceLookup.byChannelId.size === 0
+    ) {
       setLogProfitSummary(null)
       return
     }

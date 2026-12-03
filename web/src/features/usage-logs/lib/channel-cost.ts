@@ -424,7 +424,9 @@ export function resolveLogChannelCost(
   }
 
   const isLogPerCall =
-    isPerCallBilling(other?.model_price) || group.includes('按次')
+    other?.billing_unit === 'token'
+      ? false
+      : isPerCallBilling(other?.model_price) || group.includes('按次')
 
   // Case 1: Explicit per-call model rule in source.model_cost_rules
   if (

@@ -543,7 +543,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 				cleanExtra = append(cleanExtra, ec)
 			}
 		}
-		cleanExtra = append(cleanExtra, "客户端主动断开连接，按已消耗Token结算")
+		if relayInfo != nil && relayInfo.PriceData.UsePrice {
+			cleanExtra = append(cleanExtra, "客户端主动断开连接，按次固定结算")
+		} else {
+			cleanExtra = append(cleanExtra, "客户端主动断开连接，按已消耗Token结算")
+		}
 		extraContent = cleanExtra
 		common.SetContextKey(ctx, constant.ContextKeyAdminRejectReason, "client_canceled")
 	}
