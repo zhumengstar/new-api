@@ -717,6 +717,65 @@ func RevokeAllUserSessions(userID int, reason string) (int64, error) {
 	return revokeUserSessions(userID, "", reason)
 }
 
+// EvictOldestActiveUserSessions revokes the oldest active sessions for a user
+// when activeCount >= maxActive, leaving at most maxActive - 1 active sessions
+// so a new session can be issued without exceeding maxActive.
+func EvictOldestActiveUserSessions(userID int, maxActive int, now int64) error {
+	if userID <= 0 || maxActive <= 0 {
+		return ErrUserSessionInvalid
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	var evicted []UserSession
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var activeCount int64
+		if err := tx.Model(&UserSession{}).Where("user_id = ? AND status = ? AND expires_at > ?", userID, UserSessionStatusActive, now).Count(&activeCount).Error; err != nil {
+			return err
+		}
+		excess := int(activeCount) - maxActive + 1
+		if excess <= 0 {
+			return nil
+		}
+		var oldest []UserSession
+		if err := lockForUpdate(tx).
+			Where("user_id = ? AND status = ? AND expires_at > ?", userID, UserSessionStatusActive, now).
+			Order("last_active_at ASC, created_at ASC, sid ASC").
+			Limit(excess).
+			Find(&oldest).Error; err != nil {
+			return err
+		}
+		if len(oldest) == 0 {
+			return nil
+		}
+		evictSIDs := make([]string, 0, len(oldest))
+		for i := range oldest {
+			evictSIDs = append(evictSIDs, oldest[i].SID)
+		}
+		if err := tx.Model(&UserSession{}).Where("sid IN ? AND status = ?", evictSIDs, UserSessionStatusActive).Updates(map[string]any{
+			"status":         UserSessionStatusRevoked,
+			"revoked_at":     now,
+			"revoked_reason": "session_limit_evicted",
+		}).Error; err != nil {
+			return err
+		}
+		evicted = oldest
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for i := range evicted {
+		evicted[i].Status = UserSessionStatusRevoked
+		evicted[i].RevokedAt = now
+		evicted[i].RevokedReason = "session_limit_evicted"
+		if err := writeUserSessionCache(evicted[i].cacheEntry(), time.Time{}); err != nil {
+			common.SysLog("failed to write evicted user session revoke tombstone: " + err.Error())
+		}
+	}
+	return nil
+}
+
 func revokeUserSessions(userID int, excludedSID, reason string) (int64, error) {
 	if userID <= 0 {
 		return 0, ErrUserSessionInvalid
