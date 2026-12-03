@@ -253,7 +253,15 @@ func IsCCAntiGravityGroup(relayInfo *relaycommon.RelayInfo) bool {
 	if relayInfo.ChannelMeta != nil && relayInfo.ChannelOtherSettings.StripClaudeResponseCache {
 		return true
 	}
-	return isAntiGravityGroupName(relayInfo.UsingGroup) || isAntiGravityGroupName(relayInfo.UserGroup)
+	// 严格以本次请求实际使用的分组 UsingGroup 为准，避免用户拥有多分组权限（如 "default,cc opus4.6按量,Gemini组"）时误伤 Gemini组 等正常缓存分组
+	if strings.TrimSpace(relayInfo.UsingGroup) != "" {
+		return isAntiGravityGroupName(relayInfo.UsingGroup)
+	}
+	// 若 UsingGroup 为空且 UserGroup 为逗号分隔多分组串，不误判
+	if strings.Contains(relayInfo.UserGroup, ",") {
+		return false
+	}
+	return isAntiGravityGroupName(relayInfo.UserGroup)
 }
 
 func isCCAntiGravityGroup(relayInfo *relaycommon.RelayInfo) bool {
