@@ -167,20 +167,24 @@ export function CommonLogsStats() {
                   }
                   // 1. 全局分钟流水金额 (USD)
                   const mpmUSD = (stats?.mpm ?? 0) / 500_000
-                  // 2. 样本日志的实际销售利润率 (Profit Margin)
-                  const marginRatio =
-                    logProfitSummary.totalIncomeUSD > 0
-                      ? logProfitSummary.totalProfitUSD / logProfitSummary.totalIncomeUSD
+                  // 2. 优先使用最近 60 秒日志的实际利润率，避免被同页更早时段的日志稀释
+                  const hasRecentMinute =
+                    logProfitSummary.recentMinuteCount > 0 &&
+                    logProfitSummary.recentMinuteIncomeUSD > 0
+                  const marginRatio = hasRecentMinute
+                    ? logProfitSummary.recentMinuteProfitUSD /
+                      logProfitSummary.recentMinuteIncomeUSD
+                    : logProfitSummary.totalIncomeUSD > 0
+                      ? logProfitSummary.totalProfitUSD /
+                        logProfitSummary.totalIncomeUSD
                       : 0
 
-                  // 3. 按照前面统计的分钟请求统一口径计算 PPM
-                  // 若有分钟级流水 mpmUSD，则 PPM = mpmUSD * marginRatio，确保 PPM / MPM 严格等于利润率百分比
+                  // 3. 若当前页已覆盖最近 60 秒全部请求，直接使用精确累计净利润；否则按 60 秒利润率折算
                   const ppmUSD =
-                    mpmUSD > 0
-                      ? mpmUSD * marginRatio
-                      : (typeof logProfitSummary.logPpmUSD === 'number'
-                          ? logProfitSummary.logPpmUSD
-                          : logProfitSummary.totalProfitUSD)
+                    hasRecentMinute &&
+                    (stats?.rpm ?? 0) <= logProfitSummary.recentMinuteCount
+                      ? logProfitSummary.recentMinuteProfitUSD
+                      : mpmUSD * marginRatio
 
                   const ppmQuota = Math.round(ppmUSD * 500_000)
                   const marginPercent = marginRatio * 100
@@ -209,13 +213,25 @@ export function CommonLogsStats() {
             logProfitSummary && logProfitSummary.logCount > 0
               ? (() => {
                   const mpmUSD = (stats?.mpm ?? 0) / 500_000
-                  const marginRatio =
-                    logProfitSummary.totalIncomeUSD > 0
-                      ? logProfitSummary.totalProfitUSD / logProfitSummary.totalIncomeUSD
+                  const hasRecentMinute =
+                    logProfitSummary.recentMinuteCount > 0 &&
+                    logProfitSummary.recentMinuteIncomeUSD > 0
+                  const marginRatio = hasRecentMinute
+                    ? logProfitSummary.recentMinuteProfitUSD /
+                      logProfitSummary.recentMinuteIncomeUSD
+                    : logProfitSummary.totalIncomeUSD > 0
+                      ? logProfitSummary.totalProfitUSD /
+                        logProfitSummary.totalIncomeUSD
                       : 0
-                  const ppmUSD = mpmUSD > 0 ? mpmUSD * marginRatio : logProfitSummary.totalProfitUSD
+                  const ppmUSD =
+                    mpmUSD === 0
+                      ? 0
+                      : hasRecentMinute &&
+                          (stats?.rpm ?? 0) <= logProfitSummary.recentMinuteCount
+                        ? logProfitSummary.recentMinuteProfitUSD
+                        : mpmUSD * marginRatio
                   const marginPercent = marginRatio * 100
-                  return `【分钟请求利润统计 (PPM/MPM 统一口径)】\n全网每分钟流水 (MPM): $${mpmUSD.toFixed(4)}\n全网每分钟净利 (PPM): $${ppmUSD.toFixed(4)}\n全网净利润率 (PPM/MPM): ${marginPercent >= 0 ? '+' : ''}${marginPercent.toFixed(1)}%\n────────────────────\n参考当前列表样本: ${logProfitSummary.logCount} 笔\n样本客户实付: $${logProfitSummary.totalIncomeUSD.toFixed(4)}\n样本渠道外采: $${logProfitSummary.externalCostUSD.toFixed(4)}\n样本实际净利: $${logProfitSummary.totalProfitUSD.toFixed(4)}`
+                  return `【分钟请求利润统计 (PPM/MPM 统一口径)】\n全网每分钟流水 (MPM): $${mpmUSD.toFixed(4)}\n全网每分钟净利 (PPM): $${ppmUSD.toFixed(4)}\n当前分钟利润率: ${marginPercent >= 0 ? '+' : ''}${marginPercent.toFixed(1)}%\n────────────────────\n近60秒样本 (${logProfitSummary.recentMinuteCount} 笔): 流水 $${logProfitSummary.recentMinuteIncomeUSD.toFixed(4)} / 净利 $${logProfitSummary.recentMinuteProfitUSD.toFixed(4)}\n当前页样本 (${logProfitSummary.logCount} 笔): 实付 $${logProfitSummary.totalIncomeUSD.toFixed(4)} / 外采 $${logProfitSummary.externalCostUSD.toFixed(4)} / 净利 $${logProfitSummary.totalProfitUSD.toFixed(4)}`
                 })()
               : '最近一分钟利润 (PPM · 根据分钟请求与日志按量成本倍率/单价重新核算)'
           }

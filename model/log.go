@@ -872,8 +872,8 @@ func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, end
 		}
 
 		now := time.Now()
-		ttl := 3 * time.Second
-		staleTTL := 30 * time.Second
+		ttl := 2 * time.Second
+		staleTTL := 5 * time.Second
 		if endTimestamp > 0 && endTimestamp < now.Unix()-60 {
 			ttl = 30 * time.Second
 			staleTTL = 120 * time.Second
