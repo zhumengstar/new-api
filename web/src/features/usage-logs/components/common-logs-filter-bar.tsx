@@ -884,7 +884,7 @@ export function CommonLogsFilterBar<TData>(
         labelNode: (
           <div
             className={cn(
-              'flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1 transition-colors',
+              'flex w-full items-center justify-between gap-1.5 rounded-md border px-1.5 py-0.5 transition-colors',
               isCriticalBalance
                 ? 'border-rose-500/35 bg-rose-500/[0.06]'
                 : style.rowBg
@@ -897,42 +897,25 @@ export function CommonLogsFilterBar<TData>(
                   : item.base_url
               }
               className={cn(
-                'inline-flex min-w-[330px] flex-1 shrink-0 items-center justify-between gap-1.5 rounded-md border px-2 py-0.5 font-mono text-xs font-semibold whitespace-nowrap shadow-2xs',
+                'inline-flex min-w-[260px] flex-1 shrink-0 items-center justify-between gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold whitespace-nowrap shadow-2xs',
                 style.badgeBg
               )}
             >
-              <span className='inline-flex items-center gap-1.5 min-w-0'>
+              <span className='inline-flex items-center gap-1 min-w-0'>
                 <span
                   className={cn('size-1.5 shrink-0 rounded-full', style.dot)}
                 />
                 <span className='whitespace-nowrap'>{item.base_url}</span>
               </span>
-              <span
-                role='button'
-                tabIndex={-1}
-                title={
-                  src?.upstream_username
-                    ? `🚀 一键免密登录该站点 (${src.upstream_username})`
-                    : `🌐 打开该站点控制台`
-                }
-                onMouseDown={(e) => {
-                  e.stopPropagation()
-                  e.preventDefault()
-                }}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  e.preventDefault()
-                  openUpstreamOneClickLogin(src, { rawBaseUrl: item.base_url })
-                }}
-                className='inline-flex items-center justify-center rounded p-0.5 opacity-70 hover:opacity-100 hover:bg-background/60 cursor-pointer shrink-0 transition-opacity'
-              >
-                <LogIn className='size-3' />
-              </span>
-              {src && (
+              <span className='inline-flex items-center shrink-0'>
                 <span
                   role='button'
                   tabIndex={-1}
-                  title='⚙️ 查看/配置该站点的分组倍率与模型成本'
+                  title={
+                    src?.upstream_username
+                      ? `🚀 一键免密登录该站点 (${src.upstream_username})`
+                      : `🌐 打开该站点控制台`
+                  }
                   onMouseDown={(e) => {
                     e.stopPropagation()
                     e.preventDefault()
@@ -940,20 +923,39 @@ export function CommonLogsFilterBar<TData>(
                   onClick={(e) => {
                     e.stopPropagation()
                     e.preventDefault()
-                    setEditingSource(src)
-                    setSourceDialogOpen(true)
+                    openUpstreamOneClickLogin(src, { rawBaseUrl: item.base_url })
                   }}
-                  className='inline-flex items-center justify-center rounded p-0.5 opacity-70 hover:opacity-100 hover:bg-background/60 cursor-pointer shrink-0 transition-opacity ml-0.5'
+                  className='inline-flex items-center justify-center rounded p-0.5 opacity-70 hover:opacity-100 hover:bg-background/60 cursor-pointer shrink-0 transition-opacity'
                 >
-                  <SlidersHorizontal className='size-3' />
+                  <LogIn className='size-3' />
                 </span>
-              )}
+                {src && (
+                  <span
+                    role='button'
+                    tabIndex={-1}
+                    title='⚙️ 查看/配置该站点的分组倍率与模型成本'
+                    onMouseDown={(e) => {
+                      e.stopPropagation()
+                      e.preventDefault()
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      e.preventDefault()
+                      setEditingSource(src)
+                      setSourceDialogOpen(true)
+                    }}
+                    className='inline-flex items-center justify-center rounded p-0.5 opacity-70 hover:opacity-100 hover:bg-background/60 cursor-pointer shrink-0 transition-opacity'
+                  >
+                    <SlidersHorizontal className='size-3' />
+                  </span>
+                )}
+              </span>
             </span>
 
-            <div className='flex shrink-0 items-center gap-1.5'>
+            <div className='flex shrink-0 items-center gap-1'>
               <span
                 className={cn(
-                  'inline-flex w-[118px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap',
+                  'inline-flex w-[102px] shrink-0 items-center justify-between gap-1 rounded border px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums whitespace-nowrap',
                   todayQuota > 0
                     ? 'border-emerald-500/25 bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300'
                     : 'border-border/60 bg-background/70 text-muted-foreground'
@@ -996,7 +998,7 @@ export function CommonLogsFilterBar<TData>(
                         : '尚未探测上游账户余额（可在右侧面板点击“探测”获取）'
                 }
                 className={cn(
-                  'inline-flex w-[118px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap cursor-pointer hover:ring-1 hover:ring-primary/40 transition-all',
+                  'inline-flex w-[88px] shrink-0 items-center justify-between gap-1 rounded border px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums whitespace-nowrap cursor-pointer hover:ring-1 hover:ring-primary/40 transition-all',
                   balance === null
                     ? isInternalPool || isOfficialDirect
                       ? 'border-emerald-500/25 bg-emerald-500/10 font-medium text-emerald-700 dark:text-emerald-300'
@@ -1019,7 +1021,7 @@ export function CommonLogsFilterBar<TData>(
 
               <span
                 className={cn(
-                  'inline-flex w-[126px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums whitespace-nowrap',
+                  'inline-flex w-[112px] shrink-0 items-center justify-between gap-1 rounded border px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums whitespace-nowrap',
                   totalQuota > 0
                     ? 'border-indigo-500/25 bg-indigo-500/12 font-semibold text-indigo-700 dark:text-indigo-300'
                     : 'border-border/60 bg-background/70 text-muted-foreground'
@@ -1099,8 +1101,8 @@ export function CommonLogsFilterBar<TData>(
         value: '',
         label: t('All API Addresses', '全部 API 地址'),
         labelNode: (
-          <div className='flex w-full items-center justify-between gap-2 rounded-md border border-primary/20 bg-primary/[0.05] px-2 py-1'>
-            <div className='inline-flex min-w-[330px] flex-1 shrink-0 items-center justify-between gap-1 px-1'>
+          <div className='flex w-full items-center justify-between gap-1.5 rounded-md border border-primary/20 bg-primary/[0.05] px-1.5 py-0.5'>
+            <div className='inline-flex min-w-[260px] flex-1 shrink-0 items-center justify-between gap-1 px-0.5'>
               <span className='text-xs font-semibold text-foreground'>
                 {t('All API Addresses', '全部 API 地址')}
               </span>
@@ -1133,10 +1135,10 @@ export function CommonLogsFilterBar<TData>(
                 </span>
               </div>
             </div>
-            <div className='flex shrink-0 items-center gap-1.5'>
-              {renderSortBtn('today', '当天', 'w-[108px]')}
-              {renderSortBtn('balance', '余额', 'w-[108px]')}
-              {renderSortBtn('total', '总计', 'w-[116px]')}
+            <div className='flex shrink-0 items-center gap-1'>
+              {renderSortBtn('today', '当天', 'w-[102px]')}
+              {renderSortBtn('balance', '余额', 'w-[88px]')}
+              {renderSortBtn('total', '总计', 'w-[112px]')}
               <span
                 role='button'
                 tabIndex={-1}
