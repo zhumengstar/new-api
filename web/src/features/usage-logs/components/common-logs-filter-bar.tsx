@@ -743,7 +743,7 @@ export function CommonLogsFilterBar<TData>(
 
   const [apiAddrSortField, setApiAddrSortField] = useState<
     'today' | 'balance' | 'total'
-  >('balance')
+  >('today')
   const [apiAddrSortOrder, setApiAddrSortOrder] = useState<'desc' | 'asc'>(
     'desc'
   )
@@ -897,15 +897,15 @@ export function CommonLogsFilterBar<TData>(
                   : item.base_url
               }
               className={cn(
-                'inline-flex w-[205px] shrink-0 items-center justify-between gap-1 rounded-md border px-2 py-0.5 font-mono text-xs font-semibold whitespace-nowrap shadow-2xs',
+                'inline-flex min-w-[330px] flex-1 shrink-0 items-center justify-between gap-1.5 rounded-md border px-2 py-0.5 font-mono text-xs font-semibold whitespace-nowrap shadow-2xs',
                 style.badgeBg
               )}
             >
-              <span className='inline-flex items-center gap-1.5 min-w-0 flex-1'>
+              <span className='inline-flex items-center gap-1.5 min-w-0'>
                 <span
                   className={cn('size-1.5 shrink-0 rounded-full', style.dot)}
                 />
-                <span className='truncate'>{item.base_url}</span>
+                <span className='whitespace-nowrap'>{item.base_url}</span>
               </span>
               <span
                 role='button'
@@ -1100,7 +1100,7 @@ export function CommonLogsFilterBar<TData>(
         label: t('All API Addresses', '全部 API 地址'),
         labelNode: (
           <div className='flex w-full items-center justify-between gap-2 rounded-md border border-primary/20 bg-primary/[0.05] px-2 py-1'>
-            <div className='inline-flex w-[205px] shrink-0 items-center justify-between gap-1 px-1'>
+            <div className='inline-flex min-w-[330px] flex-1 shrink-0 items-center justify-between gap-1 px-1'>
               <span className='text-xs font-semibold text-foreground'>
                 {t('All API Addresses', '全部 API 地址')}
               </span>
