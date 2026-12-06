@@ -31,8 +31,10 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 		SystemInstructionsCamel *GeminiChatContent          `json:"systemInstructions,omitempty"`
 		GenerationConfigSnake   *GeminiChatGenerationConfig `json:"generation_config,omitempty"`
 		SafetySettingsSnake     []GeminiChatSafetySettings  `json:"safety_settings,omitempty"`
-		ToolConfigSnake         *ToolConfig                 `json:"tool_config,omitempty"`
-		CachedContentSnake      string                      `json:"cached_content,omitempty"`
+		ToolConfigSnake             *ToolConfig                 `json:"tool_config,omitempty"`
+		CachedContentSnake          string                      `json:"cached_content,omitempty"`
+		GenerateContentRequest      *GeminiChatRequest          `json:"generateContentRequest,omitempty"`
+		GenerateContentRequestSnake *GeminiChatRequest          `json:"generate_content_request,omitempty"`
 	}
 
 	if err := kitutil.Unmarshal(data, &aux); err != nil {
@@ -59,6 +61,31 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	}
 	if aux.CachedContentSnake != "" && r.CachedContent == "" {
 		r.CachedContent = aux.CachedContentSnake
+	}
+
+	nested := aux.GenerateContentRequest
+	if nested == nil {
+		nested = aux.GenerateContentRequestSnake
+	}
+	if nested != nil && len(r.Contents) == 0 && len(r.Requests) == 0 {
+		r.Contents = nested.Contents
+		r.Requests = nested.Requests
+		if r.SystemInstructions == nil && nested.SystemInstructions != nil {
+			r.SystemInstructions = nested.SystemInstructions
+		}
+		if len(r.Tools) == 0 && len(nested.Tools) > 0 {
+			r.Tools = nested.Tools
+		}
+		if r.ToolConfig == nil && nested.ToolConfig != nil {
+			r.ToolConfig = nested.ToolConfig
+		}
+		if len(r.SafetySettings) == 0 && len(nested.SafetySettings) > 0 {
+			r.SafetySettings = nested.SafetySettings
+		}
+		if r.CachedContent == "" && nested.CachedContent != "" {
+			r.CachedContent = nested.CachedContent
+		}
+		r.GenerationConfig.MergeFrom(nested.GenerationConfig)
 	}
 
 	return nil
