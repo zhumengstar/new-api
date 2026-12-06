@@ -268,11 +268,11 @@ export function ApiAddressHoverPanel({
     <div className='p-3 space-y-2.5 text-xs select-text'>
       {/* 1. 顶部地址信息（点击域名一键登录）与完整配置按钮 */}
       <div className='space-y-1.5 border-b border-border/60 pb-2.5'>
-        <div className='flex items-center justify-between gap-2'>
-          <div className='flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden'>
+        <div className='flex items-center justify-between gap-2 pr-7'>
+          <div className='flex items-center gap-1.5 min-w-0 flex-1'>
             <Globe className='size-3.5 text-primary shrink-0' />
             <span
-              className='font-mono font-semibold text-foreground hover:text-primary transition-colors truncate select-text cursor-pointer'
+              className='font-mono text-[12px] font-semibold text-foreground hover:text-primary transition-colors break-all select-text cursor-pointer'
               title={`点击复制地址: ${source.display_base_url}`}
               onClick={() => copyToClipboard(source.display_base_url)}
             >
@@ -290,8 +290,9 @@ export function ApiAddressHoverPanel({
               <Copy className='size-3' />
             </button>
           </div>
+        </div>
 
-          <div className='flex items-center gap-1 shrink-0'>
+        <div className='flex flex-wrap items-center gap-1.5'>
             <Button
               type='button'
               size='sm'
@@ -379,7 +380,6 @@ export function ApiAddressHoverPanel({
               </Button>
             )}
           </div>
-        </div>
 
         {probeSuccessInfo && (
           <div className='flex items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-emerald-800 dark:text-emerald-200 shadow-xs animate-in fade-in zoom-in-95 duration-200'>
@@ -700,7 +700,7 @@ export function ApiAddressHoverPanel({
                     <Badge
                       variant='outline'
                       className={cn(
-                        'h-4 w-[46px] justify-center px-1 text-[9px] shrink-0 font-medium',
+                        'h-4 w-[38px] justify-center px-0.5 text-[9px] shrink-0 font-medium',
                         family.badgeClassName
                       )}
                     >
@@ -715,11 +715,11 @@ export function ApiAddressHoverPanel({
                     </div>
                   </div>
 
-                  <div className='flex items-center gap-1.5 shrink-0'>
+                  <div className='flex items-center gap-1 shrink-0'>
                     {grpMargin !== null && (
                       <span
                         className={cn(
-                          'inline-flex w-[64px] shrink-0 items-center justify-between rounded border px-1 py-0.5 font-mono text-[9px] tabular-nums whitespace-nowrap',
+                          'inline-flex w-[54px] shrink-0 items-center justify-between rounded border px-1 py-0.5 font-mono text-[9px] tabular-nums whitespace-nowrap',
                           grpMargin < 0
                             ? 'bg-rose-500/15 font-bold text-rose-700 dark:text-rose-300 border-rose-500/35'
                             : grpMargin < 15
@@ -734,7 +734,7 @@ export function ApiAddressHoverPanel({
                     )}
                     <span
                       className={cn(
-                        'inline-flex w-[108px] shrink-0 items-center justify-between gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] tabular-nums whitespace-nowrap',
+                        'inline-flex w-[84px] shrink-0 items-center justify-between gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] tabular-nums whitespace-nowrap',
                         effectiveQuota > 0
                           ? 'bg-emerald-500/10 font-semibold text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
                           : 'bg-muted/60 text-muted-foreground font-normal border-border/50'

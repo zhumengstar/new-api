@@ -342,7 +342,7 @@ export function ComboboxInput({
       {showDropdown && (
         <div
           className={cn(
-            'bg-popover text-popover-foreground absolute top-full mt-1 min-w-full w-max max-w-[min(680px,95vw)] rounded-md border shadow-md',
+            'bg-popover text-popover-foreground absolute top-full mt-1 min-w-full w-max max-w-[min(780px,94vw)] rounded-md border shadow-md',
             suspended ? 'z-40 pointer-events-none' : 'z-100'
           )}
         >
@@ -489,7 +489,7 @@ export function ComboboxInput({
                 <div
                   ref={hoverPanelRef}
                   className={cn(
-                    "bg-popover text-popover-foreground select-text absolute top-0 w-[456px] max-w-[92vw] rounded-xl border shadow-xl before:content-[''] before:absolute before:inset-y-0 before:w-3",
+                    "bg-popover text-popover-foreground select-text absolute top-0 w-[540px] max-w-[92vw] rounded-xl border shadow-xl before:content-[''] before:absolute before:inset-y-0 before:w-3",
                     suspended ? 'z-40 pointer-events-none' : 'z-110',
                     hoverSide === 'right'
                       ? 'left-full ml-1.5 before:-left-3'

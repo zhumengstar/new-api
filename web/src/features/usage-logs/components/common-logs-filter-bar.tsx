@@ -901,7 +901,7 @@ export function CommonLogsFilterBar<TData>(
                 style.badgeBg
               )}
             >
-              <span className='inline-flex items-center gap-1 min-w-0'>
+              <span className='inline-flex items-center gap-1 min-w-0 flex-1 overflow-hidden'>
                 <span
                   className={cn('size-1.5 shrink-0 rounded-full', style.dot)}
                 />
