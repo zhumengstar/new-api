@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -909,14 +910,19 @@ func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, end
 		}
 
 		now := time.Now()
-		ttl := 2 * time.Second
-		staleTTL := 5 * time.Second
+		ttl := 3 * time.Second
+		staleTTL := 10 * time.Second
 		if endTimestamp > 0 && endTimestamp < now.Unix()-60 {
 			ttl = 30 * time.Second
 			staleTTL = 120 * time.Second
 		}
 
 		logStatCacheMu.Lock()
+		if prev, ok := logStatCache[cacheKey]; ok && res.Quota > 0 && res.CostQuota == 0 && res.ProfitQuota == 0 && prev.stat.Quota > 0 && prev.stat.CostQuota > 0 {
+			prevCostRatio := float64(prev.stat.CostQuota) / float64(prev.stat.Quota)
+			res.CostQuota = int64(math.Round(float64(res.Quota) * prevCostRatio))
+			res.ProfitQuota = int64(res.Quota) - res.CostQuota
+		}
 		if len(logStatCache) > 512 {
 			for k, v := range logStatCache {
 				if now.After(v.staleUntil) {
@@ -971,6 +977,52 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	return refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId)
 }
 
+func applyLogStatFilters(q *gorm.DB, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, channelIDs []int, hasBaseURL bool, requestId string, includeTimeRange bool) (*gorm.DB, error) {
+	var err error
+	if q, err = applyExplicitLogTextFilter(q, "username", username); err != nil {
+		return nil, err
+	}
+	if tokenName != "" {
+		q = q.Where("token_name = ?", tokenName)
+	}
+	if includeTimeRange {
+		if startTimestamp != 0 {
+			q = q.Where("created_at >= ?", startTimestamp)
+		}
+		if endTimestamp != 0 {
+			q = q.Where("created_at <= ?", endTimestamp)
+		}
+	}
+	if q, err = applyExplicitLogTextFilter(q, "model_name", modelName); err != nil {
+		return nil, err
+	}
+	if channel != 0 {
+		q = q.Where("channel_id = ?", channel)
+	}
+	if group != "" {
+		q = q.Where(logGroupCol+" = ?", group)
+	}
+	if hasBaseURL {
+		if len(channelIDs) > 0 {
+			q = q.Where("channel_id IN (?)", channelIDs)
+		} else {
+			q = q.Where("1 = 0")
+		}
+	}
+	if requestId != "" {
+		q = q.Where("request_id = ?", requestId)
+	}
+	if logType == LogTypeUnknown || logType == LogTypeConsume || logType == LogTypeEmptyResponse {
+		q = q.Where("type = ?", LogTypeConsume)
+		if logType == LogTypeEmptyResponse {
+			q = q.Where("completion_tokens = 0")
+		}
+	} else {
+		q = q.Where("type = ?", logType)
+	}
+	return q, nil
+}
+
 func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, extra ...string) (stat Stat, err error) {
 	var baseURL string
 	var requestId string
@@ -980,76 +1032,46 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 	if len(extra) > 1 {
 		requestId = strings.TrimSpace(extra[1])
 	}
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
-	// 为rpm、tpm和mpm创建单独的查询
-	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm, COALESCE(sum(quota), 0) mpm")
-
-	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
-		return stat, err
-	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
-		return stat, err
-	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
-		rpmTpmQuery = rpmTpmQuery.Where("token_name = ?", tokenName)
-	}
-	if startTimestamp != 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
-	}
-	if endTimestamp != 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
-	}
-	if tx, err = applyExplicitLogTextFilter(tx, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if channel != 0 {
-		tx = tx.Where("channel_id = ?", channel)
-		rpmTpmQuery = rpmTpmQuery.Where("channel_id = ?", channel)
-	}
-	if group != "" {
-		tx = tx.Where(logGroupCol+" = ?", group)
-		rpmTpmQuery = rpmTpmQuery.Where(logGroupCol+" = ?", group)
-	}
+	var (
+		channelIDs []int
+		hasBaseURL bool
+	)
 	if baseURL != "" {
-		channelIDs, channelErr := getChannelIdsByBaseURL(baseURL)
+		hasBaseURL = true
+		var channelErr error
+		channelIDs, channelErr = getChannelIdsByBaseURL(baseURL)
 		if channelErr != nil {
 			return stat, channelErr
 		}
-		if len(channelIDs) > 0 {
-			tx = tx.Where("channel_id IN (?)", channelIDs)
-			rpmTpmQuery = rpmTpmQuery.Where("channel_id IN (?)", channelIDs)
-		} else {
-			tx = tx.Where("1 = 0")
-			rpmTpmQuery = rpmTpmQuery.Where("1 = 0")
-		}
 	}
 
-	if requestId != "" {
-		tx = tx.Where("request_id = ?", requestId)
-		rpmTpmQuery = rpmTpmQuery.Where("request_id = ?", requestId)
-	}
-	if logType == LogTypeUnknown || logType == LogTypeConsume || logType == LogTypeEmptyResponse {
-		tx = tx.Where("type = ?", LogTypeConsume)
-		rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
-		if logType == LogTypeEmptyResponse {
-			tx = tx.Where("completion_tokens = 0")
-			rpmTpmQuery = rpmTpmQuery.Where("completion_tokens = 0")
-		}
-	} else {
-		tx = tx.Where("type = ?", logType)
-		rpmTpmQuery = rpmTpmQuery.Where("type = ?", logType)
+	tx, err := applyLogStatFilters(
+		LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota"),
+		logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, channelIDs, hasBaseURL, requestId, true,
+	)
+	if err != nil {
+		return stat, err
 	}
 
-	// 克隆统计查询条件，用于按渠道/分组成本倍率并行核算真实外采成本
-	costTx := tx.Session(&gorm.Session{})
-
+	rpmTpmQuery, err := applyLogStatFilters(
+		LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm, COALESCE(sum(quota), 0) mpm"),
+		logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, channelIDs, hasBaseURL, requestId, false,
+	)
+	if err != nil {
+		return stat, err
+	}
 	// 只统计最近60秒的rpm、tpm和mpm
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
+
+	// 独立构建 costQuery，避免与 tx 共享 GORM Statement 导致并发 Scan 报错
+	costQuery, err := applyLogStatFilters(
+		LOG_DB.Table("logs"),
+		logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, channelIDs, hasBaseURL, requestId, true,
+	)
+	if err != nil {
+		return stat, err
+	}
 
 	var (
 		rateStat struct {
@@ -1083,7 +1105,7 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 
 	go func() {
 		defer wg.Done()
-		c, err := computeLogGroupCostQuota(costTx)
+		c, err := computeLogGroupCostQuota(costQuery, startTimestamp, endTimestamp)
 		if err != nil {
 			common.SysError("failed to compute log cost stat: " + err.Error())
 			costErr = err
@@ -1112,8 +1134,116 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 	return stat, nil
 }
 
-func computeLogGroupCostQuota(costTx *gorm.DB) (int64, error) {
-	channels, err := GetAllChannelsForSourceCost()
+type logChannelCostSnapshot struct {
+	expiresAt       time.Time
+	channelRatioMap map[int]float64
+	channelBaseURL  map[int]string
+	groupRatioMap   map[string]float64
+}
+
+var (
+	logCostMetaMu       sync.RWMutex
+	logCostMetaSnapshot logChannelCostSnapshot
+)
+
+func getLogCostMetaSnapshot() (logChannelCostSnapshot, error) {
+	now := time.Now()
+	logCostMetaMu.RLock()
+	snap := logCostMetaSnapshot
+	logCostMetaMu.RUnlock()
+	if snap.channelRatioMap != nil && now.Before(snap.expiresAt) {
+		return snap, nil
+	}
+
+	cleanURL := func(raw string) string {
+		u := strings.ToLower(strings.TrimSpace(raw))
+		u = strings.TrimPrefix(u, "http://")
+		u = strings.TrimPrefix(u, "https://")
+		return strings.TrimRight(u, "/")
+	}
+
+	var chRows []struct {
+		Id           int      `gorm:"column:id"`
+		BaseURL      *string  `gorm:"column:base_url"`
+		ChannelRatio *float64 `gorm:"column:channel_ratio"`
+	}
+	if err := DB.Table("channels").Select("id, base_url, channel_ratio").Scan(&chRows).Error; err != nil {
+		return logChannelCostSnapshot{}, err
+	}
+
+	ratioMap := make(map[int]float64, len(chRows))
+	baseURLMap := make(map[int]string, len(chRows))
+	for _, ch := range chRows {
+		if ch.ChannelRatio != nil && *ch.ChannelRatio >= 0 {
+			ratioMap[ch.Id] = *ch.ChannelRatio
+		}
+		if ch.BaseURL != nil {
+			cu := cleanURL(*ch.BaseURL)
+			if cu != "" {
+				baseURLMap[ch.Id] = cu
+			}
+		}
+	}
+
+	grpMap := make(map[string]float64)
+	var optRow struct {
+		Value string `gorm:"column:value"`
+	}
+	if err := DB.Table("options").Select("value").Where("key = ?", "GroupRatio").Take(&optRow).Error; err == nil && optRow.Value != "" {
+		_ = json.Unmarshal([]byte(optRow.Value), &grpMap)
+	}
+
+	newSnap := logChannelCostSnapshot{
+		expiresAt:       now.Add(30 * time.Second),
+		channelRatioMap: ratioMap,
+		channelBaseURL:  baseURLMap,
+		groupRatioMap:   grpMap,
+	}
+
+	logCostMetaMu.Lock()
+	logCostMetaSnapshot = newSnap
+	logCostMetaMu.Unlock()
+	return newSnap, nil
+}
+
+func resolveLogGroupRatioFromSample(groupName string, startTimestamp int64, endTimestamp int64, fallback map[string]float64) float64 {
+	if groupName != "" {
+		q := LOG_DB.Table("logs").Select("other").Where("type = ? AND "+logGroupCol+" = ?", LogTypeConsume, groupName)
+		if startTimestamp != 0 {
+			q = q.Where("created_at >= ?", startTimestamp)
+		}
+		if endTimestamp != 0 {
+			q = q.Where("created_at <= ?", endTimestamp)
+		}
+		var otherStr string
+		if err := q.Order("created_at DESC").Limit(1).Scan(&otherStr).Error; err == nil && otherStr != "" {
+			var parsed struct {
+				GroupRatio json.RawMessage `json:"group_ratio"`
+			}
+			if json.Unmarshal([]byte(otherStr), &parsed) == nil && len(parsed.GroupRatio) > 0 {
+				var f float64
+				if json.Unmarshal(parsed.GroupRatio, &f) == nil && f > 0 {
+					return f
+				}
+				var s string
+				if json.Unmarshal(parsed.GroupRatio, &s) == nil && s != "" {
+					if pf, err := strconv.ParseFloat(s, 64); err == nil && pf > 0 {
+						return pf
+					}
+				}
+			}
+		}
+	}
+	if fallback != nil {
+		if r, ok := fallback[groupName]; ok && r > 0 {
+			return r
+		}
+	}
+	return 1.0
+}
+
+func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimestamp int64) (int64, error) {
+	meta, err := getLogCostMetaSnapshot()
 	if err != nil {
 		return 0, err
 	}
@@ -1134,45 +1264,22 @@ func computeLogGroupCostQuota(costTx *gorm.DB) (int64, error) {
 		}
 	}
 
-	channelRatioMap := make(map[int]float64, len(channels))
-	channelBaseURL := make(map[int]string, len(channels))
-	for _, ch := range channels {
-		if ch == nil {
-			continue
-		}
-		if ch.ChannelRatio != nil && *ch.ChannelRatio >= 0 {
-			channelRatioMap[ch.Id] = *ch.ChannelRatio
-		}
-		if ch.BaseURL != nil {
-			cu := cleanURL(*ch.BaseURL)
-			if cu != "" {
-				channelBaseURL[ch.Id] = cu
-			}
-		}
-	}
-
 	type groupedRow struct {
-		ChannelId     int    `gorm:"column:channel_id"`
-		GroupName     string `gorm:"column:group_name"`
-		GroupRatioStr string `gorm:"column:group_ratio_str"`
-		TotalQuota    int64  `gorm:"column:total_quota"`
+		ChannelId  int    `gorm:"column:channel_id"`
+		GroupName  string `gorm:"column:group_name"`
+		TotalQuota int64  `gorm:"column:total_quota"`
 	}
 
 	var rows []groupedRow
-	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
-		ratioExpr := "COALESCE(NULLIF(other::jsonb->>'group_ratio', ''), '')"
-		err = costTx.Select(fmt.Sprintf("channel_id, %s AS group_name, %s AS group_ratio_str, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol, ratioExpr)).
-			Group(fmt.Sprintf("channel_id, %s, %s", logGroupCol, ratioExpr)).
-			Scan(&rows).Error
-	} else {
-		err = costTx.Select(fmt.Sprintf("channel_id, %s AS group_name, '' AS group_ratio_str, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
-			Group(fmt.Sprintf("channel_id, %s", logGroupCol)).
-			Scan(&rows).Error
-	}
+	// 直接按 (channel_id, group) 聚合，命中 idx_logs_consume_created_cover 覆盖索引（~20ms）
+	err = costQuery.Select(fmt.Sprintf("channel_id, %s AS group_name, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
+		Group(fmt.Sprintf("channel_id, %s", logGroupCol)).
+		Scan(&rows).Error
 	if err != nil {
 		return 0, err
 	}
 
+	resolvedGroupRatios := make(map[string]float64)
 	var totalCost float64
 	for _, r := range rows {
 		if r.TotalQuota <= 0 {
@@ -1182,10 +1289,10 @@ func computeLogGroupCostQuota(costTx *gorm.DB) (int64, error) {
 			costRatio float64
 			hasCost   bool
 		)
-		if cr, ok := channelRatioMap[r.ChannelId]; ok {
+		if cr, ok := meta.channelRatioMap[r.ChannelId]; ok {
 			costRatio = cr
 			hasCost = true
-		} else if cu := channelBaseURL[r.ChannelId]; cu != "" {
+		} else if cu := meta.channelBaseURL[r.ChannelId]; cu != "" {
 			if profile, ok := normalizedProfiles[cu]; ok {
 				if profile.ChannelCostRatios != nil {
 					if cr, ok := profile.ChannelCostRatios[r.ChannelId]; ok && cr >= 0 {
@@ -1209,11 +1316,10 @@ func computeLogGroupCostQuota(costTx *gorm.DB) (int64, error) {
 			continue
 		}
 
-		groupRatio := 1.0
-		if r.GroupRatioStr != "" {
-			if parsed, parseErr := strconv.ParseFloat(r.GroupRatioStr, 64); parseErr == nil && parsed > 0 {
-				groupRatio = parsed
-			}
+		groupRatio, ok := resolvedGroupRatios[r.GroupName]
+		if !ok {
+			groupRatio = resolveLogGroupRatioFromSample(r.GroupName, startTimestamp, endTimestamp, meta.groupRatioMap)
+			resolvedGroupRatios[r.GroupName] = groupRatio
 		}
 		totalCost += (float64(r.TotalQuota) / groupRatio) * costRatio
 	}
