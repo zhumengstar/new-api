@@ -912,7 +912,8 @@ func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, end
 		now := time.Now()
 		ttl := 3 * time.Second
 		staleTTL := 10 * time.Second
-		if endTimestamp > 0 && endTimestamp < now.Unix()-60 {
+		isLargeRange := startTimestamp == 0 || endTimestamp == 0 || (endTimestamp-startTimestamp) > 48*3600
+		if (endTimestamp > 0 && endTimestamp < now.Unix()-60) || isLargeRange {
 			ttl = 30 * time.Second
 			staleTTL = 120 * time.Second
 		}
@@ -1206,6 +1207,44 @@ func getLogCostMetaSnapshot() (logChannelCostSnapshot, error) {
 	return newSnap, nil
 }
 
+type dayGroupRatioKey struct {
+	dayBucket int64
+	groupName string
+}
+
+type dayGroupRatioEntry struct {
+	ratio     float64
+	expiresAt time.Time
+}
+
+var (
+	dayGroupRatioMu    sync.RWMutex
+	dayGroupRatioCache = make(map[dayGroupRatioKey]dayGroupRatioEntry)
+)
+
+func parseGroupRatioFromOther(otherStr string) (float64, bool) {
+	if otherStr == "" {
+		return 0, false
+	}
+	var parsed struct {
+		GroupRatio json.RawMessage `json:"group_ratio"`
+	}
+	if json.Unmarshal([]byte(otherStr), &parsed) != nil || len(parsed.GroupRatio) == 0 {
+		return 0, false
+	}
+	var f float64
+	if json.Unmarshal(parsed.GroupRatio, &f) == nil && f > 0 {
+		return f, true
+	}
+	var s string
+	if json.Unmarshal(parsed.GroupRatio, &s) == nil && s != "" {
+		if pf, err := strconv.ParseFloat(s, 64); err == nil && pf > 0 {
+			return pf, true
+		}
+	}
+	return 0, false
+}
+
 func resolveLogGroupRatioFromSample(groupName string, startTimestamp int64, endTimestamp int64, fallback map[string]float64) float64 {
 	if groupName != "" {
 		q := LOG_DB.Table("logs").Select("other").Where("type = ? AND "+logGroupCol+" = ?", LogTypeConsume, groupName)
@@ -1216,21 +1255,9 @@ func resolveLogGroupRatioFromSample(groupName string, startTimestamp int64, endT
 			q = q.Where("created_at <= ?", endTimestamp)
 		}
 		var otherStr string
-		if err := q.Order("created_at DESC").Limit(1).Scan(&otherStr).Error; err == nil && otherStr != "" {
-			var parsed struct {
-				GroupRatio json.RawMessage `json:"group_ratio"`
-			}
-			if json.Unmarshal([]byte(otherStr), &parsed) == nil && len(parsed.GroupRatio) > 0 {
-				var f float64
-				if json.Unmarshal(parsed.GroupRatio, &f) == nil && f > 0 {
-					return f
-				}
-				var s string
-				if json.Unmarshal(parsed.GroupRatio, &s) == nil && s != "" {
-					if pf, err := strconv.ParseFloat(s, 64); err == nil && pf > 0 {
-						return pf
-					}
-				}
+		if err := q.Order("created_at DESC").Limit(1).Scan(&otherStr).Error; err == nil {
+			if r, ok := parseGroupRatioFromOther(otherStr); ok {
+				return r
 			}
 		}
 	}
@@ -1240,6 +1267,63 @@ func resolveLogGroupRatioFromSample(groupName string, startTimestamp int64, endT
 		}
 	}
 	return 1.0
+}
+
+func resolveDayGroupRatios(keys []dayGroupRatioKey, fallback map[string]float64) map[dayGroupRatioKey]float64 {
+	now := time.Now()
+	todayBucket := now.Unix() / 86400
+	result := make(map[dayGroupRatioKey]float64, len(keys))
+	var missing []dayGroupRatioKey
+
+	dayGroupRatioMu.RLock()
+	for _, k := range keys {
+		if entry, ok := dayGroupRatioCache[k]; ok && (entry.expiresAt.IsZero() || now.Before(entry.expiresAt)) {
+			result[k] = entry.ratio
+		} else {
+			missing = append(missing, k)
+		}
+	}
+	dayGroupRatioMu.RUnlock()
+
+	if len(missing) == 0 {
+		return result
+	}
+
+	var mu sync.Mutex
+	var g errgroup.Group
+	g.SetLimit(8)
+	for _, k := range missing {
+		key := k
+		g.Go(func() error {
+			dayStart := key.dayBucket * 86400
+			dayEnd := dayStart + 86400 - 1
+			r := resolveLogGroupRatioFromSample(key.groupName, dayStart, dayEnd, fallback)
+			var exp time.Time
+			if key.dayBucket >= todayBucket-1 {
+				exp = now.Add(60 * time.Second)
+			}
+			mu.Lock()
+			result[key] = r
+			mu.Unlock()
+
+			dayGroupRatioMu.Lock()
+			if len(dayGroupRatioCache) > 4096 {
+				for ck, cv := range dayGroupRatioCache {
+					if !cv.expiresAt.IsZero() && now.After(cv.expiresAt) {
+						delete(dayGroupRatioCache, ck)
+					}
+				}
+			}
+			dayGroupRatioCache[key] = dayGroupRatioEntry{
+				ratio:     r,
+				expiresAt: exp,
+			}
+			dayGroupRatioMu.Unlock()
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return result
 }
 
 func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimestamp int64) (int64, error) {
@@ -1265,18 +1349,71 @@ func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimes
 	}
 
 	type groupedRow struct {
+		DayBucket  int64  `gorm:"column:day_bucket"`
 		ChannelId  int    `gorm:"column:channel_id"`
 		GroupName  string `gorm:"column:group_name"`
 		TotalQuota int64  `gorm:"column:total_quota"`
 	}
 
+	isLargeRange := common.UsingLogDatabase(common.DatabaseTypePostgreSQL) &&
+		(startTimestamp == 0 || endTimestamp == 0 || (endTimestamp-startTimestamp) > 48*3600)
+
 	var rows []groupedRow
-	// 直接按 (channel_id, group) 聚合，命中 idx_logs_consume_created_cover 覆盖索引（~20ms）
-	err = costQuery.Select(fmt.Sprintf("channel_id, %s AS group_name, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
-		Group(fmt.Sprintf("channel_id, %s", logGroupCol)).
-		Scan(&rows).Error
+	if isLargeRange {
+		// 大时间范围按天分桶聚合，仍命中 idx_logs_consume_created_cover 覆盖索引，同时避免跨天调价导致倍率失真
+		err = costQuery.Select(fmt.Sprintf("(created_at / 86400) AS day_bucket, channel_id, %s AS group_name, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
+			Group(fmt.Sprintf("(created_at / 86400), channel_id, %s", logGroupCol)).
+			Scan(&rows).Error
+	} else {
+		// 短时间范围直接按 (channel_id, group) 聚合（~20ms）
+		err = costQuery.Select(fmt.Sprintf("0 AS day_bucket, channel_id, %s AS group_name, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
+			Group(fmt.Sprintf("channel_id, %s", logGroupCol)).
+			Scan(&rows).Error
+	}
 	if err != nil {
 		return 0, err
+	}
+
+	resolveCostRatio := func(channelId int, groupName string) (float64, bool) {
+		if cr, ok := meta.channelRatioMap[channelId]; ok {
+			return cr, true
+		}
+		if cu := meta.channelBaseURL[channelId]; cu != "" {
+			if profile, ok := normalizedProfiles[cu]; ok {
+				if profile.ChannelCostRatios != nil {
+					if cr, ok := profile.ChannelCostRatios[channelId]; ok && cr >= 0 {
+						return cr, true
+					}
+				}
+				if profile.GroupCostRatios != nil {
+					if cr, ok := profile.GroupCostRatios[groupName]; ok && cr >= 0 {
+						return cr, true
+					}
+				}
+				if profile.DefaultCostRatio > 0 {
+					return profile.DefaultCostRatio, true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	var dayGroupRatios map[dayGroupRatioKey]float64
+	if isLargeRange {
+		keySet := make(map[dayGroupRatioKey]struct{})
+		for _, r := range rows {
+			if r.TotalQuota <= 0 {
+				continue
+			}
+			if _, ok := resolveCostRatio(r.ChannelId, r.GroupName); ok {
+				keySet[dayGroupRatioKey{dayBucket: r.DayBucket, groupName: r.GroupName}] = struct{}{}
+			}
+		}
+		keys := make([]dayGroupRatioKey, 0, len(keySet))
+		for k := range keySet {
+			keys = append(keys, k)
+		}
+		dayGroupRatios = resolveDayGroupRatios(keys, meta.groupRatioMap)
 	}
 
 	resolvedGroupRatios := make(map[string]float64)
@@ -1285,41 +1422,24 @@ func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimes
 		if r.TotalQuota <= 0 {
 			continue
 		}
-		var (
-			costRatio float64
-			hasCost   bool
-		)
-		if cr, ok := meta.channelRatioMap[r.ChannelId]; ok {
-			costRatio = cr
-			hasCost = true
-		} else if cu := meta.channelBaseURL[r.ChannelId]; cu != "" {
-			if profile, ok := normalizedProfiles[cu]; ok {
-				if profile.ChannelCostRatios != nil {
-					if cr, ok := profile.ChannelCostRatios[r.ChannelId]; ok && cr >= 0 {
-						costRatio = cr
-						hasCost = true
-					}
-				}
-				if !hasCost && profile.GroupCostRatios != nil {
-					if cr, ok := profile.GroupCostRatios[r.GroupName]; ok && cr >= 0 {
-						costRatio = cr
-						hasCost = true
-					}
-				}
-				if !hasCost && profile.DefaultCostRatio > 0 {
-					costRatio = profile.DefaultCostRatio
-					hasCost = true
-				}
-			}
-		}
+		costRatio, hasCost := resolveCostRatio(r.ChannelId, r.GroupName)
 		if !hasCost {
 			continue
 		}
 
-		groupRatio, ok := resolvedGroupRatios[r.GroupName]
-		if !ok {
-			groupRatio = resolveLogGroupRatioFromSample(r.GroupName, startTimestamp, endTimestamp, meta.groupRatioMap)
-			resolvedGroupRatios[r.GroupName] = groupRatio
+		var groupRatio float64
+		if isLargeRange {
+			groupRatio = dayGroupRatios[dayGroupRatioKey{dayBucket: r.DayBucket, groupName: r.GroupName}]
+			if groupRatio <= 0 {
+				groupRatio = 1.0
+			}
+		} else {
+			var ok bool
+			groupRatio, ok = resolvedGroupRatios[r.GroupName]
+			if !ok {
+				groupRatio = resolveLogGroupRatioFromSample(r.GroupName, startTimestamp, endTimestamp, meta.groupRatioMap)
+				resolvedGroupRatios[r.GroupName] = groupRatio
+			}
 		}
 		totalCost += (float64(r.TotalQuota) / groupRatio) * costRatio
 	}
