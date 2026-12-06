@@ -199,10 +199,12 @@ func GetLogsStat(c *gin.Context) {
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"quota": stat.Quota,
-			"rpm":   stat.Rpm,
-			"tpm":   stat.Tpm,
-			"mpm":   stat.Mpm,
+			"quota":        stat.Quota,
+			"rpm":          stat.Rpm,
+			"tpm":          stat.Tpm,
+			"mpm":          stat.Mpm,
+			"cost_quota":   stat.CostQuota,
+			"profit_quota": stat.ProfitQuota,
 		},
 	})
 	return

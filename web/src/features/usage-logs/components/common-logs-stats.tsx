@@ -25,11 +25,6 @@ import { formatLogQuota } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
-import {
-  getChannelSources,
-  getChannelTodayIncome,
-} from '@/features/exclusive-channels/api'
-
 import { getLogStats, getUserLogStats } from '../api'
 import { DEFAULT_LOG_STATS } from '../constants'
 import { buildApiParams, getDefaultTimeRange } from '../lib/utils'
@@ -110,48 +105,21 @@ export function CommonLogsStats() {
     placeholderData: (previousData) => previousData,
   })
 
-  const { data: todayIncomeData } = useQuery({
-    queryKey: ['channel-today-income'],
-    queryFn: () => getChannelTodayIncome(),
-    enabled: isAdmin,
-    staleTime: 60_000,
-    refetchInterval: autoRefresh ? 60_000 : false,
-  })
-
-  const { data: sourcesData } = useQuery({
-    queryKey: ['channel-sources-list'],
-    queryFn: async () => {
-      try {
-        const res = await getChannelSources()
-        return Array.isArray(res) ? res : []
-      } catch {
-        return []
-      }
-    },
-    enabled: isAdmin,
-    staleTime: 60_000,
-  })
-
   const todayProfitSummary = (() => {
     if (!isAdmin) return null
-    const list = Array.isArray(sourcesData) ? sourcesData : []
-    const sumIncome = list.reduce((acc, s) => acc + (s.today_income || 0), 0)
-    const sumCost = list.reduce(
-      (acc, s) => acc + (s.today_estimated_cost || 0),
-      0
-    )
-    const totalIncome =
-      todayIncomeData?.total_income && todayIncomeData.total_income > 0
-        ? todayIncomeData.total_income
-        : sumIncome
-    const totalProfit = totalIncome - sumCost
+    const totalIncome = (stats?.quota || 0) / 500_000
+    const costQuota = stats?.cost_quota ?? 0
+    const profitQuota = stats?.profit_quota ?? 0
+    const sumCost = costQuota / 500_000
+    const totalProfit = profitQuota / 500_000
     const marginPercent = totalIncome > 0 ? (totalProfit / totalIncome) * 100 : 0
     return {
       totalIncome,
       sumCost,
       totalProfit,
+      profitQuota,
       marginPercent,
-      hasData: totalIncome > 0 || sumCost > 0,
+      hasData: (stats?.quota || 0) > 0,
     }
   })()
 
@@ -177,12 +145,12 @@ export function CommonLogsStats() {
       />
       {isAdmin && todayProfitSummary && (
         <StatBadge
-          label={t('Today Profit', '今日利润')}
+          label={t('Profit', '利润')}
           value={
             sensitiveVisible
               ? todayProfitSummary.hasData
-                ? `$${todayProfitSummary.totalProfit.toFixed(2)} (${todayProfitSummary.marginPercent >= 0 ? '+' : ''}${todayProfitSummary.marginPercent.toFixed(1)}%)`
-                : '$0.00'
+                ? `${formatLogQuota(todayProfitSummary.profitQuota)} (${todayProfitSummary.marginPercent >= 0 ? '+' : ''}${todayProfitSummary.marginPercent.toFixed(1)}%)`
+                : '$0'
               : '••••'
           }
           accent={
@@ -200,7 +168,7 @@ export function CommonLogsStats() {
               ? 'text-emerald-700 dark:text-emerald-300'
               : 'text-rose-700 dark:text-rose-300'
           }
-          title={`【今日全站利润概览】\n今日全站总流水: $${todayProfitSummary.totalIncome.toFixed(2)}\n今日外采总成本: $${todayProfitSummary.sumCost.toFixed(2)}\n今日净毛利: $${todayProfitSummary.totalProfit.toFixed(2)} (${todayProfitSummary.marginPercent.toFixed(1)}%)`}
+          title={`【当前筛选区间利润统计 (按日志费用渠道倍率精确核算)】\n总流水: $${todayProfitSummary.totalIncome.toFixed(4)}\n外采成本: $${todayProfitSummary.sumCost.toFixed(4)}\n净利润: $${todayProfitSummary.totalProfit.toFixed(4)} (${todayProfitSummary.marginPercent.toFixed(1)}%)`}
         />
       )}
       <StatBadge

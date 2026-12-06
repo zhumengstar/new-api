@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -880,10 +881,12 @@ func getUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 }
 
 type Stat struct {
-	Quota int   `json:"quota"`
-	Rpm   int   `json:"rpm"`
-	Tpm   int   `json:"tpm"`
-	Mpm   int64 `json:"mpm"`
+	Quota       int   `json:"quota"`
+	CostQuota   int64 `json:"cost_quota"`
+	ProfitQuota int64 `json:"profit_quota"`
+	Rpm         int   `json:"rpm"`
+	Tpm         int   `json:"tpm"`
+	Mpm         int64 `json:"mpm"`
 }
 
 type logStatCacheItem struct {
@@ -1042,6 +1045,9 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 		rpmTpmQuery = rpmTpmQuery.Where("type = ?", logType)
 	}
 
+	// 克隆统计查询条件，用于按渠道/分组成本倍率并行核算真实外采成本
+	costTx := tx.Session(&gorm.Session{})
+
 	// 只统计最近60秒的rpm、tpm和mpm
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
 
@@ -1051,12 +1057,14 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 			Tpm int
 			Mpm int64
 		}
-		wg       sync.WaitGroup
-		quotaErr error
-		rateErr  error
+		costQuota int64
+		wg        sync.WaitGroup
+		quotaErr  error
+		rateErr   error
+		costErr   error
 	)
 
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		if err := tx.Scan(&stat).Error; err != nil {
@@ -1073,6 +1081,17 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 		}
 	}()
 
+	go func() {
+		defer wg.Done()
+		c, err := computeLogGroupCostQuota(costTx)
+		if err != nil {
+			common.SysError("failed to compute log cost stat: " + err.Error())
+			costErr = err
+			return
+		}
+		costQuota = c
+	}()
+
 	wg.Wait()
 
 	if quotaErr != nil {
@@ -1085,8 +1104,121 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 	stat.Rpm = rateStat.Rpm
 	stat.Tpm = rateStat.Tpm
 	stat.Mpm = rateStat.Mpm
+	if costErr == nil {
+		stat.CostQuota = costQuota
+		stat.ProfitQuota = int64(stat.Quota) - costQuota
+	}
 
 	return stat, nil
+}
+
+func computeLogGroupCostQuota(costTx *gorm.DB) (int64, error) {
+	channels, err := GetAllChannelsForSourceCost()
+	if err != nil {
+		return 0, err
+	}
+	profiles := GetCachedUpstreamSourceProfiles()
+
+	cleanURL := func(raw string) string {
+		u := strings.ToLower(strings.TrimSpace(raw))
+		u = strings.TrimPrefix(u, "http://")
+		u = strings.TrimPrefix(u, "https://")
+		return strings.TrimRight(u, "/")
+	}
+
+	normalizedProfiles := make(map[string]SourceCostProfile, len(profiles))
+	for k, p := range profiles {
+		cu := cleanURL(k)
+		if cu != "" {
+			normalizedProfiles[cu] = p
+		}
+	}
+
+	channelRatioMap := make(map[int]float64, len(channels))
+	channelBaseURL := make(map[int]string, len(channels))
+	for _, ch := range channels {
+		if ch == nil {
+			continue
+		}
+		if ch.ChannelRatio != nil && *ch.ChannelRatio >= 0 {
+			channelRatioMap[ch.Id] = *ch.ChannelRatio
+		}
+		if ch.BaseURL != nil {
+			cu := cleanURL(*ch.BaseURL)
+			if cu != "" {
+				channelBaseURL[ch.Id] = cu
+			}
+		}
+	}
+
+	type groupedRow struct {
+		ChannelId     int    `gorm:"column:channel_id"`
+		GroupName     string `gorm:"column:group_name"`
+		GroupRatioStr string `gorm:"column:group_ratio_str"`
+		TotalQuota    int64  `gorm:"column:total_quota"`
+	}
+
+	var rows []groupedRow
+	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		ratioExpr := "COALESCE(NULLIF(other::jsonb->>'group_ratio', ''), '')"
+		err = costTx.Select(fmt.Sprintf("channel_id, %s AS group_name, %s AS group_ratio_str, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol, ratioExpr)).
+			Group(fmt.Sprintf("channel_id, %s, %s", logGroupCol, ratioExpr)).
+			Scan(&rows).Error
+	} else {
+		err = costTx.Select(fmt.Sprintf("channel_id, %s AS group_name, '' AS group_ratio_str, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
+			Group(fmt.Sprintf("channel_id, %s", logGroupCol)).
+			Scan(&rows).Error
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	var totalCost float64
+	for _, r := range rows {
+		if r.TotalQuota <= 0 {
+			continue
+		}
+		var (
+			costRatio float64
+			hasCost   bool
+		)
+		if cr, ok := channelRatioMap[r.ChannelId]; ok {
+			costRatio = cr
+			hasCost = true
+		} else if cu := channelBaseURL[r.ChannelId]; cu != "" {
+			if profile, ok := normalizedProfiles[cu]; ok {
+				if profile.ChannelCostRatios != nil {
+					if cr, ok := profile.ChannelCostRatios[r.ChannelId]; ok && cr >= 0 {
+						costRatio = cr
+						hasCost = true
+					}
+				}
+				if !hasCost && profile.GroupCostRatios != nil {
+					if cr, ok := profile.GroupCostRatios[r.GroupName]; ok && cr >= 0 {
+						costRatio = cr
+						hasCost = true
+					}
+				}
+				if !hasCost && profile.DefaultCostRatio > 0 {
+					costRatio = profile.DefaultCostRatio
+					hasCost = true
+				}
+			}
+		}
+		if !hasCost {
+			continue
+		}
+
+		groupRatio := 1.0
+		if r.GroupRatioStr != "" {
+			if parsed, parseErr := strconv.ParseFloat(r.GroupRatioStr, 64); parseErr == nil && parsed > 0 {
+				groupRatio = parsed
+			}
+		}
+		totalCost += (float64(r.TotalQuota) / groupRatio) * costRatio
+	}
+
+	return int64(math.Round(totalCost)), nil
 }
 
 func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string) (token int) {

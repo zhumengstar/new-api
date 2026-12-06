@@ -275,6 +275,8 @@ export interface LogStatistics {
   rpm: number
   tpm: number
   mpm?: number
+  cost_quota?: number
+  profit_quota?: number
 }
 
 // ============================================================================
