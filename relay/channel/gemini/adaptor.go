@@ -58,6 +58,9 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request.GenerationConfig.ResponseSchema != nil {
 		request.GenerationConfig.ResponseSchema = relayconvert.CleanGeminiSchema(request.GenerationConfig.ResponseSchema)
 	}
+	if err := sanitizeGeminiRequestImages(c, request); err != nil {
+		return nil, err
+	}
 	AutoPruneGeminiChatRequest(c, info, request)
 	return request, nil
 }
@@ -70,6 +73,9 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	geminiRequest, ok := result.Value.(*dto.GeminiChatRequest)
 	if !ok {
 		return nil, fmt.Errorf("expected Gemini generateContent request, got %T", result.Value)
+	}
+	if err := sanitizeGeminiRequestImages(c, geminiRequest); err != nil {
+		return nil, err
 	}
 	AutoPruneGeminiChatRequest(c, info, geminiRequest)
 	return geminiRequest, nil
@@ -282,6 +288,9 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		return nil, err
 	}
 	if geminiReq, ok := result.Value.(*dto.GeminiChatRequest); ok {
+		if err := sanitizeGeminiRequestImages(c, geminiReq); err != nil {
+			return nil, err
+		}
 		AutoPruneGeminiChatRequest(c, info, geminiReq)
 	}
 	return result.Value, nil
@@ -343,6 +352,9 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	geminiRequest, ok := result.Value.(*dto.GeminiChatRequest)
 	if !ok {
 		return nil, fmt.Errorf("expected Gemini generateContent request, got %T", result.Value)
+	}
+	if err := sanitizeGeminiRequestImages(c, geminiRequest); err != nil {
+		return nil, err
 	}
 	AutoPruneGeminiChatRequest(c, info, geminiRequest)
 	return geminiRequest, nil
