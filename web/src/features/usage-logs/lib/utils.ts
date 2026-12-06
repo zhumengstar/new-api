@@ -250,10 +250,17 @@ export function buildApiParams(config: {
  * Fetch logs based on category type
  */
 export async function fetchLogsByCategory(
-  config: FetchLogsConfig
+  config: FetchLogsConfig & { excludeError?: boolean }
 ): Promise<GetLogsResponse> {
-  const { logCategory, isAdmin, page, pageSize, searchParams, columnFilters } =
-    config
+  const {
+    logCategory,
+    isAdmin,
+    page,
+    pageSize,
+    searchParams,
+    columnFilters,
+    excludeError,
+  } = config
 
   if (logCategory === 'common') {
     const params = buildApiParams({
@@ -263,6 +270,9 @@ export async function fetchLogsByCategory(
       columnFilters,
       isAdmin,
     })
+    if (isAdmin && excludeError) {
+      ;(params as Record<string, unknown>).exclude_error = '1'
+    }
     return isAdmin ? await getAllLogs(params) : await getUserLogs(params)
   }
 

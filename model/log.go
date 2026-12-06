@@ -613,9 +613,13 @@ func getChannelIdsByBaseURL(baseURL string) ([]int, error) {
 }
 
 func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, startIdx int, num int, channel int, group string, requestId string, upstreamRequestId string, extra ...string) (logs []*Log, total int64, err error) {
+	excludeError := len(extra) > 2 && extra[2] == "exclude_error"
 	var tx *gorm.DB
 	if logType == LogTypeUnknown {
 		tx = LOG_DB
+		if excludeError {
+			tx = tx.Where("logs.type <> ?", LogTypeError)
+		}
 	} else if logType == LogTypeEmptyResponse {
 		tx = LOG_DB.Where("logs.type = ? AND logs.completion_tokens = 0", LogTypeConsume)
 	} else {
@@ -680,10 +684,14 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
+	excludeTag := ""
+	if excludeError {
+		excludeTag = "noerr"
+	}
 	countKey := buildLogCountCacheKey(
 		"all",
 		strconv.Itoa(logType), normalizeTimestampForCountCache(startTimestamp), normalizeTimestampForCountCache(endTimestamp),
-		modelName, username, tokenName, strconv.Itoa(channel), group, requestId, upstreamRequestId, code, baseURL,
+		modelName, username, tokenName, strconv.Itoa(channel), group, requestId, upstreamRequestId, code, baseURL, excludeTag,
 	)
 	countTx := tx.Session(&gorm.Session{})
 	listTx := tx.Session(&gorm.Session{})

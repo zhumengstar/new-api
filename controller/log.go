@@ -36,7 +36,11 @@ func GetAllLogs(c *gin.Context) {
 		statusCode = strings.TrimSpace(c.Query("code"))
 	}
 	baseURL := strings.TrimSpace(c.Query("base_url"))
-	logs, total, err := model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), channel, group, requestId, upstreamRequestId, statusCode, baseURL)
+	excludeError := ""
+	if c.Query("exclude_error") == "1" || c.Query("exclude_error") == "true" {
+		excludeError = "exclude_error"
+	}
+	logs, total, err := model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), channel, group, requestId, upstreamRequestId, statusCode, baseURL, excludeError)
 	if err != nil {
 		common.ApiError(c, err)
 		return

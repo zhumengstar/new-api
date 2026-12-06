@@ -65,6 +65,8 @@ interface UsageLogsContextValue {
   setAffinityDialogOpen: (open: boolean) => void
   sensitiveVisible: boolean
   setSensitiveVisible: (visible: boolean) => void
+  showErrorLogs: boolean
+  setShowErrorLogs: (visible: boolean) => void
   sensitiveConfigOpen: boolean
   setSensitiveConfigOpen: (open: boolean) => void
   viewScope: LogsViewScope
@@ -90,6 +92,22 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
     useState<ChannelAffinityInfo | null>(null)
   const [affinityDialogOpen, setAffinityDialogOpen] = useState(false)
   const [sensitiveVisible, setSensitiveVisible] = useState(true)
+  const [showErrorLogs, setShowErrorLogsState] = useState<boolean>(() => {
+    try {
+      const stored = localStorage.getItem('usage-logs:show-errors')
+      return stored !== 'false'
+    } catch {
+      return true
+    }
+  })
+  const setShowErrorLogs = (visible: boolean) => {
+    setShowErrorLogsState(visible)
+    try {
+      localStorage.setItem('usage-logs:show-errors', String(visible))
+    } catch {
+      /* ignore */
+    }
+  }
   const [sensitiveConfigOpen, setSensitiveConfigOpen] = useState(false)
   const [viewScope, setViewScope] = useState<LogsViewScope>('all')
   const [refreshTrigger, setRefreshTrigger] = useState(0)
@@ -164,6 +182,8 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
         setAffinityDialogOpen,
         sensitiveVisible,
         setSensitiveVisible,
+        showErrorLogs,
+        setShowErrorLogs,
         sensitiveConfigOpen,
         setSensitiveConfigOpen,
         viewScope,

@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi, useNavigate } from '@tanstack/react-router'
-import { Bug, ShieldAlert } from 'lucide-react'
+import { Bug, Eye, EyeOff, ShieldAlert } from 'lucide-react'
 import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -80,6 +80,8 @@ function UsageLogsContent() {
     setAffinityDialogOpen,
     sensitiveConfigOpen,
     setSensitiveConfigOpen,
+    showErrorLogs,
+    setShowErrorLogs,
   } = useUsageLogsContext()
   const { canManageScope, viewScope, setViewScope } = useLogsViewScope()
   const queryClient = useQueryClient()
@@ -185,6 +187,30 @@ function UsageLogsContent() {
         <SectionPageLayout.Actions>
           {canManageScope && (
             <div className='flex items-center gap-2'>
+              <Button
+                variant='outline'
+                size='sm'
+                onClick={() => {
+                  const next = !showErrorLogs
+                  setShowErrorLogs(next)
+                  toast.success(
+                    next ? '已开启列表展示报错日志' : '已隐藏列表中的报错日志'
+                  )
+                }}
+                className={
+                  showErrorLogs
+                    ? 'h-8 text-xs font-medium border-rose-500/35 bg-rose-500/[0.06] text-rose-600 dark:text-rose-400 hover:bg-rose-500/15'
+                    : 'h-8 text-xs font-medium text-muted-foreground hover:text-foreground'
+                }
+                title='切换是否在当前使用日志列表中展示报错日志（type=5）'
+              >
+                {showErrorLogs ? (
+                  <Eye className='mr-1.5 h-3.5 w-3.5' />
+                ) : (
+                  <EyeOff className='mr-1.5 h-3.5 w-3.5' />
+                )}
+                {showErrorLogs ? '展示报错' : '不展示报错'}
+              </Button>
               <label
                 className='inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium shadow-2xs hover:bg-muted/40 transition-colors select-none'
                 title='控制是否记录并落库请求报错日志（type=5），关闭后不再写入错误日志'

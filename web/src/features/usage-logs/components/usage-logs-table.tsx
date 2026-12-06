@@ -139,8 +139,12 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ],
   })
 
-  const { autoRefresh, refreshTrigger, setLogProfitSummary } =
-    useUsageLogsContext()
+  const {
+    autoRefresh,
+    refreshTrigger,
+    setLogProfitSummary,
+    showErrorLogs,
+  } = useUsageLogsContext()
 
   const { models: pricingModels } = usePricingData()
   const { data: upstreamSourcesList } = useQuery({
@@ -171,6 +175,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       columnFilters,
       searchParams,
       refreshTrigger,
+      showErrorLogs,
       t,
     ],
     queryFn: async () => {
@@ -197,6 +202,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
         pageSize: pagination.pageSize,
         searchParams: effectiveSearchParams,
         columnFilters,
+        excludeError: isAdmin && !showErrorLogs,
       })
 
       if (!result?.success) {
