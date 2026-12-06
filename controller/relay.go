@@ -245,6 +245,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	defer func() {
 		// Only return quota if downstream failed and quota was actually pre-consumed
 		if newAPIError != nil {
+			common.SetContextKey(c, "relay_final_failure", true)
 			newAPIError = service.NormalizeViolationFeeError(newAPIError)
 			if !service.SettleInterruptedRequestIfNeeded(c, relayInfo, nil, newAPIError) && relayInfo.Billing != nil {
 				relayInfo.Billing.Refund(c)
@@ -329,6 +330,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		c.Request.Body = io.NopCloser(bodyStorage)
 
 		hasUpstreamAttempt = true
+		common.SetContextKey(c, "relay_has_upstream_attempt", true)
 		attemptStartedAt := time.Now()
 		runRelayFormatAttempt := func() *types.NewAPIError {
 			switch relayFormat {

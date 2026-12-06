@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -318,6 +319,45 @@ func SettleSensitiveWords(c *gin.Context, info *relaycommon.RelayInfo, usage any
 	return settleInterruptedRequestWithMode(c, info, usage, logMsg, extraContent, true)
 }
 
+// IsUpstreamEmptyResponseError 判定错误是否为上游已完成推理但返回空响应（如 empty response from Gemini API）
+func IsUpstreamEmptyResponseError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	combined := strings.ToLower(err.Error() + " " + err.ToOpenAIError().Message)
+	return strings.Contains(combined, "empty response from gemini api") ||
+		strings.Contains(combined, "upstream gemini stream error: empty response") ||
+		strings.Contains(combined, "empty response from")
+}
+
+// ShouldSettlePreFirstByteClientCancel 检查是否属于“已发往上游且等待 >= 3s 后下游客户端主动挂断”，需要按输入 Token 补扣防损
+func ShouldSettlePreFirstByteClientCancel(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) bool {
+	if c == nil || info == nil {
+		return false
+	}
+	if !common.GetContextKeyBool(c, "relay_final_failure") || !common.GetContextKeyBool(c, "relay_has_upstream_attempt") {
+		return false
+	}
+	if info.StartTime.IsZero() || time.Since(info.StartTime) < 3*time.Second {
+		return false
+	}
+	if IsTimeoutError(apiErr) {
+		return false
+	}
+	return IsClientCanceled(c, apiErr)
+}
+
+// SettlePromptOnlyLossRecovery 对上游空响应或客户端等待后提前挂断的请求，按输入(Prompt) Token 结算防损
+func SettlePromptOnlyLossRecovery(c *gin.Context, info *relaycommon.RelayInfo, usage any, reasonLabel string, detail string) bool {
+	if info == nil {
+		return false
+	}
+	logMsg := fmt.Sprintf("%s，执行输入(Prompt)Token防损补扣: userId=%d, channelId=%d, model=%s, detail=%s",
+		reasonLabel, info.UserId, info.GetChannelID(), info.GetOriginModelName(), common.LocalLogPreview(detail))
+	extraContent := []string{fmt.Sprintf("%s，已按输入 Token 防损补扣", reasonLabel)}
+	return settleInterruptedRequestWithMode(c, info, usage, logMsg, extraContent, true)
+}
+
 // SettleInterruptedRequestIfNeeded 统一检查并结算因客户端断连或流式中途中断的请求
 func SettleInterruptedRequestIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, usage any, apiErr *types.NewAPIError) bool {
 	// Failed image generation is refundable, including safety rejection and partial streams.
@@ -329,24 +369,39 @@ func SettleInterruptedRequestIfNeeded(c *gin.Context, info *relaycommon.RelayInf
 		return SettleSensitiveWords(c, info, usage, apiErr)
 	}
 
-	// 2. 非敏感词的超时场景（网关超时 504/408、上游连接读取超时等）：坚决不扣费并全额退款
+	// 2. 最终失败兜底防损：上游返回空响应（如 empty response from Gemini API）按输入 Token 补扣
+	if c != nil && common.GetContextKeyBool(c, "relay_final_failure") && common.GetContextKeyBool(c, "relay_has_upstream_attempt") {
+		if IsUpstreamEmptyResponseError(apiErr) {
+			return SettlePromptOnlyLossRecovery(c, info, usage, "上游返回空响应", apiErr.Error())
+		}
+	}
+
+	// 3. 非敏感词的超时场景（网关超时 504/408、上游连接读取超时等）：坚决不扣费并全额退款
 	if IsTimeoutError(apiErr) {
 		logger.LogWarn(c, fmt.Sprintf("捕获到超时错误且非敏感词拦截: userId=%d, channelId=%d, model=%s, err=%v, 按配置不予扣费并全额退款",
 			info.UserId, info.GetChannelID(), info.GetOriginModelName(), apiErr))
 		return false
 	}
 
-	// 3. 上游未产生任何有效返回（未吐字/零字节/零Chunk）：坚决不扣费并全额退款
+	// 4. 上游未产生任何有效返回（未吐字/零字节/零Chunk）
 	if !HasUpstreamDeliveredContent(info) {
+		// 若确系已发往上游等待 >= 3s 后下游客户端主动断开，按输入 Token 防损补扣
+		if ShouldSettlePreFirstByteClientCancel(c, info, apiErr) {
+			detail := "client_canceled"
+			if apiErr != nil {
+				detail = apiErr.Error()
+			}
+			return SettlePromptOnlyLossRecovery(c, info, usage, "客户端等待>=3s后主动断开", detail)
+		}
 		return false
 	}
 
-	// 4. 客户端中断但上游已交付有效内容：按实际交付结算防白嫖
+	// 5. 客户端中断但上游已交付有效内容：按实际交付结算防白嫖
 	if ShouldSettleClientCanceled(c, info, apiErr) {
 		return SettleClientCanceled(c, info, usage, apiErr)
 	}
 
-	// 5. 流式中途中断但已输出内容：按实际输出结算
+	// 6. 流式中途中断但已输出内容：按实际输出结算
 	if ShouldSettlePartialStream(c, info, usage) {
 		return SettlePartialStream(c, info, usage, apiErr)
 	}
