@@ -74,7 +74,22 @@ func GetUserLogs(c *gin.Context) {
 	if statusCode == "" {
 		statusCode = strings.TrimSpace(c.Query("code"))
 	}
-	logs, total, err := model.GetUserLogs(userId, logType, startTimestamp, endTimestamp, modelName, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), group, requestId, upstreamRequestId, statusCode)
+	var (
+		logs  []*model.Log
+		total int64
+		err   error
+	)
+	if c.GetInt("role") < common.RoleAdminUser {
+		if logType == model.LogTypeError || statusCode != "" {
+			pageInfo.SetTotal(0)
+			pageInfo.SetItems(make([]*model.Log, 0))
+			common.ApiSuccess(c, pageInfo)
+			return
+		}
+		logs, total, err = model.GetUserLogsExcludeError(userId, logType, startTimestamp, endTimestamp, modelName, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), group, requestId, upstreamRequestId, statusCode)
+	} else {
+		logs, total, err = model.GetUserLogs(userId, logType, startTimestamp, endTimestamp, modelName, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), group, requestId, upstreamRequestId, statusCode)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -142,6 +157,15 @@ func GetLogByKey(c *gin.Context) {
 			"message": err.Error(),
 		})
 		return
+	}
+	if c.GetInt("role") < common.RoleAdminUser {
+		filtered := make([]*model.Log, 0, len(logs))
+		for _, item := range logs {
+			if item != nil && item.Type != model.LogTypeError {
+				filtered = append(filtered, item)
+			}
+		}
+		logs = filtered
 	}
 	c.JSON(200, gin.H{
 		"success": true,

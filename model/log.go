@@ -777,9 +777,23 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 const logSearchCountLimit = 10000
 
 func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, startIdx int, num int, group string, requestId string, upstreamRequestId string, statusCode ...string) (logs []*Log, total int64, err error) {
+	return getUserLogs(userId, logType, startTimestamp, endTimestamp, modelName, tokenName, startIdx, num, group, requestId, upstreamRequestId, false, statusCode...)
+}
+
+func GetUserLogsExcludeError(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, startIdx int, num int, group string, requestId string, upstreamRequestId string, statusCode ...string) (logs []*Log, total int64, err error) {
+	return getUserLogs(userId, logType, startTimestamp, endTimestamp, modelName, tokenName, startIdx, num, group, requestId, upstreamRequestId, true, statusCode...)
+}
+
+func getUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, tokenName string, startIdx int, num int, group string, requestId string, upstreamRequestId string, excludeError bool, statusCode ...string) (logs []*Log, total int64, err error) {
+	if excludeError && logType == LogTypeError {
+		return make([]*Log, 0), 0, nil
+	}
 	var tx *gorm.DB
 	if logType == LogTypeUnknown {
 		tx = LOG_DB.Where("logs.user_id = ?", userId)
+		if excludeError {
+			tx = tx.Where("logs.type <> ?", LogTypeError)
+		}
 	} else if logType == LogTypeEmptyResponse {
 		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ? and logs.completion_tokens = 0", userId, LogTypeConsume)
 	} else {
@@ -823,8 +837,12 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
+	scope := "user"
+	if excludeError {
+		scope = "user_noerr"
+	}
 	countKey := buildLogCountCacheKey(
-		"user", strconv.Itoa(userId), strconv.Itoa(logType),
+		scope, strconv.Itoa(userId), strconv.Itoa(logType),
 		normalizeTimestampForCountCache(startTimestamp), normalizeTimestampForCountCache(endTimestamp),
 		modelName, tokenName, group, requestId, upstreamRequestId, code,
 	)

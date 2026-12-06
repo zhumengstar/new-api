@@ -16,17 +16,22 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi, useNavigate } from '@tanstack/react-router'
-import { ShieldAlert } from 'lucide-react'
+import { Bug, ShieldAlert } from 'lucide-react'
 import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { SectionPageLayout } from '@/components/layout'
 import type { NavGroup } from '@/components/layout/types'
 import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { CacheStatsDialog } from '@/features/system-settings/general/channel-affinity/cache-stats-dialog'
 import { useSidebarConfig } from '@/hooks/use-sidebar-config'
+import { api } from '@/lib/api'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { SensitiveWordsConfigDialog } from './components/dialogs/sensitive-words-config-dialog'
 import { UserInfoDialog } from './components/dialogs/user-info-dialog'
@@ -77,6 +82,50 @@ function UsageLogsContent() {
     setSensitiveConfigOpen,
   } = useUsageLogsContext()
   const { canManageScope, viewScope, setViewScope } = useLogsViewScope()
+  const queryClient = useQueryClient()
+
+  const { data: errorLogEnabled = false } = useQuery({
+    queryKey: ['option-error-log-enabled'],
+    queryFn: async () => {
+      try {
+        const res = await api.get<{
+          success: boolean
+          data: Array<{ key: string; value: string }>
+        }>('/api/option/')
+        const options = requireServerSuccess(res.data).data || []
+        const item = options.find((o) => o.key === 'ErrorLogEnabled')
+        return item?.value === 'true'
+      } catch {
+        return false
+      }
+    },
+    enabled: canManageScope,
+    staleTime: 30_000,
+  })
+
+  const toggleErrorLogMutation = useMutation({
+    mutationFn: async (nextVal: boolean) => {
+      const res = await api.put<{ success: boolean; message?: string }>(
+        '/api/option/',
+        {
+          key: 'ErrorLogEnabled',
+          value: String(nextVal),
+        }
+      )
+      return requireServerSuccess(res.data)
+    },
+    onSuccess: (_, nextVal) => {
+      queryClient.setQueryData(['option-error-log-enabled'], nextVal)
+      toast.success(
+        nextVal
+          ? '已开启报错日志记录（即时生效）'
+          : '已关闭报错日志记录（即时生效）'
+      )
+    },
+    onError: (err: any) => {
+      toast.error(err?.message || '切换报错日志开关失败')
+    },
+  })
   const tabNavGroups = useMemo<NavGroup[]>(
     () => [
       {
@@ -136,6 +185,21 @@ function UsageLogsContent() {
         <SectionPageLayout.Actions>
           {canManageScope && (
             <div className='flex items-center gap-2'>
+              <label
+                className='inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium shadow-2xs hover:bg-muted/40 transition-colors select-none'
+                title='控制是否记录并落库请求报错日志（type=5），关闭后不再写入错误日志'
+              >
+                <Bug className='size-3.5 text-rose-500' />
+                <span>报错日志</span>
+                <Switch
+                  checked={errorLogEnabled}
+                  disabled={toggleErrorLogMutation.isPending}
+                  onCheckedChange={(checked) =>
+                    toggleErrorLogMutation.mutate(Boolean(checked))
+                  }
+                  className='scale-80'
+                />
+              </label>
               <Button
                 variant='outline'
                 size='sm'

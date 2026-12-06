@@ -25,6 +25,11 @@ import { formatLogQuota } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
+import {
+  getChannelSources,
+  getChannelTodayIncome,
+} from '@/features/exclusive-channels/api'
+
 import { getLogStats, getUserLogStats } from '../api'
 import { DEFAULT_LOG_STATS } from '../constants'
 import { buildApiParams, getDefaultTimeRange } from '../lib/utils'
@@ -105,6 +110,51 @@ export function CommonLogsStats() {
     placeholderData: (previousData) => previousData,
   })
 
+  const { data: todayIncomeData } = useQuery({
+    queryKey: ['channel-today-income'],
+    queryFn: () => getChannelTodayIncome(),
+    enabled: isAdmin,
+    staleTime: 60_000,
+    refetchInterval: autoRefresh ? 60_000 : false,
+  })
+
+  const { data: sourcesData } = useQuery({
+    queryKey: ['channel-sources-list'],
+    queryFn: async () => {
+      try {
+        const res = await getChannelSources()
+        return Array.isArray(res) ? res : []
+      } catch {
+        return []
+      }
+    },
+    enabled: isAdmin,
+    staleTime: 60_000,
+  })
+
+  const todayProfitSummary = (() => {
+    if (!isAdmin) return null
+    const list = Array.isArray(sourcesData) ? sourcesData : []
+    const sumIncome = list.reduce((acc, s) => acc + (s.today_income || 0), 0)
+    const sumCost = list.reduce(
+      (acc, s) => acc + (s.today_estimated_cost || 0),
+      0
+    )
+    const totalIncome =
+      todayIncomeData?.total_income && todayIncomeData.total_income > 0
+        ? todayIncomeData.total_income
+        : sumIncome
+    const totalProfit = totalIncome - sumCost
+    const marginPercent = totalIncome > 0 ? (totalProfit / totalIncome) * 100 : 0
+    return {
+      totalIncome,
+      sumCost,
+      totalProfit,
+      marginPercent,
+      hasData: totalIncome > 0 || sumCost > 0,
+    }
+  })()
+
   if (isLoading) {
     return (
       <div className='flex items-center gap-2'>
@@ -125,6 +175,34 @@ export function CommonLogsStats() {
         cardClass='border-sky-500/20 bg-sky-500/[0.06]'
         valueClass='text-sky-700 dark:text-sky-300'
       />
+      {isAdmin && todayProfitSummary && (
+        <StatBadge
+          label={t('Today Profit', '今日利润')}
+          value={
+            sensitiveVisible
+              ? todayProfitSummary.hasData
+                ? `$${todayProfitSummary.totalProfit.toFixed(2)} (${todayProfitSummary.marginPercent >= 0 ? '+' : ''}${todayProfitSummary.marginPercent.toFixed(1)}%)`
+                : '$0.00'
+              : '••••'
+          }
+          accent={
+            todayProfitSummary.totalProfit >= 0
+              ? 'bg-emerald-500'
+              : 'bg-rose-500'
+          }
+          cardClass={
+            todayProfitSummary.totalProfit >= 0
+              ? 'border-emerald-500/25 bg-emerald-500/[0.08]'
+              : 'border-rose-500/25 bg-rose-500/[0.08]'
+          }
+          valueClass={
+            todayProfitSummary.totalProfit >= 0
+              ? 'text-emerald-700 dark:text-emerald-300'
+              : 'text-rose-700 dark:text-rose-300'
+          }
+          title={`【今日全站利润概览】\n今日全站总流水: $${todayProfitSummary.totalIncome.toFixed(2)}\n今日外采总成本: $${todayProfitSummary.sumCost.toFixed(2)}\n今日净毛利: $${todayProfitSummary.totalProfit.toFixed(2)} (${todayProfitSummary.marginPercent.toFixed(1)}%)`}
+        />
+      )}
       <StatBadge
         label={t('RPM')}
         value={stats?.rpm || 0}

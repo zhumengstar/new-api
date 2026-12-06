@@ -1336,14 +1336,21 @@ export function CommonLogsFilterBar<TData>(
   const sensitiveInputClass = sensitiveVisible
     ? undefined
     : '[-webkit-text-security:disc]'
+  const visibleLogTypeFilters = useMemo(
+    () =>
+      isAdmin
+        ? LOG_TYPE_FILTERS
+        : LOG_TYPE_FILTERS.filter((type) => type.value !== '5'),
+    [isAdmin]
+  )
   const logTypeItems = useMemo(
     () =>
-      LOG_TYPE_FILTERS.map((type) => ({
+      visibleLogTypeFilters.map((type) => ({
         value: type.value,
         label: t(type.label),
         deprecated: type.deprecated,
       })),
-    [t]
+    [t, visibleLogTypeFilters]
   )
   const selectedLogType = logTypeItems.find((type) => type.value === logType)
   const deprecatedTypeDescription = t(
@@ -1471,7 +1478,7 @@ export function CommonLogsFilterBar<TData>(
           className='max-w-[calc(100vw-2rem)] min-w-52'
         >
           <SelectGroup>
-            {LOG_TYPE_FILTERS.map((type) => (
+            {visibleLogTypeFilters.map((type) => (
               <SelectItem
                 key={type.value}
                 value={type.value}
