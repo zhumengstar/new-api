@@ -275,10 +275,55 @@ func ProbeAndRecoverChannelModels(ctx context.Context) (int, int) {
 	return int(recovered.Load()), int(stillFail.Load())
 }
 
+// seedChannelModelFailuresFromLogs 启动时从最近 20 分钟日志回溯全失败模型，避免重启/发布丢失 10 分钟滑窗状态
+func seedChannelModelFailuresFromLogs() {
+	rows, err := model.QueryRecentChannelModelFailSummaries(20 * 60)
+	if err != nil {
+		common.SysError("seed channel model failures from logs failed: " + err.Error())
+		return
+	}
+	now := time.Now().Unix()
+	windowSec := int64(channelModelFailWindow / time.Second)
+	for _, r := range rows {
+		if r.ChannelId <= 0 || strings.TrimSpace(r.ModelName) == "" || r.ErrCount == 0 {
+			continue
+		}
+		// 最近 20 分钟内有过成功，且最后一次成功在最后一次报错之后或 10 分钟内有成功，不视为连续不可用
+		if r.OkCount > 0 && (now-r.LastOkAt) < windowSec {
+			continue
+		}
+		effectiveFirstErr := r.FirstErrAt
+		if r.LastOkAt > 0 && r.LastOkAt > effectiveFirstErr {
+			effectiveFirstErr = r.LastOkAt
+		}
+		if effectiveFirstErr <= 0 {
+			continue
+		}
+		if r.OkCount == 0 && r.ErrCount >= int64(channelModelMinFailToDisable) && (now-effectiveFirstErr) >= windowSec {
+			ch, chErr := model.GetChannelById(r.ChannelId, false)
+			if chErr == nil && ch != nil && ch.Status == common.ChannelStatusEnabled {
+				_, _, _, _ = model.AutoDisableChannelModel(r.ChannelId, r.ModelName, "连续10分钟以上全报错无成功（日志回溯识别）")
+			}
+			continue
+		}
+		key := autoDisableModelKey{channelId: r.ChannelId, modelName: r.ModelName}
+		channelModelFailMu.Lock()
+		if _, exists := channelModelFailStats[key]; !exists {
+			channelModelFailStats[key] = channelModelFailState{
+				count:       int(r.ErrCount),
+				firstFailAt: effectiveFirstErr,
+				lastFailAt:  r.LastErrAt,
+			}
+		}
+		channelModelFailMu.Unlock()
+	}
+}
+
 // StartChannelModelAutoRecovery 启动模型级自动禁用 3 分钟定期测活恢复协程（每 60 秒巡检到期项）
 func StartChannelModelAutoRecovery() {
 	channelModelRecoveryOnce.Do(func() {
 		go func() {
+			seedChannelModelFailuresFromLogs()
 			_, _ = ProbeAndRecoverChannelModels(context.Background())
 
 			ticker := time.NewTicker(60 * time.Second)

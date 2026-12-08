@@ -246,3 +246,36 @@ func DeleteChannelModelAutoDisabledRecord(channelId int, modelName string) error
 	ensureChannelModelAutoDisabledTable()
 	return DB.Where("channel_id = ? AND model = ?", channelId, strings.TrimSpace(modelName)).Delete(&ChannelModelAutoDisabled{}).Error
 }
+
+// RecentChannelModelFailSummary 最近窗口内单渠道单模型的成功/失败汇总
+type RecentChannelModelFailSummary struct {
+	ChannelId   int    `gorm:"column:channel_id"`
+	ModelName   string `gorm:"column:model_name"`
+	OkCount     int64  `gorm:"column:ok_count"`
+	ErrCount    int64  `gorm:"column:err_count"`
+	FirstErrAt  int64  `gorm:"column:first_err_at"`
+	LastErrAt   int64  `gorm:"column:last_err_at"`
+	LastOkAt    int64  `gorm:"column:last_ok_at"`
+}
+
+// QueryRecentChannelModelFailSummaries 查询过去 windowSeconds 内各 (channel_id, model_name) 的成败统计（用于重启恢复 10 分钟连续报错状态）
+func QueryRecentChannelModelFailSummaries(windowSeconds int64) ([]RecentChannelModelFailSummary, error) {
+	if LOG_DB == nil || DB == nil || windowSeconds <= 0 {
+		return nil, nil
+	}
+	since := time.Now().Unix() - windowSeconds
+	var rows []RecentChannelModelFailSummary
+	err := LOG_DB.Table("logs").
+		Select("channel_id, model_name, "+
+			"COALESCE(SUM(CASE WHEN type = ? THEN 1 ELSE 0 END), 0) AS ok_count, "+
+			"COALESCE(SUM(CASE WHEN type = ? THEN 1 ELSE 0 END), 0) AS err_count, "+
+			"COALESCE(MIN(CASE WHEN type = ? THEN created_at ELSE NULL END), 0) AS first_err_at, "+
+			"COALESCE(MAX(CASE WHEN type = ? THEN created_at ELSE NULL END), 0) AS last_err_at, "+
+			"COALESCE(MAX(CASE WHEN type = ? THEN created_at ELSE NULL END), 0) AS last_ok_at",
+			LogTypeConsume, LogTypeError, LogTypeError, LogTypeError, LogTypeConsume).
+		Where("created_at >= ? AND channel_id > 0 AND model_name != '' AND type IN (?)", since, []int{LogTypeConsume, LogTypeError}).
+		Group("channel_id, model_name").
+		Having("COALESCE(SUM(CASE WHEN type = ? THEN 1 ELSE 0 END), 0) > 0", LogTypeError).
+		Scan(&rows).Error
+	return rows, err
+}
