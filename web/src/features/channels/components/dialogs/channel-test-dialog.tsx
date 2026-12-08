@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   ColumnDef,
   RowSelectionState,
@@ -80,8 +80,9 @@ import {
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { handleServerError } from '@/lib/handle-server-error'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
-import { updateChannel } from '../../api'
+import { getChannel, updateChannel } from '../../api'
 import {
   channelsQueryKeys,
   formatResponseTime,
@@ -318,6 +319,23 @@ function ChannelTestDialogContent({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const currentChannelId = currentRow.id
+  const { data: channelDetailData } = useQuery({
+    queryKey: channelsQueryKeys.detail(currentChannelId),
+    queryFn: async () => requireServerSuccess(await getChannel(currentChannelId)),
+    enabled: Boolean(currentChannelId),
+    refetchInterval: 30_000,
+    meta: { errorToast: false },
+  })
+  const autoDisabledModelMap = useMemo(() => {
+    const map = new Map<
+      string,
+      NonNullable<Channel['auto_disabled_models']>[number]
+    >()
+    for (const item of channelDetailData?.data?.auto_disabled_models ?? []) {
+      map.set(item.model, item)
+    }
+    return map
+  }, [channelDetailData])
   const batchStopRequestedRef = useRef(false)
   const batchProgressToastIdRef = useRef<ReturnType<
     typeof toast.loading
@@ -879,7 +897,13 @@ function ChannelTestDialogContent({
         cell: ({ row }) => {
           const model = row.original.model
           const result = testResults[model]
-          return <TestStatusCell result={result} />
+          const autoDisabledInfo = autoDisabledModelMap.get(model)
+          return (
+            <TestStatusCell
+              result={result}
+              autoDisabledInfo={autoDisabledInfo}
+            />
+          )
         },
         enableSorting: false,
         size: 112,
@@ -890,10 +914,12 @@ function ChannelTestDialogContent({
         cell: ({ row }) => {
           const model = row.original.model
           const result = testResults[model]
+          const autoDisabledInfo = autoDisabledModelMap.get(model)
           return (
             <TestResultCell
               result={result}
               model={model}
+              autoDisabledInfo={autoDisabledInfo}
               onOpenDetails={setFailureDetails}
             />
           )
@@ -1150,10 +1176,21 @@ function ChannelTestDialogContent({
   )
 }
 
-function TestStatusCell({ result }: { result?: TestResult }) {
+function TestStatusCell({
+  result,
+  autoDisabledInfo,
+}: {
+  result?: TestResult
+  autoDisabledInfo?: NonNullable<Channel['auto_disabled_models']>[number]
+}) {
   const { t } = useTranslation()
 
   if (!result || result.status === 'idle') {
+    if (autoDisabledInfo) {
+      return (
+        <StatusBadge label='自动禁用' variant='danger' copyable={false} />
+      )
+    }
     return (
       <StatusBadge label={t('Not tested')} variant='neutral' copyable={false} />
     )
@@ -1182,15 +1219,49 @@ function TestStatusCell({ result }: { result?: TestResult }) {
 function TestResultCell({
   result,
   model,
+  autoDisabledInfo,
   onOpenDetails,
 }: {
   result?: TestResult
   model: string
+  autoDisabledInfo?: NonNullable<Channel['auto_disabled_models']>[number]
   onOpenDetails: (details: FailureDetailsState) => void
 }) {
   const { t } = useTranslation()
 
   if (!result || result.status === 'idle') {
+    if (autoDisabledInfo) {
+      const nextProbe = autoDisabledInfo.recover_at
+        ? new Date(autoDisabledInfo.recover_at * 1000).toLocaleTimeString([], {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          })
+        : '3分钟后'
+      const reasonText =
+        autoDisabledInfo.reason?.trim() || '频繁报错已自动禁用'
+      return (
+        <div className='flex min-w-0 items-center gap-1.5 text-xs text-rose-600 dark:text-rose-400'>
+          <span className='shrink-0 rounded bg-rose-500/10 px-1.5 py-0.5 font-medium'>
+            下次测活 {nextProbe}
+          </span>
+          <button
+            type='button'
+            onClick={() =>
+              onOpenDetails({
+                model,
+                summary: `自动禁用（下次测活 ${nextProbe}）`,
+                details: reasonText,
+              })
+            }
+            className='min-w-0 cursor-pointer truncate text-left hover:underline'
+            title={reasonText}
+          >
+            {reasonText}
+          </button>
+        </div>
+      )
+    }
     return <span className='text-muted-foreground text-sm'>-</span>
   }
 
