@@ -14,10 +14,9 @@ import (
 )
 
 const (
-	channelModelProbeInterval        = 3 * time.Minute
-	channelModelFailWindow           = 2 * time.Minute
-	channelModelHardFailThreshold    = 3
-	channelModelDefaultFailThreshold = 8
+	channelModelProbeInterval     = 3 * time.Minute
+	channelModelFailWindow        = 10 * time.Minute
+	channelModelMinFailToDisable  = 5
 )
 
 var (
@@ -34,7 +33,8 @@ type autoDisableModelKey struct {
 
 type channelModelFailState struct {
 	count       int
-	windowStart int64
+	firstFailAt int64
+	lastFailAt  int64
 }
 
 var (
@@ -144,7 +144,7 @@ func RecordChannelModelSuccess(channelId int, modelName string) {
 	channelModelFailMu.Unlock()
 }
 
-// AutoDisableChannelOrModel 根据错误级别与频繁报错滑窗自动禁用整渠道或单模型（不删模型配置，3分钟定期测活恢复）
+// AutoDisableChannelOrModel 根据错误级别与 10 分钟全报错无成功规则自动禁用整渠道或单模型（不删模型配置，3分钟定期测活恢复）
 func AutoDisableChannelOrModel(channelError types.ChannelError, modelName string, err *types.NewAPIError) {
 	if err == nil {
 		return
@@ -158,29 +158,32 @@ func AutoDisableChannelOrModel(channelError types.ChannelError, modelName string
 		return
 	}
 
-	threshold := channelModelDefaultFailThreshold
-	if isHardModelFailure(err) {
-		threshold = channelModelHardFailThreshold
-	}
-
 	now := time.Now().Unix()
 	key := autoDisableModelKey{channelId: channelError.ChannelId, modelName: modelName}
 	shouldDisable := false
+	windowSec := int64(channelModelFailWindow / time.Second)
 
 	channelModelFailMu.Lock()
-	state := channelModelFailStats[key]
-	if state.windowStart == 0 || now-state.windowStart > int64(channelModelFailWindow/time.Second) {
-		state = channelModelFailState{count: 1, windowStart: now}
+	state, exists := channelModelFailStats[key]
+	if !exists || state.firstFailAt == 0 {
+		state = channelModelFailState{
+			count:       1,
+			firstFailAt: now,
+			lastFailAt:  now,
+		}
 	} else {
 		state.count++
+		state.lastFailAt = now
 	}
-	if state.count >= threshold {
+
+	// 必须满足：连续无任何成功已持续 >= 10 分钟，且累计报错 >= 5 次（任意成功都会通过 RecordChannelModelSuccess 清零状态）
+	if state.count >= channelModelMinFailToDisable && (now-state.firstFailAt) >= windowSec {
 		shouldDisable = true
 		delete(channelModelFailStats, key)
 	} else {
 		if len(channelModelFailStats) > 8192 {
 			for k, v := range channelModelFailStats {
-				if now-v.windowStart > int64(channelModelFailWindow/time.Second) {
+				if now-v.lastFailAt > windowSec*3 {
 					delete(channelModelFailStats, k)
 				}
 			}
