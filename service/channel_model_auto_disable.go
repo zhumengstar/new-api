@@ -54,7 +54,8 @@ func IsWholeChannelFatalError(err *types.NewAPIError) bool {
 	return false
 }
 
-// AutoDisableChannelOrModel 根据错误级别自动决定整渠道禁用还是模型级自动禁用（带冷却自动恢复）
+// AutoDisableChannelOrModel 仅在整渠道致命错误时按 auto_ban 禁用渠道；
+// 单模型错误不再下架渠道模型，而是直接交由后续重试渠道承接。
 func AutoDisableChannelOrModel(channelError types.ChannelError, modelName string, err *types.NewAPIError) {
 	if err == nil {
 		return
@@ -65,9 +66,8 @@ func AutoDisableChannelOrModel(channelError types.ChannelError, modelName string
 		DisableChannel(channelError, reason)
 		return
 	}
-	if _, _, _, disableErr := model.AutoDisableChannelModel(channelError.ChannelId, modelName, reason); disableErr != nil {
-		common.SysError(fmt.Sprintf("[ModelAutoDisable] channel #%d model %s failed: %v", channelError.ChannelId, modelName, disableErr))
-	}
+	common.SysLog(fmt.Sprintf("[ModelAutoDisableSkipped] 渠道 #%d 模型 %s 遇到非整渠道致命错误，保持模型启用并由后续渠道承接重试；原因: %s",
+		channelError.ChannelId, modelName, reason))
 }
 
 // StartChannelModelAutoRecovery 启动模型级自动禁用冷却恢复协程（每 60 秒巡检一次）
