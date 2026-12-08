@@ -354,6 +354,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError == nil {
 			relayInfo.LastError = nil
 			model.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName(), relayInfo.GetUpstreamModelName())
+			service.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName())
 			service.RecordChannelControlRequestMetric(c.Request.Context(), relayInfo.TokenGroup, true, int64(len(c.GetStringSlice("use_channel"))))
 			return
 		}
@@ -1051,7 +1052,7 @@ func processChannelAttemptError(c *gin.Context, channelError types.ChannelError,
 	}
 	// 不要使用context获取渠道信息，异步处理时可能会出现渠道信息不一致的情况
 	// do not use context to get channel info, there may be inconsistent channel info when processing asynchronously
-	if service.ShouldDisableChannel(err) && channelError.AutoBan {
+	if (service.ShouldDisableChannel(err) && channelError.AutoBan) || service.ShouldTrackFrequentModelError(err) {
 		disableModel := ""
 		if relayInfo != nil {
 			disableModel = relayInfo.GetOriginModelName()

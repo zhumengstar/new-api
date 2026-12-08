@@ -12,12 +12,12 @@ import (
 
 // ChannelModelAutoDisabled 记录模型级自动禁用及冷却自动恢复状态
 type ChannelModelAutoDisabled struct {
-	ChannelId   int    `gorm:"primaryKey;column:channel_id"`
-	Model       string `gorm:"primaryKey;type:varchar(191);column:model"`
-	Reason      string `gorm:"type:text;column:reason"`
-	StrikeCount int    `gorm:"column:strike_count;default:1"`
-	DisabledAt  int64  `gorm:"column:disabled_at"`
-	RecoverAt   int64  `gorm:"column:recover_at;index"`
+	ChannelId   int    `json:"channel_id" gorm:"primaryKey;column:channel_id"`
+	Model       string `json:"model" gorm:"primaryKey;type:varchar(191);column:model"`
+	Reason      string `json:"reason" gorm:"type:text;column:reason"`
+	StrikeCount int    `json:"strike_count" gorm:"column:strike_count;default:1"`
+	DisabledAt  int64  `json:"disabled_at" gorm:"column:disabled_at"`
+	RecoverAt   int64  `json:"recover_at" gorm:"column:recover_at;index"`
 }
 
 func (ChannelModelAutoDisabled) TableName() string {
@@ -39,14 +39,7 @@ func ensureChannelModelAutoDisabledTable() {
 }
 
 func cooldownForModelStrike(strike int) time.Duration {
-	switch {
-	case strike <= 1:
-		return 5 * time.Minute
-	case strike == 2:
-		return 15 * time.Minute
-	default:
-		return 30 * time.Minute
-	}
+	return 3 * time.Minute
 }
 
 // AutoDisableChannelModel 仅自动禁用指定渠道的单个模型（不禁用整个渠道），并在冷却到期后自动恢复
@@ -165,4 +158,91 @@ func RecoverExpiredChannelModels() (int, error) {
 		InitChannelCache()
 	}
 	return recovered, nil
+}
+
+// GetChannelAutoDisabledModels 查询指定渠道当前处于自动禁用状态的模型列表
+func GetChannelAutoDisabledModels(channelId int) ([]ChannelModelAutoDisabled, error) {
+	if DB == nil || channelId <= 0 {
+		return nil, nil
+	}
+	ensureChannelModelAutoDisabledTable()
+	var list []ChannelModelAutoDisabled
+	err := DB.Where("channel_id = ?", channelId).Order("disabled_at DESC").Find(&list).Error
+	return list, err
+}
+
+// GetDueAutoDisabledChannelModels 查询到达 3 分钟测活时间的自动禁用记录
+func GetDueAutoDisabledChannelModels(now int64) ([]ChannelModelAutoDisabled, error) {
+	if DB == nil {
+		return nil, nil
+	}
+	ensureChannelModelAutoDisabledTable()
+	var due []ChannelModelAutoDisabled
+	err := DB.Where("recover_at <= ?", now).Order("recover_at ASC").Find(&due).Error
+	return due, err
+}
+
+// BumpChannelModelProbeTime 测活失败后更新原因并推迟到下一次 3 分钟后测活
+func BumpChannelModelProbeTime(channelId int, modelName string, reason string, nextRecoverAt int64) error {
+	if DB == nil || channelId <= 0 || strings.TrimSpace(modelName) == "" {
+		return nil
+	}
+	ensureChannelModelAutoDisabledTable()
+	shortReason := strings.TrimSpace(reason)
+	if len(shortReason) > 400 {
+		shortReason = shortReason[:400]
+	}
+	updates := map[string]any{
+		"recover_at": nextRecoverAt,
+	}
+	if shortReason != "" {
+		updates["reason"] = shortReason
+	}
+	return DB.Model(&ChannelModelAutoDisabled{}).
+		Where("channel_id = ? AND model = ?", channelId, strings.TrimSpace(modelName)).
+		Updates(updates).Error
+}
+
+// RecoverChannelModel 测活成功后恢复渠道模型的启用状态并清理禁用记录
+func RecoverChannelModel(channelId int, modelName string) error {
+	modelName = strings.TrimSpace(modelName)
+	if DB == nil || channelId <= 0 || modelName == "" {
+		return nil
+	}
+	ensureChannelModelAutoDisabledTable()
+
+	channelModelAutoDisableMu.Lock()
+	defer channelModelAutoDisableMu.Unlock()
+
+	var ch Channel
+	channelEnabled := false
+	hasModel := false
+	if err := DB.Select("id, status, models").Where("id = ?", channelId).First(&ch).Error; err == nil {
+		channelEnabled = ch.Status == common.ChannelStatusEnabled
+		for _, m := range strings.Split(ch.Models, ",") {
+			if strings.TrimSpace(m) == modelName {
+				hasModel = true
+				break
+			}
+		}
+	}
+
+	if channelEnabled && hasModel {
+		if err := DB.Model(&Ability{}).
+			Where("channel_id = ? AND model = ?", channelId, modelName).
+			Update("enabled", true).Error; err != nil {
+			return err
+		}
+		InitChannelCache()
+	}
+	return DB.Where("channel_id = ? AND model = ?", channelId, modelName).Delete(&ChannelModelAutoDisabled{}).Error
+}
+
+// DeleteChannelModelAutoDisabledRecord 移除单条自动禁用记录（渠道被删除或人工清理时使用）
+func DeleteChannelModelAutoDisabledRecord(channelId int, modelName string) error {
+	if DB == nil || channelId <= 0 || strings.TrimSpace(modelName) == "" {
+		return nil
+	}
+	ensureChannelModelAutoDisabledTable()
+	return DB.Where("channel_id = ? AND model = ?", channelId, strings.TrimSpace(modelName)).Delete(&ChannelModelAutoDisabled{}).Error
 }

@@ -92,6 +92,18 @@ export const channelSchema = z.object({
     multi_key_mode: 'random',
   }),
   settings: z.string().default('{}'), // other_settings JSON
+  auto_disabled_models: z
+    .array(
+      z.object({
+        channel_id: z.number().optional(),
+        model: z.string(),
+        reason: z.string().optional(),
+        strike_count: z.number().optional(),
+        disabled_at: z.number().optional(),
+        recover_at: z.number().optional(),
+      })
+    )
+    .optional(),
 })
 
 export type Channel = z.infer<typeof channelSchema>

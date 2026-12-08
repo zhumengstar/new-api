@@ -1232,3 +1232,25 @@ func TestAllChannels(c *gin.Context) {
 		},
 	})
 }
+
+// RegisterChannelModelProbeHandler 注册单模型定期测活函数，供 3 分钟自动恢复协程使用
+func RegisterChannelModelProbeHandler() {
+	service.RegisterChannelModelProbeFunc(func(ctx context.Context, channelId int, modelName string) error {
+		ch, err := model.GetChannelById(channelId, true)
+		if err != nil {
+			return err
+		}
+		testUserID, err := resolveChannelTestUserID(nil)
+		if err != nil {
+			return err
+		}
+		res := testChannel(ctx, ch, testUserID, modelName, "", false)
+		if res.localErr != nil {
+			return res.localErr
+		}
+		if res.newAPIError != nil {
+			return errors.New(res.newAPIError.ErrorWithStatusCode())
+		}
+		return nil
+	})
+}

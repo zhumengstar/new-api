@@ -952,6 +952,9 @@ func GetChannel(c *gin.Context) {
 	}
 	if channel != nil {
 		clearChannelInfo(channel)
+		if disabledModels, dErr := model.GetChannelAutoDisabledModels(channel.Id); dErr == nil && len(disabledModels) > 0 {
+			channel.AutoDisabledModels = disabledModels
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

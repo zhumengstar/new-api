@@ -80,6 +80,10 @@ interface MultiSelectProps {
    * instead of being inert. The remove (×) button keeps its own behaviour.
    */
   copyChipOnClick?: boolean
+  /** Optional per-chip className customizer (e.g. highlight auto-disabled models). */
+  getChipClassName?: (value: string) => string | undefined
+  /** Optional per-chip tooltip title customizer. */
+  getChipTitle?: (value: string) => string | undefined
   /** Callback fired whenever the search input text changes. */
   onSearchChange?: (search: string) => void
   /** Custom filter function for items. Set null to disable filtering. */
@@ -354,8 +358,13 @@ export function MultiSelect(props: MultiSelectProps) {
                 {visibleValues.map((value) => {
                   const label = labelMap.get(value) ?? value
                   const chipContent = chipLabelMap.get(value) ?? label
+                  const customChipClass = props.getChipClassName?.(value)
+                  const customChipTitle = props.getChipTitle?.(value)
                   return (
-                    <ComboboxChip key={value} className='h-auto py-0.5'>
+                    <ComboboxChip
+                      key={value}
+                      className={cn('h-auto py-0.5', customChipClass)}
+                    >
                       {props.copyChipOnClick ? (
                         <button
                           type='button'
@@ -363,13 +372,16 @@ export function MultiSelect(props: MultiSelectProps) {
                             handleCopyChip(event, value, label)
                           }
                           onPointerDown={(event) => event.stopPropagation()}
-                          title={t('Click to copy')}
+                          title={customChipTitle ?? t('Click to copy')}
                           className='max-w-[22rem] cursor-pointer truncate rounded-sm hover:underline inline-flex items-center gap-1.5'
                         >
                           {chipContent}
                         </button>
                       ) : (
-                        <span className='max-w-[22rem] truncate inline-flex items-center gap-1.5'>
+                        <span
+                          title={customChipTitle}
+                          className='max-w-[22rem] truncate inline-flex items-center gap-1.5'
+                        >
                           {chipContent}
                         </span>
                       )}

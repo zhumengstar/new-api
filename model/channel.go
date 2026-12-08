@@ -91,8 +91,9 @@ type Channel struct {
 	BalanceUsername              string `json:"-" gorm:"column:balance_username;type:varchar(255)"`
 	BalancePassword              string `json:"-" gorm:"column:balance_password;type:text"`
 	BalanceMode                  string `json:"balance_mode" gorm:"column:balance_mode;type:varchar(16)"`
-	BalanceAccessTokenConfigured bool   `json:"balance_access_token_configured" gorm:"-"`
-	BalanceLoginConfigured       bool   `json:"balance_login_configured" gorm:"-"`
+	BalanceAccessTokenConfigured bool                       `json:"balance_access_token_configured" gorm:"-"`
+	BalanceLoginConfigured       bool                       `json:"balance_login_configured" gorm:"-"`
+	AutoDisabledModels           []ChannelModelAutoDisabled `json:"auto_disabled_models,omitempty" gorm:"-"`
 
 	// cache info
 	Keys []string `json:"-" gorm:"-"`

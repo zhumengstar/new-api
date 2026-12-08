@@ -3549,8 +3549,37 @@ export function ChannelMutateDrawer({
                       createLabel='Add custom model "{{value}}"'
                       maxVisibleChips={8}
                       copyChipOnClick
+                      getChipClassName={(modelName) => {
+                        const isDisabled = channelData?.data?.auto_disabled_models?.some(
+                          (item) => item.model === modelName
+                        )
+                        return isDisabled
+                          ? 'border border-rose-500/50 bg-rose-500/15 text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/20 dark:text-rose-300'
+                          : undefined
+                      }}
+                      getChipTitle={(modelName) => {
+                        const info = channelData?.data?.auto_disabled_models?.find(
+                          (item) => item.model === modelName
+                        )
+                        if (!info) return undefined
+                        const nextProbe = info.recover_at
+                          ? new Date(info.recover_at * 1000).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit',
+                            })
+                          : '3分钟后'
+                        return `【频繁报错已自动禁用 · 每3分钟测活恢复】\n下次测活: ${nextProbe}\n原因: ${info.reason || '频繁报错'}`
+                      }}
                     />
                   </FormControl>
+                  {(channelData?.data?.auto_disabled_models?.length ?? 0) > 0 && (
+                    <p className='mt-1.5 text-xs text-rose-600 dark:text-rose-400'>
+                      红色标记的模型因频繁报错已自动禁用（共{' '}
+                      {channelData?.data?.auto_disabled_models?.length} 个），系统每 3
+                      分钟自动测活恢复（悬停模型标签可查看原因与下次测活时间）。
+                    </p>
+                  )}
                   {canBindTaskPlugin &&
                     canHavePluginExtensions &&
                     !showProviderPicker && (
