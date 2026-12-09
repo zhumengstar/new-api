@@ -192,12 +192,17 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
       const lower = modelName.toLowerCase()
       return searchTokens.every((token) => lower.includes(token))
     }
+    const selectedSet = new Set(
+      props.selected.map(normalizeModelName).filter(Boolean)
+    )
     const filtered = models.filter(matchesKeyword)
-    const existing = filtered.filter((model) =>
-      classification.classificationSet.has(model)
+    const existing = filtered.filter(
+      (model) =>
+        selectedSet.has(model) || classification.redirectOnlySet.has(model)
     )
     const added = filtered.filter(
-      (model) => !classification.classificationSet.has(model)
+      (model) =>
+        !selectedSet.has(model) && !classification.redirectOnlySet.has(model)
     )
     const removed = [
       ...new Set(candidateModels.map(normalizeModelName).filter(Boolean)),
@@ -215,6 +220,7 @@ export function UpstreamModelSelection(props: UpstreamModelSelectionProps) {
   }, [
     props.existingModels,
     props.models,
+    props.selected,
     props.redirectModels,
     props.redirectSourceModels,
     candidateModels,
