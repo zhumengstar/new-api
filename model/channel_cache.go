@@ -746,30 +746,8 @@ func RecordChannelModelSuccess(channelId int, modelNames ...string) {
 	channelModel404StreakMu.Unlock()
 }
 
+// RecordChannelModelUnsupportedFailure 已禁用永久删模型逻辑：不再调用 DisableChannelModel 从 channels.models/model_mapping/abilities 删除模型，
+// 单请求内由重试机制直接排除当前渠道并顺延后续渠道，长期不可用由 10 分钟全报错爆红 + 3 分钟测活机制统一管理。
 func RecordChannelModelUnsupportedFailure(channelId int, immediate bool, modelNames ...string) {
-	if channelId <= 0 || len(modelNames) == 0 {
-		return
-	}
-	if immediate {
-		DisableChannelModel(channelId, modelNames...)
-		return
-	}
-	shouldDisable := false
-	channelModel404StreakMu.Lock()
-	for _, m := range modelNames {
-		m = strings.TrimSpace(m)
-		if m == "" {
-			continue
-		}
-		key := fmt.Sprintf("%d:%s", channelId, m)
-		channelModel404Streak[key]++
-		if channelModel404Streak[key] >= 3 {
-			shouldDisable = true
-			delete(channelModel404Streak, key)
-		}
-	}
-	channelModel404StreakMu.Unlock()
-	if shouldDisable {
-		DisableChannelModel(channelId, modelNames...)
-	}
+	return
 }
