@@ -388,6 +388,18 @@ export function useCommonLogsColumns(
             (row.original.completion_tokens ?? 0) === 0
           )
         }
+        if (value.includes(String(LOG_TYPE_ENUM.NON_EMPTY_RESPONSE))) {
+          return (
+            row.original.type === LOG_TYPE_ENUM.CONSUME &&
+            (row.original.completion_tokens ?? 0) > 0
+          )
+        }
+        if (
+          value.includes(String(LOG_TYPE_ENUM.PROFIT_POSITIVE)) ||
+          value.includes(String(LOG_TYPE_ENUM.PROFIT_NEGATIVE))
+        ) {
+          return row.original.type === LOG_TYPE_ENUM.CONSUME
+        }
         return value.includes(String(row.original.type))
       },
       enableHiding: false,

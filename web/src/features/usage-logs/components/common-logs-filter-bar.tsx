@@ -1340,7 +1340,12 @@ export function CommonLogsFilterBar<TData>(
     () =>
       isAdmin
         ? LOG_TYPE_FILTERS
-        : LOG_TYPE_FILTERS.filter((type) => type.value !== '5'),
+        : LOG_TYPE_FILTERS.filter(
+            (type) =>
+              type.value !== '5' &&
+              type.value !== '10' &&
+              type.value !== '11'
+          ),
     [isAdmin]
   )
   const logTypeItems = useMemo(

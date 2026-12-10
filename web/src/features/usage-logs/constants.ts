@@ -62,6 +62,9 @@ export const LOG_TYPE_ENUM = {
   REFUND: 6,
   LOGIN: 7,
   EMPTY_RESPONSE: 8,
+  NON_EMPTY_RESPONSE: 9,
+  PROFIT_POSITIVE: 10,
+  PROFIT_NEGATIVE: 11,
 } as const
 
 /**
@@ -112,6 +115,21 @@ export const LOG_TYPE_FILTERS = [
   {
     label: 'Empty Response',
     value: String(LOG_TYPE_ENUM.EMPTY_RESPONSE),
+    deprecated: false,
+  },
+  {
+    label: 'Non-Empty Response',
+    value: String(LOG_TYPE_ENUM.NON_EMPTY_RESPONSE),
+    deprecated: false,
+  },
+  {
+    label: 'Positive Profit',
+    value: String(LOG_TYPE_ENUM.PROFIT_POSITIVE),
+    deprecated: false,
+  },
+  {
+    label: 'Negative Profit',
+    value: String(LOG_TYPE_ENUM.PROFIT_NEGATIVE),
     deprecated: false,
   },
   ...LOG_TYPES.filter((type) => type.value !== LOG_TYPE_ENUM.UNKNOWN).map(

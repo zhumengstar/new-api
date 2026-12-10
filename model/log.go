@@ -140,8 +140,11 @@ const (
 	LogTypeSystem        = 4
 	LogTypeError         = 5
 	LogTypeRefund        = 6
-	LogTypeLogin         = 7
-	LogTypeEmptyResponse = 8 // 虚拟筛选类型：空回请求 (type=2 且 completion_tokens=0)
+	LogTypeLogin            = 7
+	LogTypeEmptyResponse    = 8  // 虚拟筛选类型：空回请求 (type=2 且 completion_tokens=0)
+	LogTypeNonEmptyResponse = 9  // 虚拟筛选类型：非空回请求 (type=2 且 completion_tokens>0)
+	LogTypeProfitPositive   = 10 // 虚拟筛选类型：利润正 (type=2 且 收入 > 成本)
+	LogTypeProfitNegative   = 11 // 虚拟筛选类型：利润负 (type=2 且 收入 < 成本)
 )
 
 func ensureLogRequestId(log *Log) {
@@ -624,6 +627,11 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 		}
 	} else if logType == LogTypeEmptyResponse {
 		tx = LOG_DB.Where("logs.type = ? AND logs.completion_tokens = 0", LogTypeConsume)
+	} else if logType == LogTypeNonEmptyResponse {
+		tx = LOG_DB.Where("logs.type = ? AND logs.completion_tokens > 0", LogTypeConsume)
+	} else if logType == LogTypeProfitPositive || logType == LogTypeProfitNegative {
+		tx = LOG_DB.Where("logs.type = ?", LogTypeConsume)
+		tx = applyLogProfitFilter(tx, logType == LogTypeProfitPositive, "logs.")
 	} else {
 		tx = LOG_DB.Where("logs.type = ?", logType)
 	}
@@ -806,6 +814,10 @@ func getUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		}
 	} else if logType == LogTypeEmptyResponse {
 		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ? and logs.completion_tokens = 0", userId, LogTypeConsume)
+	} else if logType == LogTypeNonEmptyResponse {
+		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ? and logs.completion_tokens > 0", userId, LogTypeConsume)
+	} else if logType == LogTypeProfitPositive || logType == LogTypeProfitNegative {
+		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, LogTypeConsume)
 	} else {
 		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
 	}
@@ -1013,10 +1025,14 @@ func applyLogStatFilters(q *gorm.DB, logType int, startTimestamp int64, endTimes
 	if requestId != "" {
 		q = q.Where("request_id = ?", requestId)
 	}
-	if logType == LogTypeUnknown || logType == LogTypeConsume || logType == LogTypeEmptyResponse {
+	if logType == LogTypeUnknown || logType == LogTypeConsume || logType == LogTypeEmptyResponse || logType == LogTypeNonEmptyResponse || logType == LogTypeProfitPositive || logType == LogTypeProfitNegative {
 		q = q.Where("type = ?", LogTypeConsume)
 		if logType == LogTypeEmptyResponse {
 			q = q.Where("completion_tokens = 0")
+		} else if logType == LogTypeNonEmptyResponse {
+			q = q.Where("completion_tokens > 0")
+		} else if logType == LogTypeProfitPositive || logType == LogTypeProfitNegative {
+			q = applyLogProfitFilter(q, logType == LogTypeProfitPositive, "")
 		}
 	} else {
 		q = q.Where("type = ?", logType)
@@ -1380,6 +1396,282 @@ func matchSourceModelCostRule(rules []SourceModelCostRule, channelId int, groupN
 	return nil
 }
 
+func applyLogProfitFilter(tx *gorm.DB, isPositive bool, prefix string) *gorm.DB {
+	meta, err := getLogCostMetaSnapshot()
+	if err != nil {
+		if isPositive {
+			return tx.Where(prefix + "quota > 0")
+		}
+		return tx.Where("1 = 0")
+	}
+	profiles := GetCachedUpstreamSourceProfiles()
+
+	cleanURL := func(raw string) string {
+		u := strings.ToLower(strings.TrimSpace(raw))
+		u = strings.TrimPrefix(u, "http://")
+		u = strings.TrimPrefix(u, "https://")
+		return strings.TrimRight(u, "/")
+	}
+
+	normalizedProfiles := make(map[string]SourceCostProfile, len(profiles))
+	for k, p := range profiles {
+		cu := cleanURL(k)
+		if cu != "" {
+			normalizedProfiles[cu] = p
+		}
+	}
+
+	resolveSourceProfile := func(channelId int) (SourceCostProfile, bool) {
+		if cu := meta.channelBaseURL[channelId]; cu != "" {
+			if p, ok := normalizedProfiles[cu]; ok {
+				return p, true
+			}
+		}
+		if ctype, ok := meta.channelTypeMap[channelId]; ok {
+			if p, ok := normalizedProfiles[fmt.Sprintf("channel-type-%d", ctype)]; ok {
+				return p, true
+			}
+		}
+		return SourceCostProfile{}, false
+	}
+
+	resolveCostRatio := func(channelId int, groupName string) (float64, bool) {
+		if cr, ok := meta.channelRatioMap[channelId]; ok {
+			return cr, true
+		}
+		if profile, ok := resolveSourceProfile(channelId); ok {
+			if profile.ChannelCostRatios != nil {
+				if cr, ok := profile.ChannelCostRatios[channelId]; ok && cr >= 0 {
+					return cr, true
+				}
+			}
+			if profile.GroupCostRatios != nil {
+				if cr, ok := profile.GroupCostRatios[groupName]; ok && cr >= 0 {
+					return cr, true
+				}
+			}
+			if profile.DefaultCostRatio > 0 {
+				return profile.DefaultCostRatio, true
+			}
+		}
+		return 0, false
+	}
+
+	groupCol := prefix + logGroupCol
+	chCol := prefix + "channel_id"
+	quotaCol := prefix + "quota"
+	promptCol := prefix + "prompt_tokens"
+	compCol := prefix + "completion_tokens"
+	modelCol := prefix + "model_name"
+
+	// 构建分组倍率 SQL CASE 表达式（供按比例/按量规则在 SQL 中直接比较）
+	var groupRatioArgs []any
+	var groupCaseParts []string
+	groupCaseParts = append(groupCaseParts, "CASE")
+	for g, r := range meta.groupRatioMap {
+		if r > 0 {
+			groupCaseParts = append(groupCaseParts, fmt.Sprintf("WHEN %s = ? THEN %.8f", groupCol, r))
+			groupRatioArgs = append(groupRatioArgs, g)
+		}
+	}
+	groupCaseParts = append(groupCaseParts, "ELSE 1.0 END")
+	groupRatioExpr := "(" + strings.Join(groupCaseParts, " ") + ")"
+
+	var orClauses []string
+	var orArgs []any
+	var alwaysPositiveChIDs []int
+	var knownChIDs []int
+
+	for chID := range meta.channelTypeMap {
+		knownChIDs = append(knownChIDs, chID)
+		prof, hasProf := resolveSourceProfile(chID)
+
+		if hasProf && len(prof.ModelCostRules) > 0 {
+			// 存在模型单价/独立倍率规则：在 SQL 中按优先级构建 CASE costExpr
+			chKey := fmt.Sprintf("ch#%d", chID)
+			chPrefix := chKey + "-"
+			var orderedRules []SourceModelCostRule
+			// Pass 0: ch#<id> / ch#<id>-<group>
+			for _, r := range prof.ModelCostRules {
+				g := strings.TrimSpace(r.Group)
+				if g == chKey || strings.HasPrefix(g, chPrefix) {
+					orderedRules = append(orderedRules, r)
+				}
+			}
+			// Pass 1: 精确分组
+			for _, r := range prof.ModelCostRules {
+				g := strings.TrimSpace(r.Group)
+				if g != "*" && !strings.HasPrefix(g, "ch#") {
+					orderedRules = append(orderedRules, r)
+				}
+			}
+			// Pass 2: 通用 "*"
+			for _, r := range prof.ModelCostRules {
+				if strings.TrimSpace(r.Group) == "*" {
+					orderedRules = append(orderedRules, r)
+				}
+			}
+
+			var whenParts []string
+			var whenArgs []any
+			for _, r := range orderedRules {
+				var conds []string
+				g := strings.TrimSpace(r.Group)
+				if strings.HasPrefix(g, chPrefix) {
+					conds = append(conds, groupCol+" = ?")
+					whenArgs = append(whenArgs, strings.TrimPrefix(g, chPrefix))
+				} else if g != chKey && g != "*" && g != "" {
+					conds = append(conds, groupCol+" = ?")
+					whenArgs = append(whenArgs, g)
+				}
+
+				hasWildcardModel := false
+				var models []string
+				for _, m := range r.Models {
+					cm := strings.ToLower(strings.TrimSpace(m))
+					if cm == "*" {
+						hasWildcardModel = true
+						break
+					}
+					if cm != "" {
+						models = append(models, cm)
+					}
+				}
+				if !hasWildcardModel {
+					if len(models) == 0 {
+						continue
+					}
+					conds = append(conds, fmt.Sprintf("LOWER(TRIM(%s)) IN (?)", modelCol))
+					whenArgs = append(whenArgs, models)
+				}
+
+				var costExpr string
+				switch r.Mode {
+				case "per_call":
+					if r.Price >= 0 {
+						costExpr = fmt.Sprintf("%.6f", r.Price*500000.0)
+					}
+				case "per_token":
+					if r.InputPrice > 0 || r.OutputPrice > 0 {
+						costExpr = fmt.Sprintf("((%s * %.8f + %s * %.8f) * 0.5)", promptCol, r.InputPrice, compCol, r.OutputPrice)
+					}
+				case "ratio":
+					if r.CostRatio >= 0 {
+						costExpr = fmt.Sprintf("(%s * %.8f / %s)", quotaCol, r.CostRatio, groupRatioExpr)
+						whenArgs = append(whenArgs, groupRatioArgs...)
+					}
+				}
+				if costExpr == "" {
+					continue
+				}
+				if len(conds) == 0 {
+					conds = append(conds, "1 = 1")
+				}
+				whenParts = append(whenParts, fmt.Sprintf("WHEN %s THEN %s", strings.Join(conds, " AND "), costExpr))
+			}
+
+			fallbackExpr := "0"
+			if cr, ok := resolveCostRatio(chID, ""); ok && cr > 0 {
+				fallbackExpr = fmt.Sprintf("(%s * %.8f / %s)", quotaCol, cr, groupRatioExpr)
+				whenArgs = append(whenArgs, groupRatioArgs...)
+			}
+			if len(whenParts) > 0 {
+				caseExpr := "CASE " + strings.Join(whenParts, " ") + " ELSE " + fallbackExpr + " END"
+				op := ">"
+				if !isPositive {
+					op = "<"
+				}
+				orClauses = append(orClauses, fmt.Sprintf("(%s = ? AND %s %s (%s))", chCol, quotaCol, op, caseExpr))
+				orArgs = append(orArgs, chID)
+				orArgs = append(orArgs, whenArgs...)
+				continue
+			}
+		}
+
+		// 无模型级规则：按分组对比 costRatio 与 groupRatio
+		allGroups := make(map[string]struct{}, len(meta.groupRatioMap))
+		for g := range meta.groupRatioMap {
+			allGroups[g] = struct{}{}
+		}
+		if hasProf && prof.GroupCostRatios != nil {
+			for g := range prof.GroupCostRatios {
+				allGroups[g] = struct{}{}
+			}
+		}
+
+		var posGroups, negGroups, nonPosGroups, nonNegGroups []string
+		for g := range allGroups {
+			gr := meta.groupRatioMap[g]
+			if gr <= 0 {
+				gr = 1.0
+			}
+			cr, hasCost := resolveCostRatio(chID, g)
+			if !hasCost || cr == 0 {
+				posGroups = append(posGroups, g)
+				nonNegGroups = append(nonNegGroups, g)
+				continue
+			}
+			if cr < gr {
+				posGroups = append(posGroups, g)
+				nonNegGroups = append(nonNegGroups, g)
+			} else if cr > gr {
+				negGroups = append(negGroups, g)
+				nonPosGroups = append(nonPosGroups, g)
+			} else {
+				nonPosGroups = append(nonPosGroups, g)
+				nonNegGroups = append(nonNegGroups, g)
+			}
+		}
+
+		defaultCost, hasDefCost := resolveCostRatio(chID, "")
+		defIsPos := !hasDefCost || defaultCost < 1.0
+		defIsNeg := hasDefCost && defaultCost > 1.0
+
+		if isPositive {
+			if defIsPos {
+				if len(nonPosGroups) == 0 {
+					alwaysPositiveChIDs = append(alwaysPositiveChIDs, chID)
+				} else {
+					orClauses = append(orClauses, fmt.Sprintf("(%s = ? AND %s > 0 AND %s NOT IN (?))", chCol, quotaCol, groupCol))
+					orArgs = append(orArgs, chID, nonPosGroups)
+				}
+			} else if len(posGroups) > 0 {
+				orClauses = append(orClauses, fmt.Sprintf("(%s = ? AND %s > 0 AND %s IN (?))", chCol, quotaCol, groupCol))
+				orArgs = append(orArgs, chID, posGroups)
+			}
+		} else {
+			if defIsNeg {
+				if len(nonNegGroups) == 0 {
+					orClauses = append(orClauses, fmt.Sprintf("(%s = ? AND %s > 0)", chCol, quotaCol))
+					orArgs = append(orArgs, chID)
+				} else {
+					orClauses = append(orClauses, fmt.Sprintf("(%s = ? AND %s > 0 AND %s NOT IN (?))", chCol, quotaCol, groupCol))
+					orArgs = append(orArgs, chID, nonNegGroups)
+				}
+			} else if len(negGroups) > 0 {
+				orClauses = append(orClauses, fmt.Sprintf("(%s = ? AND %s > 0 AND %s IN (?))", chCol, quotaCol, groupCol))
+				orArgs = append(orArgs, chID, negGroups)
+			}
+		}
+	}
+
+	if len(alwaysPositiveChIDs) > 0 {
+		orClauses = append(orClauses, fmt.Sprintf("(%s IN (?) AND %s > 0)", chCol, quotaCol))
+		orArgs = append(orArgs, alwaysPositiveChIDs)
+	}
+	if isPositive && len(knownChIDs) > 0 {
+		orClauses = append(orClauses, fmt.Sprintf("(%s NOT IN (?) AND %s > 0)", chCol, quotaCol))
+		orArgs = append(orArgs, knownChIDs)
+	} else if isPositive {
+		orClauses = append(orClauses, fmt.Sprintf("(%s > 0)", quotaCol))
+	}
+
+	if len(orClauses) == 0 {
+		return tx.Where("1 = 0")
+	}
+	return tx.Where("("+strings.Join(orClauses, " OR ")+")", orArgs...)
+}
+
 func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimestamp int64) (int64, error) {
 	meta, err := getLogCostMetaSnapshot()
 	if err != nil {
@@ -1617,6 +1909,10 @@ func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	}
 	if logType == LogTypeEmptyResponse {
 		tx = tx.Where("completion_tokens = 0")
+	} else if logType == LogTypeNonEmptyResponse {
+		tx = tx.Where("completion_tokens > 0")
+	} else if logType == LogTypeProfitPositive || logType == LogTypeProfitNegative {
+		tx = applyLogProfitFilter(tx, logType == LogTypeProfitPositive, "")
 	}
 	tx.Where("type = ?", LogTypeConsume).Scan(&token)
 	return token
