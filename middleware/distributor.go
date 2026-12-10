@@ -35,7 +35,16 @@ func estimateRequestInputTokensFromContext(c *gin.Context) int {
 	if c == nil {
 		return 0
 	}
-	body, err := common.GetRequestBody(c)
+	seeker, err := common.GetRequestBody(c)
+	if err != nil || seeker == nil {
+		return 0
+	}
+	reader, ok := seeker.(io.Reader)
+	if !ok {
+		return 0
+	}
+	body, err := io.ReadAll(reader)
+	_, _ = seeker.Seek(0, io.SeekStart)
 	if err != nil || len(body) == 0 {
 		return 0
 	}
