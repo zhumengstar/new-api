@@ -103,6 +103,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { ChannelModelCostRulesEditor } from '../channel-model-cost-rules-editor'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useHiddenClickUnlock } from '@/hooks/use-hidden-click-unlock'
@@ -3579,6 +3580,16 @@ export function ChannelMutateDrawer({
                       {channelData?.data?.auto_disabled_models?.length} 个），系统每 3
                       分钟自动测活恢复（悬停模型标签可查看原因与下次测活时间）。
                     </p>
+                  )}
+                  {isEditing && channelId && (
+                    <div className='pt-2'>
+                      <ChannelModelCostRulesEditor
+                        channelId={channelId}
+                        availableModels={currentModelsArray}
+                        initialRules={channelData?.data?.model_cost_rules}
+                        channelRatio={channelData?.data?.channel_ratio}
+                      />
+                    </div>
                   )}
                   {canBindTaskPlugin &&
                     canHavePluginExtensions &&

@@ -153,6 +153,22 @@ export async function getChannel(id: number): Promise<GetChannelResponse> {
   return res.data
 }
 
+export async function updateChannelModelCostRules(
+  id: number,
+  rules: NonNullable<Channel['model_cost_rules']>
+): Promise<{
+  success: boolean
+  message?: string
+  data?: NonNullable<Channel['model_cost_rules']>
+}> {
+  const res = await api.put(
+    `/api/channel/${id}/model_cost_rules`,
+    { rules },
+    channelActionConfig()
+  )
+  return res.data
+}
+
 /**
  * Get channel operations summary for administrators
  */

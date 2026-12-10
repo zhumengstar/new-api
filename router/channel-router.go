@@ -66,6 +66,7 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodPut, path: "/group/adaptive", permission: authz.ChannelWrite, handler: controller.UpdateChannelGroupAdaptiveEnabled},
 	{method: http.MethodPut, path: "/group_ratio", permission: authz.ChannelWrite, handler: controller.UpdateChannelGroupRatio},
 	{method: http.MethodPut, path: "/:id/adaptive", permission: authz.ChannelWrite, handler: controller.UpdateChannelAdaptiveEnabled},
+	{method: http.MethodPut, path: "/:id/model_cost_rules", permission: authz.ChannelWrite, handler: controller.UpdateChannelModelCostRules},
 	{method: http.MethodPut, path: "/group/priority-order", permission: authz.ChannelWrite, handler: controller.ApplyChannelGroupPriorityOrder},
 	{method: http.MethodPost, path: "/group/sort-priority-by-ratio", permission: authz.ChannelWrite, handler: controller.SortChannelPriorityByRatio},
 	{method: http.MethodPut, path: "/control_policies", permission: authz.ChannelSensitiveWrite, handler: controller.UpsertChannelControlPolicy},

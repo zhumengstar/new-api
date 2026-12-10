@@ -94,6 +94,7 @@ type Channel struct {
 	BalanceAccessTokenConfigured bool                       `json:"balance_access_token_configured" gorm:"-"`
 	BalanceLoginConfigured       bool                       `json:"balance_login_configured" gorm:"-"`
 	AutoDisabledModels           []ChannelModelAutoDisabled `json:"auto_disabled_models,omitempty" gorm:"-"`
+	ModelCostRules               []SourceModelCostRule      `json:"model_cost_rules,omitempty" gorm:"-"`
 
 	// cache info
 	Keys []string `json:"-" gorm:"-"`

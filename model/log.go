@@ -1139,6 +1139,7 @@ type logChannelCostSnapshot struct {
 	expiresAt       time.Time
 	channelRatioMap map[int]float64
 	channelBaseURL  map[int]string
+	channelTypeMap  map[int]int
 	groupRatioMap   map[string]float64
 }
 
@@ -1146,6 +1147,17 @@ var (
 	logCostMetaMu       sync.RWMutex
 	logCostMetaSnapshot logChannelCostSnapshot
 )
+
+// InvalidateLogCostMetaCache 清除日志成本元数据及统计缓存（在渠道模型成本规则变更时调用）
+func InvalidateLogCostMetaCache() {
+	logCostMetaMu.Lock()
+	logCostMetaSnapshot.expiresAt = time.Time{}
+	logCostMetaMu.Unlock()
+
+	logStatCacheMu.Lock()
+	logStatCache = make(map[string]logStatCacheItem)
+	logStatCacheMu.Unlock()
+}
 
 func getLogCostMetaSnapshot() (logChannelCostSnapshot, error) {
 	now := time.Now()
@@ -1165,16 +1177,19 @@ func getLogCostMetaSnapshot() (logChannelCostSnapshot, error) {
 
 	var chRows []struct {
 		Id           int      `gorm:"column:id"`
+		Type         int      `gorm:"column:type"`
 		BaseURL      *string  `gorm:"column:base_url"`
 		ChannelRatio *float64 `gorm:"column:channel_ratio"`
 	}
-	if err := DB.Table("channels").Select("id, base_url, channel_ratio").Scan(&chRows).Error; err != nil {
+	if err := DB.Table("channels").Select("id, type, base_url, channel_ratio").Scan(&chRows).Error; err != nil {
 		return logChannelCostSnapshot{}, err
 	}
 
 	ratioMap := make(map[int]float64, len(chRows))
 	baseURLMap := make(map[int]string, len(chRows))
+	typeMap := make(map[int]int, len(chRows))
 	for _, ch := range chRows {
+		typeMap[ch.Id] = ch.Type
 		if ch.ChannelRatio != nil && *ch.ChannelRatio >= 0 {
 			ratioMap[ch.Id] = *ch.ChannelRatio
 		}
@@ -1198,6 +1213,7 @@ func getLogCostMetaSnapshot() (logChannelCostSnapshot, error) {
 		expiresAt:       now.Add(30 * time.Second),
 		channelRatioMap: ratioMap,
 		channelBaseURL:  baseURLMap,
+		channelTypeMap:  typeMap,
 		groupRatioMap:   grpMap,
 	}
 
@@ -1326,6 +1342,44 @@ func resolveDayGroupRatios(keys []dayGroupRatioKey, fallback map[string]float64)
 	return result
 }
 
+func matchSourceModelCostRule(rules []SourceModelCostRule, channelId int, groupName string, modelName string) *SourceModelCostRule {
+	if len(rules) == 0 {
+		return nil
+	}
+	targetModel := strings.ToLower(strings.TrimSpace(modelName))
+	chKey := fmt.Sprintf("ch#%d", channelId)
+	chGroupKey := fmt.Sprintf("ch#%d-%s", channelId, groupName)
+	matchesModel := func(list []string) bool {
+		for _, m := range list {
+			cm := strings.ToLower(strings.TrimSpace(m))
+			if cm == "*" || (targetModel != "" && cm == targetModel) {
+				return true
+			}
+		}
+		return false
+	}
+	// Pass 0: 渠道专属规则 ch#<id> / ch#<id>-<group>
+	for i := range rules {
+		g := strings.TrimSpace(rules[i].Group)
+		if (g == chKey || g == chGroupKey) && matchesModel(rules[i].Models) {
+			return &rules[i]
+		}
+	}
+	// Pass 1: 精确分组规则
+	for i := range rules {
+		if strings.TrimSpace(rules[i].Group) == groupName && matchesModel(rules[i].Models) {
+			return &rules[i]
+		}
+	}
+	// Pass 2: 通用分组 "*"
+	for i := range rules {
+		if strings.TrimSpace(rules[i].Group) == "*" && matchesModel(rules[i].Models) {
+			return &rules[i]
+		}
+	}
+	return nil
+}
+
 func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimestamp int64) (int64, error) {
 	meta, err := getLogCostMetaSnapshot()
 	if err != nil {
@@ -1348,6 +1402,29 @@ func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimes
 		}
 	}
 
+	resolveSourceProfile := func(channelId int) (SourceCostProfile, bool) {
+		if cu := meta.channelBaseURL[channelId]; cu != "" {
+			if p, ok := normalizedProfiles[cu]; ok {
+				return p, true
+			}
+		}
+		if ctype, ok := meta.channelTypeMap[channelId]; ok {
+			if p, ok := normalizedProfiles[fmt.Sprintf("channel-type-%d", ctype)]; ok {
+				return p, true
+			}
+		}
+		return SourceCostProfile{}, false
+	}
+
+	ruleChannelSet := make(map[int]bool)
+	var ruleChannelIDs []int
+	for chID := range meta.channelTypeMap {
+		if prof, ok := resolveSourceProfile(chID); ok && len(prof.ModelCostRules) > 0 {
+			ruleChannelSet[chID] = true
+			ruleChannelIDs = append(ruleChannelIDs, chID)
+		}
+	}
+
 	type groupedRow struct {
 		DayBucket  int64  `gorm:"column:day_bucket"`
 		ChannelId  int    `gorm:"column:channel_id"`
@@ -1358,15 +1435,22 @@ func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimes
 	isLargeRange := common.UsingLogDatabase(common.DatabaseTypePostgreSQL) &&
 		(startTimestamp == 0 || endTimestamp == 0 || (endTimestamp-startTimestamp) > 48*3600)
 
+	// 克隆独立查询实例，避免 baseQuery 与 ruleCostQuery 共享 gorm.Statement
+	var ruleCostQuery *gorm.DB
+	baseQuery := costQuery.Session(&gorm.Session{})
+	if len(ruleChannelIDs) > 0 {
+		ruleCostQuery = costQuery.Session(&gorm.Session{}).Where("channel_id IN (?)", ruleChannelIDs)
+		baseQuery = baseQuery.Where("channel_id NOT IN (?)", ruleChannelIDs)
+	}
 	var rows []groupedRow
 	if isLargeRange {
 		// 大时间范围按天分桶聚合，仍命中 idx_logs_consume_created_cover 覆盖索引，同时避免跨天调价导致倍率失真
-		err = costQuery.Select(fmt.Sprintf("(created_at / 86400) AS day_bucket, channel_id, %s AS group_name, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
+		err = baseQuery.Select(fmt.Sprintf("(created_at / 86400) AS day_bucket, channel_id, %s AS group_name, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
 			Group(fmt.Sprintf("(created_at / 86400), channel_id, %s", logGroupCol)).
 			Scan(&rows).Error
 	} else {
 		// 短时间范围直接按 (channel_id, group) 聚合（~20ms）
-		err = costQuery.Select(fmt.Sprintf("0 AS day_bucket, channel_id, %s AS group_name, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
+		err = baseQuery.Select(fmt.Sprintf("0 AS day_bucket, channel_id, %s AS group_name, COALESCE(SUM(quota), 0) AS total_quota", logGroupCol)).
 			Group(fmt.Sprintf("channel_id, %s", logGroupCol)).
 			Scan(&rows).Error
 	}
@@ -1374,25 +1458,49 @@ func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimes
 		return 0, err
 	}
 
+	type ruleGroupedRow struct {
+		DayBucket        int64  `gorm:"column:day_bucket"`
+		ChannelId        int    `gorm:"column:channel_id"`
+		GroupName        string `gorm:"column:group_name"`
+		ModelName        string `gorm:"column:model_name"`
+		ReqCount         int64  `gorm:"column:req_count"`
+		TotalQuota       int64  `gorm:"column:total_quota"`
+		PromptTokens     int64  `gorm:"column:prompt_tokens"`
+		CompletionTokens int64  `gorm:"column:completion_tokens"`
+	}
+	var ruleRows []ruleGroupedRow
+	if ruleCostQuery != nil {
+		if isLargeRange {
+			err = ruleCostQuery.Select(fmt.Sprintf("(created_at / 86400) AS day_bucket, channel_id, %s AS group_name, model_name, COUNT(*) AS req_count, COALESCE(SUM(quota), 0) AS total_quota, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(completion_tokens), 0) AS completion_tokens", logGroupCol)).
+				Group(fmt.Sprintf("(created_at / 86400), channel_id, %s, model_name", logGroupCol)).
+				Scan(&ruleRows).Error
+		} else {
+			err = ruleCostQuery.Select(fmt.Sprintf("0 AS day_bucket, channel_id, %s AS group_name, model_name, COUNT(*) AS req_count, COALESCE(SUM(quota), 0) AS total_quota, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(completion_tokens), 0) AS completion_tokens", logGroupCol)).
+				Group(fmt.Sprintf("channel_id, %s, model_name", logGroupCol)).
+				Scan(&ruleRows).Error
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	resolveCostRatio := func(channelId int, groupName string) (float64, bool) {
 		if cr, ok := meta.channelRatioMap[channelId]; ok {
 			return cr, true
 		}
-		if cu := meta.channelBaseURL[channelId]; cu != "" {
-			if profile, ok := normalizedProfiles[cu]; ok {
-				if profile.ChannelCostRatios != nil {
-					if cr, ok := profile.ChannelCostRatios[channelId]; ok && cr >= 0 {
-						return cr, true
-					}
+		if profile, ok := resolveSourceProfile(channelId); ok {
+			if profile.ChannelCostRatios != nil {
+				if cr, ok := profile.ChannelCostRatios[channelId]; ok && cr >= 0 {
+					return cr, true
 				}
-				if profile.GroupCostRatios != nil {
-					if cr, ok := profile.GroupCostRatios[groupName]; ok && cr >= 0 {
-						return cr, true
-					}
+			}
+			if profile.GroupCostRatios != nil {
+				if cr, ok := profile.GroupCostRatios[groupName]; ok && cr >= 0 {
+					return cr, true
 				}
-				if profile.DefaultCostRatio > 0 {
-					return profile.DefaultCostRatio, true
-				}
+			}
+			if profile.DefaultCostRatio > 0 {
+				return profile.DefaultCostRatio, true
 			}
 		}
 		return 0, false
@@ -1409,6 +1517,12 @@ func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimes
 				keySet[dayGroupRatioKey{dayBucket: r.DayBucket, groupName: r.GroupName}] = struct{}{}
 			}
 		}
+		for _, r := range ruleRows {
+			if r.TotalQuota <= 0 {
+				continue
+			}
+			keySet[dayGroupRatioKey{dayBucket: r.DayBucket, groupName: r.GroupName}] = struct{}{}
+		}
 		keys := make([]dayGroupRatioKey, 0, len(keySet))
 		for k := range keySet {
 			keys = append(keys, k)
@@ -1417,6 +1531,22 @@ func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimes
 	}
 
 	resolvedGroupRatios := make(map[string]float64)
+	getGroupRatio := func(dayBucket int64, groupName string) float64 {
+		if isLargeRange {
+			gr := dayGroupRatios[dayGroupRatioKey{dayBucket: dayBucket, groupName: groupName}]
+			if gr <= 0 {
+				return 1.0
+			}
+			return gr
+		}
+		if gr, ok := resolvedGroupRatios[groupName]; ok {
+			return gr
+		}
+		gr := resolveLogGroupRatioFromSample(groupName, startTimestamp, endTimestamp, meta.groupRatioMap)
+		resolvedGroupRatios[groupName] = gr
+		return gr
+	}
+
 	var totalCost float64
 	for _, r := range rows {
 		if r.TotalQuota <= 0 {
@@ -1426,24 +1556,45 @@ func computeLogGroupCostQuota(costQuery *gorm.DB, startTimestamp int64, endTimes
 		if !hasCost {
 			continue
 		}
-
-		var groupRatio float64
-		if isLargeRange {
-			groupRatio = dayGroupRatios[dayGroupRatioKey{dayBucket: r.DayBucket, groupName: r.GroupName}]
-			if groupRatio <= 0 {
-				groupRatio = 1.0
-			}
-		} else {
-			var ok bool
-			groupRatio, ok = resolvedGroupRatios[r.GroupName]
-			if !ok {
-				groupRatio = resolveLogGroupRatioFromSample(r.GroupName, startTimestamp, endTimestamp, meta.groupRatioMap)
-				resolvedGroupRatios[r.GroupName] = groupRatio
-			}
-		}
+		groupRatio := getGroupRatio(r.DayBucket, r.GroupName)
 		totalCost += (float64(r.TotalQuota) / groupRatio) * costRatio
 	}
 
+	for _, r := range ruleRows {
+		if prof, ok := resolveSourceProfile(r.ChannelId); ok {
+			if rule := matchSourceModelCostRule(prof.ModelCostRules, r.ChannelId, r.GroupName, r.ModelName); rule != nil {
+				switch rule.Mode {
+				case "per_call":
+					if rule.Price >= 0 {
+						totalCost += float64(r.ReqCount) * rule.Price * 500000.0
+						continue
+					}
+				case "per_token":
+					if rule.InputPrice > 0 || rule.OutputPrice > 0 {
+						totalCost += ((float64(r.PromptTokens)*rule.InputPrice + float64(r.CompletionTokens)*rule.OutputPrice) / 1_000_000.0) * 500000.0
+						continue
+					}
+				case "ratio":
+					if rule.CostRatio >= 0 {
+						groupRatio := getGroupRatio(r.DayBucket, r.GroupName)
+						totalCost += (float64(r.TotalQuota) / groupRatio) * rule.CostRatio
+						continue
+					}
+				}
+			}
+		}
+		if r.TotalQuota <= 0 {
+			continue
+		}
+		costRatio, hasCost := resolveCostRatio(r.ChannelId, r.GroupName)
+		if !hasCost {
+			continue
+		}
+		groupRatio := getGroupRatio(r.DayBucket, r.GroupName)
+		totalCost += (float64(r.TotalQuota) / groupRatio) * costRatio
+	}
+
+	_ = ruleChannelSet
 	return int64(math.Round(totalCost)), nil
 }
 

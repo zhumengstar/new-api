@@ -256,6 +256,15 @@ function resolveChannelGroupCostRatio(
       ? source.channel_cost_ratios[effectiveChannelId]
       : null
 
+  // 优先级纠正 0：模型级独立倍率规则（如 ch#<id> 或指定分组下的 ratio 规则）直接覆盖渠道倍率
+  if (
+    matchedRule?.mode === 'ratio' &&
+    typeof matchedRule.cost_ratio === 'number' &&
+    matchedRule.cost_ratio >= 0
+  ) {
+    return matchedRule.cost_ratio
+  }
+
   // 优先级纠正 1：渠道侧显式覆盖倍率最优先
   if (chOverrideVal != null) {
     return chOverrideVal
@@ -439,7 +448,7 @@ export function resolveLogChannelCost(
   if (
     matchedRule?.mode === 'per_call' &&
     typeof matchedRule.price === 'number' &&
-    matchedRule.price > 0
+    matchedRule.price >= 0
   ) {
     const unitPrice = matchedRule.price
     return {

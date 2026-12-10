@@ -955,6 +955,7 @@ func GetChannel(c *gin.Context) {
 		if disabledModels, dErr := model.GetChannelAutoDisabledModels(channel.Id); dErr == nil && len(disabledModels) > 0 {
 			channel.AutoDisabledModels = disabledModels
 		}
+		channel.ModelCostRules = loadChannelScopedCostRules(channel)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -3576,6 +3577,108 @@ func UpdateChannelGroupRatio(c *gin.Context) {
 		"success": true,
 		"message": fmt.Sprintf("已成功全局更新 %d 个渠道的分组倍率", updatedCount),
 		"data":    updatedCount,
+	})
+}
+
+func resolveChannelSourceKey(ch *model.Channel) string {
+	if ch == nil {
+		return ""
+	}
+	cleanKey, _ := normalizeSourceURL(ch.GetBaseURL())
+	if cleanKey != "" {
+		return cleanKey
+	}
+	return fmt.Sprintf("channel-type-%d", ch.Type)
+}
+
+func loadChannelScopedCostRules(ch *model.Channel) []model.SourceModelCostRule {
+	if ch == nil || ch.Id <= 0 {
+		return nil
+	}
+	cleanKey := resolveChannelSourceKey(ch)
+	if cleanKey == "" {
+		return nil
+	}
+	profiles := model.GetCachedUpstreamSourceProfiles()
+	prof, ok := profiles[cleanKey]
+	if !ok || len(prof.ModelCostRules) == 0 {
+		return nil
+	}
+	chPrefix := fmt.Sprintf("ch#%d", ch.Id)
+	chGroupPrefix := chPrefix + "-"
+	var matched []model.SourceModelCostRule
+	for _, r := range prof.ModelCostRules {
+		g := strings.TrimSpace(r.Group)
+		if g == chPrefix || strings.HasPrefix(g, chGroupPrefix) {
+			matched = append(matched, r)
+		}
+	}
+	return matched
+}
+
+type updateChannelModelCostRulesRequest struct {
+	Rules []model.SourceModelCostRule `json:"rules"`
+}
+
+// UpdateChannelModelCostRules 保存单个渠道的模型成本单价/按次单价/独立倍率规则（以 ch#<id> 隔离存储，覆盖渠道/分组倍率）
+func UpdateChannelModelCostRules(c *gin.Context) {
+	channelId, err := strconv.Atoi(c.Param("id"))
+	if err != nil || channelId <= 0 {
+		common.ApiErrorMsg(c, "渠道ID格式错误")
+		return
+	}
+	var req updateChannelModelCostRulesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	ch, err := model.GetChannelById(channelId, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	cleanKey := resolveChannelSourceKey(ch)
+	savedProfiles := model.LoadAllUpstreamSourceProfiles()
+	profile := savedProfiles[cleanKey]
+	profile.BaseURL = cleanKey
+	if profile.GroupCostRatios == nil {
+		profile.GroupCostRatios = make(map[string]float64)
+	}
+	if profile.ChannelCostRatios == nil {
+		profile.ChannelCostRatios = make(map[int]float64)
+	}
+
+	chPrefix := fmt.Sprintf("ch#%d", channelId)
+	chGroupPrefix := chPrefix + "-"
+	keptRules := make([]model.SourceModelCostRule, 0, len(profile.ModelCostRules))
+	for _, r := range profile.ModelCostRules {
+		g := strings.TrimSpace(r.Group)
+		if g == chPrefix || strings.HasPrefix(g, chGroupPrefix) {
+			continue
+		}
+		keptRules = append(keptRules, r)
+	}
+
+	scopedNew := make([]model.SourceModelCostRule, 0, len(req.Rules))
+	for _, r := range req.Rules {
+		r.Group = chPrefix
+		scopedNew = append(scopedNew, r)
+	}
+	normalizedNew := normalizeSourceModelCostRules(scopedNew)
+	profile.ModelCostRules = append(keptRules, normalizedNew...)
+
+	if err := model.SaveUpstreamSourceProfile(cleanKey, profile); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	model.InvalidateUpstreamSourceProfilesCache()
+	model.InvalidateLogCostMetaCache()
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "渠道模型成本规则已保存",
+		"data":    normalizedNew,
 	})
 }
 

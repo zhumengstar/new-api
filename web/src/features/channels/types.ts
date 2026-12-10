@@ -104,7 +104,24 @@ export const channelSchema = z.object({
       })
     )
     .optional(),
+  model_cost_rules: z
+    .array(
+      z.object({
+        group: z.string(),
+        models: z.array(z.string()),
+        mode: z.enum(['per_call', 'per_token', 'ratio']),
+        price: z.number().optional(),
+        input_price: z.number().optional(),
+        output_price: z.number().optional(),
+        cost_ratio: z.number().optional(),
+      })
+    )
+    .optional(),
 })
+
+export type ChannelModelCostRule = NonNullable<
+  z.infer<typeof channelSchema>['model_cost_rules']
+>[number]
 
 export type Channel = z.infer<typeof channelSchema>
 
