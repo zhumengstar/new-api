@@ -55,32 +55,53 @@ func estimateRequestInputTokensFromContext(c *gin.Context) int {
 		}
 		return est
 	}
-	// 大请求快速估算：跳过 base64 多媒体载荷（按 ~258 tokens 计），其余文本按 ASCII ~4B/tok、中文/UTF-8 ~2.5B/tok 估算
+	// 大请求快速估算：跳过任意长 base64 / data-URL 多媒体载荷（按 ~258 tokens 计），其余文本按 ASCII ~4B/tok、中文/UTF-8 ~2.5B/tok 估算
 	asciiBytes := 0
 	nonASCIIBytes := 0
 	mediaCount := 0
 	n := len(body)
+	isBase64Char := func(c byte) bool {
+		return (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '=' || c == '-' || c == '_'
+	}
 	for i := 0; i < n; i++ {
 		b := body[i]
-		if b == '"' && i+10 < n {
-			// 检测 "data:..." 或 "data":"..." 长 base64
-			if body[i+1] == 'd' && body[i+2] == 'a' && body[i+3] == 't' && body[i+4] == 'a' {
-				isDataURL := body[i+5] == ':'
-				isDataField := i+8 < n && body[i+5] == '"' && body[i+6] == ':' && body[i+7] == '"'
-				if isDataURL || isDataField {
-					start := i + 1
-					end := start
+		if b == '"' && i+512 < n {
+			// 快速探测是否为长 base64 字符串或 data:image/audio/video/application URL（无空白符且连续 base64 字符 >= 512）
+			j := i + 1
+			if j+5 < n && body[j] == 'd' && body[j+1] == 'a' && body[j+2] == 't' && body[j+3] == 'a' && body[j+4] == ':' {
+				end := j
+				for end < n && body[end] != '"' {
+					if body[end] == '\\' && end+1 < n {
+						end++
+					}
+					end++
+				}
+				if end-j > 512 {
+					mediaCount++
+					i = end
+					continue
+				}
+			} else if isBase64Char(body[j]) {
+				runLen := 0
+				k := j
+				for k < n && runLen < 512 && isBase64Char(body[k]) {
+					runLen++
+					k++
+				}
+				if runLen >= 512 {
+					end := k
 					for end < n && body[end] != '"' {
 						if body[end] == '\\' && end+1 < n {
 							end++
 						}
 						end++
 					}
-					if end-start > 512 {
-						mediaCount++
-						i = end
-						continue
-					}
+					mediaCount++
+					i = end
+					continue
 				}
 			}
 		}
