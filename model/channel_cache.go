@@ -358,6 +358,75 @@ func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName st
 	return 0, false
 }
 
+func resolveChannelEffectiveCostRatio(ch *Channel, group string) float64 {
+	if ch == nil {
+		return 1.0
+	}
+	if ch.ChannelRatio != nil && *ch.ChannelRatio >= 0 {
+		return *ch.ChannelRatio
+	}
+	profiles := GetCachedUpstreamSourceProfiles()
+	if len(profiles) > 0 {
+		cleanURL := func(raw string) string {
+			u := strings.ToLower(strings.TrimSpace(raw))
+			u = strings.TrimPrefix(u, "http://")
+			u = strings.TrimPrefix(u, "https://")
+			return strings.TrimRight(u, "/")
+		}
+		var prof SourceCostProfile
+		found := false
+		if ch.BaseURL != nil && strings.TrimSpace(*ch.BaseURL) != "" {
+			cu := cleanURL(*ch.BaseURL)
+			for k, p := range profiles {
+				if cleanURL(k) == cu {
+					prof = p
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			key := fmt.Sprintf("channel-type-%d", ch.Type)
+			if p, ok := profiles[key]; ok {
+				prof = p
+				found = true
+			}
+		}
+		if found {
+			if prof.ChannelCostRatios != nil {
+				if cr, ok := prof.ChannelCostRatios[ch.Id]; ok && cr >= 0 {
+					return cr
+				}
+			}
+			if prof.GroupCostRatios != nil && group != "" {
+				if cr, ok := prof.GroupCostRatios[group]; ok && cr >= 0 {
+					return cr
+				}
+			}
+			if prof.DefaultCostRatio > 0 {
+				return prof.DefaultCostRatio
+			}
+		}
+	}
+	return 1.0
+}
+
+func computeMultiStageThreshold(baseMinTokens int, minNormalRatio float64) int {
+	if baseMinTokens <= 0 {
+		return 0
+	}
+	if minNormalRatio <= 0 {
+		// 存在 0x 自建免成本按量渠道时，始终优先免费按量渠道
+		return 1 << 30
+	}
+	// min_input_tokens 以 0.1x 渠道为基准；当 0.1x 不可用/报错，剩余最便宜按量渠道为 0.18x/0.2x/0.25x 时自动按比例下调阈值
+	scaled := int(float64(baseMinTokens) * (0.10 / minNormalRatio))
+	if scaled < 1000 {
+		return 1000
+	}
+	return scaled
+}
+
 func applyEstimatedInputTokensRouting(channels []int, group string, modelName string, filters []dto.ChannelFilter) []int {
 	if len(channels) <= 1 {
 		return channels
@@ -373,9 +442,14 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		return channels
 	}
 
-	var preferredPerCall []int
+	type perCallCandidate struct {
+		chId          int
+		baseMinTokens int
+	}
+	var perCallCandidates []perCallCandidate
 	var normalChannels []int
-	var deferredPerCall []int
+	minNormalRatio := -1.0
+
 	for _, chId := range channels {
 		ch, ok := channelsIDM[chId]
 		if !ok {
@@ -383,28 +457,45 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			continue
 		}
 		if minTokens, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule {
-			if estimatedInputTokens >= minTokens {
-				preferredPerCall = append(preferredPerCall, chId)
-			} else {
-				deferredPerCall = append(deferredPerCall, chId)
-			}
+			perCallCandidates = append(perCallCandidates, perCallCandidate{
+				chId:          chId,
+				baseMinTokens: minTokens,
+			})
 		} else {
 			normalChannels = append(normalChannels, chId)
+			cr := resolveChannelEffectiveCostRatio(ch, group)
+			if minNormalRatio < 0 || cr < minNormalRatio {
+				minNormalRatio = cr
+			}
 		}
 	}
 
-	// 大输入请求 (>= 阈值)：忽略常规优先级，直接优先路由到按次渠道
+	if len(perCallCandidates) == 0 {
+		return channels
+	}
+	// 若已没有可用的按量渠道（例如全部报错被排除），直接兜底走按次渠道
+	if len(normalChannels) == 0 {
+		out := make([]int, 0, len(perCallCandidates))
+		for _, c := range perCallCandidates {
+			out = append(out, c.chId)
+		}
+		return out
+	}
+
+	var preferredPerCall []int
+	for _, c := range perCallCandidates {
+		effectiveThreshold := computeMultiStageThreshold(c.baseMinTokens, minNormalRatio)
+		if estimatedInputTokens >= effectiveThreshold {
+			preferredPerCall = append(preferredPerCall, c.chId)
+		}
+	}
+
+	// 大输入请求 (>= 当前剩余最便宜按量渠道的多阶段阈值)：忽略常规优先级，直接优先路由到按次渠道
 	if len(preferredPerCall) > 0 {
 		return preferredPerCall
 	}
-	// 小输入请求 (< 阈值)：优先走按量渠道，避开按次渠道；若按量渠道全不可用再兜底
-	if len(normalChannels) > 0 {
-		return normalChannels
-	}
-	if len(deferredPerCall) > 0 {
-		return deferredPerCall
-	}
-	return channels
+	// 小输入请求：优先走按量渠道，避开按次渠道
+	return normalChannels
 }
 
 func HasMatchingPerCallChannelForInput(group string, modelName string, userId int, estimatedInputTokens int) bool {
@@ -433,12 +524,31 @@ func HasMatchingPerCallChannelForInput(group string, modelName string, userId in
 			}
 		}
 	}
+
+	minNormalRatio := -1.0
+	var perCallMinTokens []int
 	for _, chId := range pool {
 		ch, ok := channelsIDM[chId]
 		if !ok || ch.Status != common.ChannelStatusEnabled {
 			continue
 		}
-		if minTokens, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule && estimatedInputTokens >= minTokens {
+		if minTokens, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule {
+			perCallMinTokens = append(perCallMinTokens, minTokens)
+		} else {
+			cr := resolveChannelEffectiveCostRatio(ch, group)
+			if minNormalRatio < 0 || cr < minNormalRatio {
+				minNormalRatio = cr
+			}
+		}
+	}
+	if len(perCallMinTokens) == 0 {
+		return false
+	}
+	if minNormalRatio < 0 {
+		return true
+	}
+	for _, baseMin := range perCallMinTokens {
+		if estimatedInputTokens >= computeMultiStageThreshold(baseMin, minNormalRatio) {
 			return true
 		}
 	}
