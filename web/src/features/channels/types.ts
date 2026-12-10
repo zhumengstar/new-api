@@ -114,6 +114,7 @@ export const channelSchema = z.object({
         input_price: z.number().optional(),
         output_price: z.number().optional(),
         cost_ratio: z.number().optional(),
+        min_input_tokens: z.number().optional(),
       })
     )
     .optional(),

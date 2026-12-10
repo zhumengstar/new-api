@@ -31,6 +31,63 @@ type ModelRequest struct {
 	Group string `json:"group,omitempty"`
 }
 
+func estimateRequestInputTokensFromContext(c *gin.Context) int {
+	if c == nil {
+		return 0
+	}
+	body, err := common.GetRequestBody(c)
+	if err != nil || len(body) == 0 {
+		return 0
+	}
+	if len(body) < 16384 {
+		est := len(body) / 4
+		if est < 1 {
+			return 1
+		}
+		return est
+	}
+	// 大请求快速估算：跳过 base64 多媒体载荷（按 ~258 tokens 计），其余文本按 ASCII ~4B/tok、中文/UTF-8 ~2.5B/tok 估算
+	asciiBytes := 0
+	nonASCIIBytes := 0
+	mediaCount := 0
+	n := len(body)
+	for i := 0; i < n; i++ {
+		b := body[i]
+		if b == '"' && i+10 < n {
+			// 检测 "data:..." 或 "data":"..." 长 base64
+			if body[i+1] == 'd' && body[i+2] == 'a' && body[i+3] == 't' && body[i+4] == 'a' {
+				isDataURL := body[i+5] == ':'
+				isDataField := i+8 < n && body[i+5] == '"' && body[i+6] == ':' && body[i+7] == '"'
+				if isDataURL || isDataField {
+					start := i + 1
+					end := start
+					for end < n && body[end] != '"' {
+						if body[end] == '\\' && end+1 < n {
+							end++
+						}
+						end++
+					}
+					if end-start > 512 {
+						mediaCount++
+						i = end
+						continue
+					}
+				}
+			}
+		}
+		if b >= 0x80 {
+			nonASCIIBytes++
+		} else {
+			asciiBytes++
+		}
+	}
+	est := asciiBytes/4 + (nonASCIIBytes*2)/5 + mediaCount*258
+	if est < 1 {
+		return 1
+	}
+	return est
+}
+
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		if !c.GetBool("user_rpm_recorded") {
@@ -116,6 +173,13 @@ func Distribute() func(c *gin.Context) {
 					abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
 					return
 				}
+				estInputTokens := estimateRequestInputTokensFromContext(c)
+				if estInputTokens > 0 {
+					constraints.AddFilter(taskdto.ChannelFilter{
+						Kind:                 taskdto.FilterEstimatedInputTokens,
+						EstimatedInputTokens: estInputTokens,
+					})
+				}
 				var selectGroup string
 				usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 				// check path is /pg/chat/completions
@@ -144,6 +208,19 @@ func Distribute() func(c *gin.Context) {
 					isDesignatedUser := userId > 0 && model.IsUserRestrictedInGroup(usingGroup, userId) && model.IsUserAllowedChannelInGroup(usingGroup, userId, preferredChannelID)
 					if err == nil && preferred != nil && (preferred.Status == common.ChannelStatusEnabled || isDesignatedUser) {
 						affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelRequest.Model, constraints.Filters)
+						if affinitySatisfied && estInputTokens > 0 {
+							targetGroupForRule := usingGroup
+							if targetGroupForRule == "auto" {
+								targetGroupForRule = "*"
+							}
+							if minTokens, hasRule := model.ResolveChannelPerCallMinInputTokens(preferred, targetGroupForRule, modelRequest.Model); hasRule {
+								if estInputTokens < minTokens {
+									affinitySatisfied = false
+								}
+							} else if targetGroupForRule != "*" && model.HasMatchingPerCallChannelForInput(targetGroupForRule, modelRequest.Model, userId, estInputTokens) {
+								affinitySatisfied = false
+							}
+						}
 					}
 					if affinitySatisfied {
 						if usingGroup == "auto" {

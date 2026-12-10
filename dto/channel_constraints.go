@@ -36,8 +36,9 @@ type ChannelPin struct {
 type ChannelFilterKind string
 
 const (
-	FilterRequestPath        ChannelFilterKind = "request_path"
-	FilterTaskPluginIdentity ChannelFilterKind = "task_plugin_identity"
+	FilterRequestPath          ChannelFilterKind = "request_path"
+	FilterTaskPluginIdentity   ChannelFilterKind = "task_plugin_identity"
+	FilterEstimatedInputTokens ChannelFilterKind = "estimated_input_tokens"
 )
 
 type ChannelFilter struct {
@@ -46,6 +47,7 @@ type ChannelFilter struct {
 	TaskPluginKey          string
 	TaskPluginKeys         []string
 	TaskPluginChannelTypes []int
+	EstimatedInputTokens   int
 }
 
 type ChannelConstraints struct {

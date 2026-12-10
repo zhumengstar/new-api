@@ -270,6 +270,9 @@ func normalizeSourceModelCostRules(rules []SourceModelCostRule) []SourceModelCos
 				continue
 			}
 			cleanRule.Price = r.Price
+			if r.MinInputTokens > 0 {
+				cleanRule.MinInputTokens = r.MinInputTokens
+			}
 		}
 		out = append(out, cleanRule)
 	}

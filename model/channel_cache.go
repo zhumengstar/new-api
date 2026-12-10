@@ -315,6 +315,136 @@ func GetRandomSatisfiedChannelExcluding(
 	return GetRandomSatisfiedChannelForUserExcluding(group, model, 0, retry, filters, excludedChannelIds)
 }
 
+func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName string) (int, bool) {
+	if ch == nil {
+		return 0, false
+	}
+	profiles := GetCachedUpstreamSourceProfiles()
+	if len(profiles) == 0 {
+		return 0, false
+	}
+	cleanURL := func(raw string) string {
+		u := strings.ToLower(strings.TrimSpace(raw))
+		u = strings.TrimPrefix(u, "http://")
+		u = strings.TrimPrefix(u, "https://")
+		return strings.TrimRight(u, "/")
+	}
+	var prof SourceCostProfile
+	found := false
+	if ch.BaseURL != nil && strings.TrimSpace(*ch.BaseURL) != "" {
+		cu := cleanURL(*ch.BaseURL)
+		for k, p := range profiles {
+			if cleanURL(k) == cu {
+				prof = p
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		key := fmt.Sprintf("channel-type-%d", ch.Type)
+		if p, ok := profiles[key]; ok {
+			prof = p
+			found = true
+		}
+	}
+	if !found || len(prof.ModelCostRules) == 0 {
+		return 0, false
+	}
+	rule := matchSourceModelCostRule(prof.ModelCostRules, ch.Id, group, modelName)
+	if rule != nil && rule.Mode == "per_call" && rule.MinInputTokens > 0 {
+		return rule.MinInputTokens, true
+	}
+	return 0, false
+}
+
+func applyEstimatedInputTokensRouting(channels []int, group string, modelName string, filters []dto.ChannelFilter) []int {
+	if len(channels) <= 1 {
+		return channels
+	}
+	estimatedInputTokens := 0
+	for _, f := range filters {
+		if f.Kind == dto.FilterEstimatedInputTokens && f.EstimatedInputTokens > 0 {
+			estimatedInputTokens = f.EstimatedInputTokens
+			break
+		}
+	}
+	if estimatedInputTokens <= 0 {
+		return channels
+	}
+
+	var preferredPerCall []int
+	var normalChannels []int
+	var deferredPerCall []int
+	for _, chId := range channels {
+		ch, ok := channelsIDM[chId]
+		if !ok {
+			normalChannels = append(normalChannels, chId)
+			continue
+		}
+		if minTokens, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule {
+			if estimatedInputTokens >= minTokens {
+				preferredPerCall = append(preferredPerCall, chId)
+			} else {
+				deferredPerCall = append(deferredPerCall, chId)
+			}
+		} else {
+			normalChannels = append(normalChannels, chId)
+		}
+	}
+
+	// 大输入请求 (>= 阈值)：忽略常规优先级，直接优先路由到按次渠道
+	if len(preferredPerCall) > 0 {
+		return preferredPerCall
+	}
+	// 小输入请求 (< 阈值)：优先走按量渠道，避开按次渠道；若按量渠道全不可用再兜底
+	if len(normalChannels) > 0 {
+		return normalChannels
+	}
+	if len(deferredPerCall) > 0 {
+		return deferredPerCall
+	}
+	return channels
+}
+
+func HasMatchingPerCallChannelForInput(group string, modelName string, userId int, estimatedInputTokens int) bool {
+	if !common.MemoryCacheEnabled || estimatedInputTokens <= 0 {
+		return false
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+
+	var pool []int
+	isRestricted := userId > 0 && group2userRestricted != nil && group2userRestricted[group] != nil && group2userRestricted[group][userId]
+	if isRestricted {
+		if group2userModel2channels != nil && group2userModel2channels[group] != nil && group2userModel2channels[group][userId] != nil {
+			pool = group2userModel2channels[group][userId][modelName]
+			if len(pool) == 0 {
+				if norm := ratio_setting.RoutingMatchModelName(modelName); norm != "" && norm != modelName {
+					pool = group2userModel2channels[group][userId][norm]
+				}
+			}
+		}
+	} else if group2model2channels != nil && group2model2channels[group] != nil {
+		pool = group2model2channels[group][modelName]
+		if len(pool) == 0 {
+			if norm := ratio_setting.RoutingMatchModelName(modelName); norm != "" && norm != modelName {
+				pool = group2model2channels[group][norm]
+			}
+		}
+	}
+	for _, chId := range pool {
+		ch, ok := channelsIDM[chId]
+		if !ok || ch.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		if minTokens, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule && estimatedInputTokens >= minTokens {
+			return true
+		}
+	}
+	return false
+}
+
 // GetRandomSatisfiedChannelForUserExcluding selects a channel considering user restriction:
 // - Restricted users ONLY pick from their dedicated channel pool (even if disabled).
 // - Unrestricted users ONLY pick from the public enabled pool (never touching dedicated channels).
@@ -369,6 +499,7 @@ func GetRandomSatisfiedChannelForUserExcluding(
 	// First, filter candidates by constraints
 	channels, _ := filterCandidateIDs(candidatePool, model, filters)
 	channels = filterChannelsByExcludedChannelIds(channels, excludedChannelIds)
+	channels = applyEstimatedInputTokensRouting(channels, group, model, filters)
 
 	if len(channels) == 0 {
 		return nil, nil

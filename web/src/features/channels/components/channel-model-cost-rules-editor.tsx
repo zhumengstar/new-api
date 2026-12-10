@@ -35,6 +35,7 @@ export function ChannelModelCostRulesEditor({
     'per_call'
   )
   const [priceStr, setPriceStr] = useState('')
+  const [minInputTokensStr, setMinInputTokensStr] = useState('')
   const [inputPriceStr, setInputPriceStr] = useState('')
   const [outputPriceStr, setOutputPriceStr] = useState('')
   const [ratioStr, setRatioStr] = useState('')
@@ -93,6 +94,14 @@ export function ChannelModelCostRulesEditor({
         return
       }
       newRule.price = p
+      const minTok = Number(minInputTokensStr.trim() || '0')
+      if (!Number.isFinite(minTok) || minTok < 0) {
+        toast.error('请输入有效的输入 Token 阈值（非负整数）')
+        return
+      }
+      if (minTok > 0) {
+        newRule.min_input_tokens = Math.round(minTok)
+      }
     } else if (mode === 'per_token') {
       const ip = Number(inputPriceStr || '0')
       const op = Number(outputPriceStr || '0')
@@ -224,20 +233,36 @@ export function ChannelModelCostRulesEditor({
         </div>
 
         {mode === 'per_call' && (
-          <div className='flex-1 min-w-[140px]'>
-            <Label className='text-xs text-muted-foreground mb-1 block'>
-              每次请求成本 ($/次)
-            </Label>
-            <Input
-              type='number'
-              step='0.0001'
-              min='0'
-              placeholder='如 0.03 或 0.005'
-              value={priceStr}
-              onChange={(e) => setPriceStr(e.target.value)}
-              className='h-8 text-xs'
-            />
-          </div>
+          <>
+            <div className='flex-1 min-w-[130px]'>
+              <Label className='text-xs text-muted-foreground mb-1 block'>
+                每次请求成本 ($/次)
+              </Label>
+              <Input
+                type='number'
+                step='0.0001'
+                min='0'
+                placeholder='如 0.03 或 0.005'
+                value={priceStr}
+                onChange={(e) => setPriceStr(e.target.value)}
+                className='h-8 text-xs'
+              />
+            </div>
+            <div className='flex-1 min-w-[155px]'>
+              <Label className='text-xs text-muted-foreground mb-1 block'>
+                优先按次输入阈值 (tokens)
+              </Label>
+              <Input
+                type='number'
+                step='1000'
+                min='0'
+                placeholder='可选，如 55000'
+                value={minInputTokensStr}
+                onChange={(e) => setMinInputTokensStr(e.target.value)}
+                className='h-8 text-xs'
+              />
+            </div>
+          </>
         )}
 
         {mode === 'per_token' && (
@@ -330,6 +355,14 @@ export function ChannelModelCostRulesEditor({
                       `按量 $${r.input_price ?? 0} / $${r.output_price ?? 0} per M`}
                     {r.mode === 'ratio' && `独立倍率 ${r.cost_ratio ?? 0}x`}
                   </span>
+                  {r.mode === 'per_call' && (r.min_input_tokens ?? 0) > 0 && (
+                    <Badge
+                      variant='outline'
+                      className='border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-mono'
+                    >
+                      输入 &gt;= {r.min_input_tokens?.toLocaleString()} tokens 优先按次
+                    </Badge>
+                  )}
                 </div>
                 <Button
                   type='button'
