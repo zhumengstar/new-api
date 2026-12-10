@@ -112,14 +112,19 @@ export function CommonLogsStats() {
     const profitQuota = stats?.profit_quota ?? 0
     const sumCost = costQuota / 500_000
     const totalProfit = profitQuota / 500_000
-    const marginPercent = totalIncome > 0 ? (totalProfit / totalIncome) * 100 : 0
+    const marginPercent =
+      totalIncome > 0
+        ? (totalProfit / totalIncome) * 100
+        : sumCost > 0
+          ? -100
+          : 0
     return {
       totalIncome,
       sumCost,
       totalProfit,
       profitQuota,
       marginPercent,
-      hasData: (stats?.quota || 0) > 0,
+      hasData: (stats?.quota || 0) > 0 || costQuota > 0,
     }
   })()
 

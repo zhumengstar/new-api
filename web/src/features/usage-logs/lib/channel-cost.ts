@@ -83,14 +83,18 @@ export function formatRatioCompact(ratio: number | undefined | null): string {
 }
 
 export function formatCompactUSD(amount: number): string {
-  if (!Number.isFinite(amount) || amount <= 0) return '$0'
-  if (amount >= 1) {
-    return `$${amount.toFixed(4).replace(/\.?0+$/, '')}`
+  if (!Number.isFinite(amount) || amount === 0) return '$0'
+  const sign = amount < 0 ? '-' : ''
+  const abs = Math.abs(amount)
+  if (abs >= 1) {
+    return `${sign}$${abs.toFixed(4).replace(/\.?0+$/, '')}`
   }
-  if (amount >= 0.01) {
-    return `$${amount.toFixed(4).replace(/\.?0+$/, '')}`
+  if (abs >= 0.01) {
+    return `${sign}$${abs.toFixed(4).replace(/\.?0+$/, '')}`
   }
-  return `$${amount.toFixed(6).replace(/\.?0+$/, '')}`
+  const formatted = abs.toFixed(6).replace(/\.?0+$/, '')
+  if (formatted === '0') return '$0'
+  return `${sign}$${formatted}`
 }
 
 function normalizeModelForMatch(model: string): string {
