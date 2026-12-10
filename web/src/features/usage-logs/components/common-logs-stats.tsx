@@ -121,6 +121,7 @@ export function CommonLogsStats() {
     return {
       totalIncome,
       sumCost,
+      costQuota,
       totalProfit,
       profitQuota,
       marginPercent,
@@ -148,6 +149,22 @@ export function CommonLogsStats() {
         cardClass='border-sky-500/20 bg-sky-500/[0.06]'
         valueClass='text-sky-700 dark:text-sky-300'
       />
+      {isAdmin && todayProfitSummary && (
+        <StatBadge
+          label='总成本'
+          value={
+            sensitiveVisible
+              ? todayProfitSummary.hasData
+                ? formatLogQuota(todayProfitSummary.costQuota)
+                : '$0'
+              : '••••'
+          }
+          accent='bg-amber-500'
+          cardClass='border-amber-500/20 bg-amber-500/[0.06]'
+          valueClass='text-amber-700 dark:text-amber-300'
+          title={`【当前筛选区间成本统计 (按日志费用渠道倍率/单价精确核算)】\n总流水: $${todayProfitSummary.totalIncome.toFixed(4)}\n外采总成本: $${todayProfitSummary.sumCost.toFixed(4)}\n净利润: $${todayProfitSummary.totalProfit.toFixed(4)} (${todayProfitSummary.marginPercent.toFixed(1)}%)`}
+        />
+      )}
       {isAdmin && todayProfitSummary && (
         <StatBadge
           label={t('Profit', '利润')}
