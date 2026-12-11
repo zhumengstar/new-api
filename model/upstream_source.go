@@ -162,6 +162,7 @@ type SourceModelCostRule struct {
 	Mode             string   `json:"mode"`                         // "per_call" (按次 $/次), "per_token" (按量 $/M tokens), "ratio" (按模型独立倍率 x)
 	Price            float64  `json:"price,omitempty"`              // mode == "per_call" 时的单次成本 ($/次)
 	MinInputTokens   int      `json:"min_input_tokens,omitempty"`   // mode == "per_call" 时输入 >= 该 token 数优先走此按次渠道（0=不启用）
+	StrictMinInput   bool     `json:"strict_min_input,omitempty"`   // true 时严格限制：输入未达 MinInputTokens 绝不路由到此渠道（含兜底）
 	InputPrice       float64  `json:"input_price,omitempty"`        // mode == "per_token" 时的输入成本 ($/1M tokens)
 	OutputPrice      float64  `json:"output_price,omitempty"`       // mode == "per_token" 时的输出成本 ($/1M tokens)
 	CostRatio        float64  `json:"cost_ratio,omitempty"`         // mode == "ratio" 时的模型独立成本倍率 (x)

@@ -36,6 +36,7 @@ export function ChannelModelCostRulesEditor({
   )
   const [priceStr, setPriceStr] = useState('')
   const [minInputTokensStr, setMinInputTokensStr] = useState('')
+  const [strictMinInput, setStrictMinInput] = useState(false)
   const [inputPriceStr, setInputPriceStr] = useState('')
   const [outputPriceStr, setOutputPriceStr] = useState('')
   const [ratioStr, setRatioStr] = useState('')
@@ -101,6 +102,9 @@ export function ChannelModelCostRulesEditor({
       }
       if (minTok > 0) {
         newRule.min_input_tokens = Math.round(minTok)
+        if (strictMinInput) {
+          newRule.strict_min_input = true
+        }
       }
     } else if (mode === 'per_token') {
       const ip = Number(inputPriceStr || '0')
@@ -262,6 +266,15 @@ export function ChannelModelCostRulesEditor({
                 className='h-8 text-xs'
               />
             </div>
+            <label className='flex items-center gap-1.5 h-8 px-2 rounded border bg-background text-xs cursor-pointer select-none'>
+              <input
+                type='checkbox'
+                checked={strictMinInput}
+                onChange={(e) => setStrictMinInput(e.target.checked)}
+                className='accent-primary'
+              />
+              <span>严格阈值（不参与小单兜底）</span>
+            </label>
           </>
         )}
 
@@ -360,7 +373,8 @@ export function ChannelModelCostRulesEditor({
                       variant='outline'
                       className='border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[11px] font-mono'
                     >
-                      输入 &gt;= {r.min_input_tokens?.toLocaleString()} tokens 优先按次
+                      输入 &gt;= {r.min_input_tokens?.toLocaleString()} tokens{' '}
+                      {r.strict_min_input ? '严格限定' : '优先按次'}
                     </Badge>
                   )}
                 </div>

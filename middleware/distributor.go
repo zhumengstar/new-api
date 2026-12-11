@@ -243,7 +243,7 @@ func Distribute() func(c *gin.Context) {
 							if targetGroupForRule == "auto" {
 								targetGroupForRule = "*"
 							}
-							if minTokens, hasRule := model.ResolveChannelPerCallMinInputTokens(preferred, targetGroupForRule, modelRequest.Model); hasRule {
+							if minTokens, _, hasRule := model.ResolveChannelPerCallMinInputTokens(preferred, targetGroupForRule, modelRequest.Model); hasRule {
 								if estInputTokens < minTokens {
 									affinitySatisfied = false
 								}

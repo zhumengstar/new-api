@@ -315,13 +315,13 @@ func GetRandomSatisfiedChannelExcluding(
 	return GetRandomSatisfiedChannelForUserExcluding(group, model, 0, retry, filters, excludedChannelIds)
 }
 
-func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName string) (int, bool) {
+func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName string) (int, bool, bool) {
 	if ch == nil {
-		return 0, false
+		return 0, false, false
 	}
 	profiles := GetCachedUpstreamSourceProfiles()
 	if len(profiles) == 0 {
-		return 0, false
+		return 0, false, false
 	}
 	cleanURL := func(raw string) string {
 		u := strings.ToLower(strings.TrimSpace(raw))
@@ -349,13 +349,13 @@ func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName st
 		}
 	}
 	if !found || len(prof.ModelCostRules) == 0 {
-		return 0, false
+		return 0, false, false
 	}
 	rule := matchSourceModelCostRule(prof.ModelCostRules, ch.Id, group, modelName)
 	if rule != nil && rule.Mode == "per_call" && rule.MinInputTokens > 0 {
-		return rule.MinInputTokens, true
+		return rule.MinInputTokens, rule.StrictMinInput, true
 	}
-	return 0, false
+	return 0, false, false
 }
 
 func resolveChannelEffectiveCostRatio(ch *Channel, group string) float64 {
@@ -428,7 +428,7 @@ func computeMultiStageThreshold(baseMinTokens int, minNormalRatio float64) int {
 }
 
 func applyEstimatedInputTokensRouting(channels []int, group string, modelName string, filters []dto.ChannelFilter) []int {
-	if len(channels) <= 1 {
+	if len(channels) == 0 {
 		return channels
 	}
 	estimatedInputTokens := 0
@@ -438,13 +438,11 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			break
 		}
 	}
-	if estimatedInputTokens <= 0 {
-		return channels
-	}
 
 	type perCallCandidate struct {
 		chId          int
 		baseMinTokens int
+		strict        bool
 	}
 	var perCallCandidates []perCallCandidate
 	var normalChannels []int
@@ -456,10 +454,11 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			normalChannels = append(normalChannels, chId)
 			continue
 		}
-		if minTokens, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule {
+		if minTokens, strict, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule {
 			perCallCandidates = append(perCallCandidates, perCallCandidate{
 				chId:          chId,
 				baseMinTokens: minTokens,
+				strict:        strict,
 			})
 		} else {
 			normalChannels = append(normalChannels, chId)
@@ -473,20 +472,30 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 	if len(perCallCandidates) == 0 {
 		return channels
 	}
-	// 若已没有可用的按量渠道（例如全部报错被排除），直接兜底走按次渠道
-	if len(normalChannels) == 0 {
-		out := make([]int, 0, len(perCallCandidates))
+
+	// 若未获取到输入估算（<=0），严格限制的按次渠道绝不参与路由，仅保留非严格渠道与普通渠道
+	if estimatedInputTokens <= 0 {
+		out := make([]int, 0, len(channels))
+		out = append(out, normalChannels...)
 		for _, c := range perCallCandidates {
-			out = append(out, c.chId)
+			if !c.strict {
+				out = append(out, c.chId)
+			}
 		}
 		return out
 	}
 
 	var preferredPerCall []int
+	var nonStrictFallback []int
 	for _, c := range perCallCandidates {
-		effectiveThreshold := computeMultiStageThreshold(c.baseMinTokens, minNormalRatio)
+		effectiveThreshold := c.baseMinTokens
+		if minNormalRatio >= 0 {
+			effectiveThreshold = computeMultiStageThreshold(c.baseMinTokens, minNormalRatio)
+		}
 		if estimatedInputTokens >= effectiveThreshold {
 			preferredPerCall = append(preferredPerCall, c.chId)
+		} else if !c.strict {
+			nonStrictFallback = append(nonStrictFallback, c.chId)
 		}
 	}
 
@@ -495,7 +504,11 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		return preferredPerCall
 	}
 	// 小输入请求：优先走按量渠道，避开按次渠道
-	return normalChannels
+	if len(normalChannels) > 0 {
+		return normalChannels
+	}
+	// 无可用按量渠道时：仅允许非 strict 的按次渠道兜底，strict_min_input=true 的渠道绝不承接小请求
+	return nonStrictFallback
 }
 
 func HasMatchingPerCallChannelForInput(group string, modelName string, userId int, estimatedInputTokens int) bool {
@@ -532,7 +545,7 @@ func HasMatchingPerCallChannelForInput(group string, modelName string, userId in
 		if !ok || ch.Status != common.ChannelStatusEnabled {
 			continue
 		}
-		if minTokens, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule {
+		if minTokens, _, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule {
 			perCallMinTokens = append(perCallMinTokens, minTokens)
 		} else {
 			cr := resolveChannelEffectiveCostRatio(ch, group)
