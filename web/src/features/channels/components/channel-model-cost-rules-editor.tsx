@@ -64,6 +64,7 @@ export function ChannelModelCostRulesEditor({
         queryKey: channelsQueryKeys.detail(channelId),
       })
       queryClient.invalidateQueries({ queryKey: ['channel-sources'] })
+      queryClient.invalidateQueries({ queryKey: ['channel-sources-list'] })
       toast.success('模型成本单价已保存（已覆盖渠道倍率）')
     } catch (err) {
       handleServerError(err, '保存模型成本单价失败')
