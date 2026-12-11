@@ -234,6 +234,7 @@ func Distribute() func(c *gin.Context) {
 					constraints.AddFilter(taskdto.ChannelFilter{
 						Kind:                 taskdto.FilterEstimatedInputTokens,
 						EstimatedInputTokens: estInputTokens,
+						UserId:               c.GetInt("id"),
 					})
 				}
 				var selectGroup string
@@ -272,7 +273,16 @@ func Distribute() func(c *gin.Context) {
 							if usingGroup == "Gemini组" {
 								// Gemini组 启用实时最低成本路由：每笔请求重新按实时成本比价，不被旧亲和锁定
 								affinitySatisfied = false
-							} else if minTokens, _, hasRule := model.ResolveChannelPerCallMinInputTokens(preferred, targetGroupForRule, modelRequest.Model); hasRule {
+							} else if minTokens, strict, hasRule := model.ResolveChannelPerCallMinInputTokens(preferred, targetGroupForRule, modelRequest.Model); hasRule {
+								if userThresh, hasUserThresh := model.ResolveUserPerCallMinInputTokens(userId, modelRequest.Model); hasUserThresh {
+									if strict {
+										if userThresh > minTokens {
+											minTokens = userThresh
+										}
+									} else {
+										minTokens = userThresh
+									}
+								}
 								if estInputTokens < minTokens {
 									affinitySatisfied = false
 								}

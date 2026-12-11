@@ -971,9 +971,10 @@ func UpdateUser(c *gin.Context) {
 		UserModelPrices           map[string]float64          `json:"user_model_prices"`
 		UserModelPriceRules       []dto.UserModelPriceRule    `json:"user_model_price_rules"`
 		DisabledGroups            *[]string                   `json:"disabled_groups"`
-		UserGroupChannels         map[string][]int            `json:"user_group_channels"`
-		UserChannelModelRules     []dto.UserChannelModelRule  `json:"user_channel_model_rules"`
-		UserDisabledChannelModels map[string][]string         `json:"user_disabled_channel_models"`
+		UserGroupChannels         map[string][]int               `json:"user_group_channels"`
+		UserChannelModelRules     []dto.UserChannelModelRule     `json:"user_channel_model_rules"`
+		UserDisabledChannelModels map[string][]string            `json:"user_disabled_channel_models"`
+		UserPerCallThresholds     []dto.UserPerCallThresholdRule `json:"user_per_call_thresholds"`
 	}
 	err := common.DecodeJson(c.Request.Body, &request)
 	updatedUser := request.User
@@ -1043,8 +1044,35 @@ func UpdateUser(c *gin.Context) {
 		}
 		normalizedUserModelPriceRules = normalizedRules
 	}
-	if request.UserGroupRatios != nil || request.UserModelPriceRules != nil || request.UserModelPrices != nil || request.DisabledGroups != nil || request.UserGroupChannels != nil || request.UserChannelModelRules != nil || request.UserDisabledChannelModels != nil {
+	if request.UserGroupRatios != nil || request.UserModelPriceRules != nil || request.UserModelPrices != nil || request.DisabledGroups != nil || request.UserGroupChannels != nil || request.UserChannelModelRules != nil || request.UserDisabledChannelModels != nil || request.UserPerCallThresholds != nil {
 		userSetting := originUser.GetSetting()
+		if request.UserPerCallThresholds != nil {
+			cleanThresholds := make([]dto.UserPerCallThresholdRule, 0, len(request.UserPerCallThresholds))
+			for _, r := range request.UserPerCallThresholds {
+				if r.MinInputTokens < 0 || len(r.Models) == 0 {
+					continue
+				}
+				seenModels := make(map[string]struct{}, len(r.Models))
+				cleanModels := make([]string, 0, len(r.Models))
+				for _, m := range r.Models {
+					m = strings.TrimSpace(m)
+					if m == "" {
+						continue
+					}
+					if _, exists := seenModels[m]; !exists {
+						seenModels[m] = struct{}{}
+						cleanModels = append(cleanModels, m)
+					}
+				}
+				if len(cleanModels) > 0 {
+					cleanThresholds = append(cleanThresholds, dto.UserPerCallThresholdRule{
+						Models:         cleanModels,
+						MinInputTokens: r.MinInputTokens,
+					})
+				}
+			}
+			userSetting.UserPerCallThresholds = cleanThresholds
+		}
 		if request.UserChannelModelRules != nil || request.UserDisabledChannelModels != nil {
 			cleanRules := make([]dto.UserChannelModelRule, 0)
 			for _, r := range request.UserChannelModelRules {

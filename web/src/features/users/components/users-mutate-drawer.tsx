@@ -225,6 +225,10 @@ export function UsersMutateDrawer({
   const [draftBlockModels, setDraftBlockModels] = useState<string[]>([])
   const [draftBlockRemark, setDraftBlockRemark] = useState('')
 
+  // User per-call min_input_tokens threshold rules state
+  const [draftThresholdModels, setDraftThresholdModels] = useState<string[]>([])
+  const [draftThresholdTokens, setDraftThresholdTokens] = useState<string>('')
+
   const allChannelsMap = useMemo(() => {
     const map = new Map<number, { id: number; name: string; status: number; models?: string; group?: string }>()
     for (const [groupName, meta] of Object.entries(groupMeta)) {
@@ -2056,6 +2060,153 @@ export function UsersMutateDrawer({
                       </div>
                     </div>
                   )}
+
+                  {/* Per-Call Model Min Input Token Thresholds (Per User) */}
+                  <div className='rounded-xl border border-primary/20 bg-primary/5 p-4 space-y-3 dark:border-primary/30 dark:bg-primary/10'>
+                    <div className='flex items-center justify-between'>
+                      <div>
+                        <span className='font-medium text-sm text-foreground'>
+                          {t('按次模型输入 Token 阈值（按用户）')}
+                        </span>
+                        <p className='text-[11px] text-muted-foreground mt-0.5'>
+                          {t('针对该用户单独设置触发按次渠道的最小预估输入 Token 数，覆盖默认多阶段阈值以最大化利润')}
+                        </p>
+                      </div>
+                      <Badge variant='outline' className='text-xs font-mono text-primary border-primary/30 shrink-0'>
+                        {(form.watch('user_per_call_thresholds') || []).length} 条规则
+                      </Badge>
+                    </div>
+
+                    <div className='grid grid-cols-1 sm:grid-cols-12 gap-2 items-end'>
+                      <div className='sm:col-span-6 space-y-1'>
+                        <Label className='text-[11px] text-muted-foreground'>
+                          {t('模型（支持 *）')}
+                        </Label>
+                        <MultiSelect
+                          options={Array.from(
+                            new Set([
+                              '*',
+                              ...availableModelsForBlock.map((o) => o.value),
+                              ...perCallModels.map((p) => p.model),
+                            ])
+                          ).map((m) => ({ label: m, value: m }))}
+                          value={draftThresholdModels}
+                          onChange={setDraftThresholdModels}
+                          placeholder={t('选择模型（如 gemini-4-neon）')}
+                          className='min-h-8 text-xs bg-background'
+                          maxVisibleChips={2}
+                        />
+                      </div>
+                      <div className='sm:col-span-3 space-y-1'>
+                        <Label className='text-[11px] text-muted-foreground'>
+                          {t('最小输入 Tokens')}
+                        </Label>
+                        <Input
+                          type='number'
+                          min={0}
+                          step={1000}
+                          placeholder='如 50000'
+                          value={draftThresholdTokens}
+                          onChange={(e) => setDraftThresholdTokens(e.target.value)}
+                          className='h-8 text-xs bg-background font-mono'
+                        />
+                      </div>
+                      <div className='sm:col-span-3'>
+                        <Button
+                          type='button'
+                          size='sm'
+                          className='h-8 w-full text-xs'
+                          onClick={() => {
+                            if (draftThresholdModels.length === 0) {
+                              toast.error(t('请至少选择一个模型'))
+                              return
+                            }
+                            const tokensNum = Math.round(Number(draftThresholdTokens))
+                            if (!Number.isFinite(tokensNum) || tokensNum < 0) {
+                              toast.error(t('阈值必须为非负整数'))
+                              return
+                            }
+                            const current = form.getValues('user_per_call_thresholds') || []
+                            const next = current
+                              .map((r) => ({
+                                ...r,
+                                models: r.models.filter((m) => !draftThresholdModels.includes(m)),
+                              }))
+                              .filter((r) => r.models.length > 0)
+                            next.push({
+                              models: [...draftThresholdModels],
+                              min_input_tokens: tokensNum,
+                            })
+                            form.setValue('user_per_call_thresholds', next)
+                            setDraftThresholdModels([])
+                            setDraftThresholdTokens('')
+                          }}
+                        >
+                          <Plus className='size-3.5 mr-1' />
+                          {t('添加阈值')}
+                        </Button>
+                      </div>
+                    </div>
+
+                    {(form.watch('user_per_call_thresholds') || []).length > 0 && (
+                      <div className='space-y-1.5 max-h-48 overflow-y-auto pr-1 pt-1 border-t border-border/50'>
+                        {(form.watch('user_per_call_thresholds') || []).map((rule, idx) => (
+                          <div
+                            key={`thresh-${idx}`}
+                            className='flex items-center justify-between gap-2 rounded-lg bg-background p-2 text-xs border border-border/70'
+                          >
+                            <div className='flex flex-wrap gap-1 min-w-0 flex-1'>
+                              {rule.models.map((m) => (
+                                <Badge
+                                  key={m}
+                                  variant='secondary'
+                                  className='h-5 px-1.5 text-[10px] font-mono'
+                                >
+                                  {m}
+                                </Badge>
+                              ))}
+                            </div>
+                            <div className='flex items-center gap-1.5 shrink-0'>
+                              <span className='text-[10px] text-muted-foreground'>&gt;=</span>
+                              <Input
+                                type='number'
+                                min={0}
+                                step={1000}
+                                value={rule.min_input_tokens}
+                                onChange={(e) => {
+                                  const val = Math.max(0, Math.round(Number(e.target.value || 0)))
+                                  const current = form.getValues('user_per_call_thresholds') || []
+                                  form.setValue(
+                                    'user_per_call_thresholds',
+                                    current.map((item, i) =>
+                                      i === idx ? { ...item, min_input_tokens: val } : item
+                                    )
+                                  )
+                                }}
+                                className='h-7 w-24 text-xs font-mono px-2'
+                              />
+                              <span className='text-[10px] text-muted-foreground'>tok</span>
+                              <Button
+                                type='button'
+                                variant='ghost'
+                                size='icon'
+                                className='size-7 text-destructive hover:text-destructive'
+                                onClick={() => {
+                                  const current = form.getValues('user_per_call_thresholds') || []
+                                  form.setValue(
+                                    'user_per_call_thresholds',
+                                    current.filter((_, i) => i !== idx)
+                                  )
+                                }}
+                              >
+                                <Trash2 className='size-3.5' />
+                              </Button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
 
                   {/* Channel Model Block Rules */}
                   <div className='rounded-xl border border-destructive/20 bg-destructive/5 p-4 space-y-3 dark:border-destructive/30 dark:bg-destructive/10'>

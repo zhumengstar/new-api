@@ -13,6 +13,11 @@ type UserChannelModelRule struct {
 	Remark    string   `json:"remark,omitempty"`// 备注原因
 }
 
+type UserPerCallThresholdRule struct {
+	Models         []string `json:"models"`           // 适用模型列表（支持 "*" 通配符）
+	MinInputTokens int      `json:"min_input_tokens"` // 触发按次渠道的最小预估输入 Token 阈值
+}
+
 type UserSetting struct {
 	NotifyType                       string               `json:"notify_type,omitempty"`                          // QuotaWarningType 额度预警类型
 	QuotaWarningThreshold            float64              `json:"quota_warning_threshold,omitempty"`              // QuotaWarningThreshold 额度预警阈值
@@ -33,8 +38,9 @@ type UserSetting struct {
 	UserModelPrices                  map[string]float64   `json:"user_model_prices,omitempty"`                    // 用户专属按次模型价格
 	UserModelPriceRules              []UserModelPriceRule `json:"user_model_price_rules,omitempty"`               // 用户按分组设置的专属按次模型价格
 	DisabledGroups                   []string             `json:"disabled_groups,omitempty"`                      // 用户被置灰/禁用的分组列表
-	UserGroupChannels                map[string][]int        `json:"user_group_channels,omitempty"`                  // 用户按分组限定的渠道ID列表
-	UserChannelModelRules            []UserChannelModelRule  `json:"user_channel_model_rules,omitempty"`             // 用户在指定渠道上禁用的模型列表规则
+	UserGroupChannels                map[string][]int           `json:"user_group_channels,omitempty"`                  // 用户按分组限定的渠道ID列表
+	UserChannelModelRules            []UserChannelModelRule     `json:"user_channel_model_rules,omitempty"`             // 用户在指定渠道上禁用的模型列表规则
+	UserPerCallThresholds            []UserPerCallThresholdRule `json:"user_per_call_thresholds,omitempty"`             // 用户按模型设置的按次渠道最小输入Token阈值
 }
 
 var (

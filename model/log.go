@@ -2289,4 +2289,86 @@ func GetModelAvgOutputTokens(modelName string) int {
 	return defaultAvgOut
 }
 
+var (
+	userModelAvgOutputMu         sync.RWMutex
+	userModelAvgOutputCache      map[int]map[string]int
+	userModelAvgOutputAt         int64
+	userModelAvgOutputRefreshing bool
+)
+
+// GetUserOrModelAvgOutputTokens 优先返回指定用户在近7天该模型的平均输出 Token 数（至少10条样本，5分钟非阻塞缓存），不足则回退到全局模型平均输出
+func GetUserOrModelAvgOutputTokens(userId int, modelName string) int {
+	if userId <= 0 {
+		return GetModelAvgOutputTokens(modelName)
+	}
+	now := time.Now().Unix()
+
+	userModelAvgOutputMu.RLock()
+	cached := userModelAvgOutputCache
+	stale := cached == nil || now-userModelAvgOutputAt >= 300
+	refreshing := userModelAvgOutputRefreshing
+	userModelAvgOutputMu.RUnlock()
+
+	if stale && !refreshing && LOG_DB != nil {
+		userModelAvgOutputMu.Lock()
+		if !userModelAvgOutputRefreshing && (userModelAvgOutputCache == nil || now-userModelAvgOutputAt >= 300) {
+			userModelAvgOutputRefreshing = true
+			go func() {
+				defer func() {
+					userModelAvgOutputMu.Lock()
+					userModelAvgOutputRefreshing = false
+					userModelAvgOutputMu.Unlock()
+				}()
+				type row struct {
+					UserId    int    `gorm:"column:user_id"`
+					ModelName string `gorm:"column:model_name"`
+					AvgOut    int    `gorm:"column:avg_out"`
+				}
+				var rows []row
+				cutoff := time.Now().Unix() - 7*86400
+				err := LOG_DB.Table("logs").
+					Select("user_id, model_name, COALESCE(ROUND(AVG(completion_tokens)), 1500) AS avg_out").
+					Where("type = ? AND user_id > 0 AND completion_tokens > 0 AND created_at >= ?", LogTypeConsume, cutoff).
+					Group("user_id, model_name").
+					Having("COUNT(*) >= 10").
+					Scan(&rows).Error
+				if err == nil {
+					next := make(map[int]map[string]int)
+					for _, r := range rows {
+						if r.UserId <= 0 || r.ModelName == "" || r.AvgOut <= 0 {
+							continue
+						}
+						mKey := strings.ToLower(strings.TrimSpace(r.ModelName))
+						if next[r.UserId] == nil {
+							next[r.UserId] = make(map[string]int)
+						}
+						next[r.UserId][mKey] = r.AvgOut
+					}
+					userModelAvgOutputMu.Lock()
+					userModelAvgOutputCache = next
+					userModelAvgOutputAt = time.Now().Unix()
+					userModelAvgOutputMu.Unlock()
+				}
+			}()
+		}
+		userModelAvgOutputMu.Unlock()
+	}
+
+	if cached != nil {
+		if userMap := cached[userId]; userMap != nil {
+			key := strings.ToLower(strings.TrimSpace(modelName))
+			if v, ok := userMap[key]; ok && v > 0 {
+				return v
+			}
+			if norm := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(modelName, "-c"))); norm != "" {
+				if v, ok := userMap[norm]; ok && v > 0 {
+					return v
+				}
+			}
+		}
+	}
+	return GetModelAvgOutputTokens(modelName)
+}
+
+
 

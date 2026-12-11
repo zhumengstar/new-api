@@ -155,8 +155,14 @@ export interface UserFormData {
   disabled_groups?: string[]
   user_group_channels?: Record<string, number[]>
   user_channel_model_rules?: UserChannelModelRule[]
+  user_per_call_thresholds?: UserPerCallThresholdRule[]
   remark?: string // Only used when updating user
   admin_permissions?: AdminPermissionMatrix
+}
+
+export interface UserPerCallThresholdRule {
+  models: string[]
+  min_input_tokens: number
 }
 
 export interface UserChannelModelRule {

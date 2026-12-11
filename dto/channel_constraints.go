@@ -48,6 +48,7 @@ type ChannelFilter struct {
 	TaskPluginKeys         []string
 	TaskPluginChannelTypes []int
 	EstimatedInputTokens   int
+	UserId                 int
 }
 
 type ChannelConstraints struct {

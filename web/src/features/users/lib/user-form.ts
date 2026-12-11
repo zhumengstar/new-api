@@ -27,7 +27,7 @@ import { quotaUnitsToDollars } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 
 import { DEFAULT_GROUP } from '../constants'
-import { type UserFormData, type User, type UserModelPriceRule, type UserChannelModelRule } from '../types'
+import { type UserFormData, type User, type UserModelPriceRule, type UserChannelModelRule, type UserPerCallThresholdRule } from '../types'
 
 // ============================================================================
 // Form Schema
@@ -46,6 +46,11 @@ export const userChannelModelRuleSchema = z.object({
   remark: z.string().optional(),
 })
 
+export const userPerCallThresholdRuleSchema = z.object({
+  models: z.array(z.string()).min(1),
+  min_input_tokens: z.number().int().min(0),
+})
+
 export const userFormSchema = z.object({
   username: z.string().min(1, 'Username is required'),
   display_name: z.string().optional(),
@@ -58,6 +63,7 @@ export const userFormSchema = z.object({
   disabled_groups: z.array(z.string()).optional(),
   user_group_channels: z.record(z.string(), z.array(z.number())).optional(),
   user_channel_model_rules: z.array(userChannelModelRuleSchema).optional(),
+  user_per_call_thresholds: z.array(userPerCallThresholdRuleSchema).optional(),
   remark: z.string().optional(),
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
@@ -82,6 +88,7 @@ export const USER_FORM_DEFAULT_VALUES: UserFormValues = {
   disabled_groups: [],
   user_group_channels: {},
   user_channel_model_rules: [],
+  user_per_call_thresholds: [],
   remark: '',
   // Filled against the backend catalog at render time; see UsersMutateDrawer.
   admin_permissions: {},
@@ -195,6 +202,33 @@ export function parseUserModelPriceRules(
   }
 }
 
+export function parseUserPerCallThresholds(
+  setting?: string
+): UserPerCallThresholdRule[] {
+  if (!setting) return []
+  try {
+    const parsed = typeof setting === 'string' ? JSON.parse(setting) : setting
+    if (!Array.isArray(parsed?.user_per_call_thresholds)) return []
+    return parsed.user_per_call_thresholds
+      .map((r: any) => ({
+        models: Array.from(
+          new Set(
+            (Array.isArray(r?.models) ? r.models : [])
+              .map((m: any) => String(m).trim())
+              .filter(Boolean)
+          )
+        ),
+        min_input_tokens: Math.max(0, Math.round(Number(r?.min_input_tokens ?? 0))),
+      }))
+      .filter(
+        (r: UserPerCallThresholdRule) =>
+          r.models.length > 0 && Number.isFinite(r.min_input_tokens) && r.min_input_tokens >= 0
+      )
+  } catch {
+    return []
+  }
+}
+
 export function parseUserChannelModelRules(
   setting?: string
 ): UserChannelModelRule[] {
@@ -269,6 +303,7 @@ export function transformFormDataToPayload(
     payload.disabled_groups = data.disabled_groups
     payload.user_group_channels = data.user_group_channels
     payload.user_channel_model_rules = data.user_channel_model_rules
+    payload.user_per_call_thresholds = data.user_per_call_thresholds
     payload.remark = data.remark || undefined
     payload.id = userId
   }
@@ -291,6 +326,7 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
   const disabledGroups = parseUserDisabledGroups(user.setting)
   const groupChannels = parseUserGroupChannels(user.setting)
   const channelModelRules = parseUserChannelModelRules(user.setting)
+  const perCallThresholds = parseUserPerCallThresholds(user.setting)
 
   return {
     username: user.username,
@@ -304,6 +340,7 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     disabled_groups: disabledGroups,
     user_group_channels: groupChannels,
     user_channel_model_rules: channelModelRules,
+    user_per_call_thresholds: perCallThresholds,
     remark: user.remark || '',
     admin_permissions: user.admin_permissions ?? {},
   }

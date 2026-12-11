@@ -448,17 +448,64 @@ func computeMultiStageThreshold(baseMinTokens int, minNormalRatio float64) int {
 	return scaled
 }
 
+func ResolveUserPerCallMinInputTokens(userId int, modelName string) (int, bool) {
+	if userId <= 0 {
+		return 0, false
+	}
+	u, err := GetUserCache(userId)
+	if err != nil || u == nil {
+		return 0, false
+	}
+	setting := u.GetSetting()
+	if len(setting.UserPerCallThresholds) == 0 {
+		return 0, false
+	}
+	targetModel := strings.TrimSpace(modelName)
+	normTarget := strings.TrimSpace(ratio_setting.RoutingMatchModelName(targetModel))
+	wildcardFound := false
+	wildcardVal := 0
+	for _, rule := range setting.UserPerCallThresholds {
+		if rule.MinInputTokens < 0 || len(rule.Models) == 0 {
+			continue
+		}
+		for _, m := range rule.Models {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
+			if m == "*" {
+				wildcardFound = true
+				wildcardVal = rule.MinInputTokens
+				continue
+			}
+			if strings.EqualFold(m, targetModel) || (normTarget != "" && strings.EqualFold(m, normTarget)) {
+				return rule.MinInputTokens, true
+			}
+		}
+	}
+	if wildcardFound {
+		return wildcardVal, true
+	}
+	return 0, false
+}
+
 func applyEstimatedInputTokensRouting(channels []int, group string, modelName string, filters []dto.ChannelFilter) []int {
 	if len(channels) == 0 {
 		return channels
 	}
 	estimatedInputTokens := 0
+	userId := 0
 	for _, f := range filters {
-		if f.Kind == dto.FilterEstimatedInputTokens && f.EstimatedInputTokens > 0 {
-			estimatedInputTokens = f.EstimatedInputTokens
-			break
+		if f.Kind == dto.FilterEstimatedInputTokens {
+			if f.EstimatedInputTokens > 0 {
+				estimatedInputTokens = f.EstimatedInputTokens
+			}
+			if f.UserId > 0 {
+				userId = f.UserId
+			}
 		}
 	}
+	userThreshold, hasUserThreshold := ResolveUserPerCallMinInputTokens(userId, modelName)
 
 	type perCallCandidate struct {
 		chId          int
@@ -508,12 +555,13 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 
 	// Gemini组 启用实时最低美元成本路由器：把按次、按量与按倍率渠道统一折算为单笔预估成本，选成本最低者（失败重试时自动顺延次低成本）
 	if group == "Gemini组" {
-		avgOut := GetModelAvgOutputTokens(modelName)
+		avgOut := GetUserOrModelAvgOutputTokens(userId, modelName)
 		type costCandidate struct {
 			chId int
 			cost float64
 		}
 		var allowed []costCandidate
+		var nonStrictPerCallFallback []int
 		minCost := -1.0
 		for _, chId := range channels {
 			ch, ok := channelsIDM[chId]
@@ -530,9 +578,15 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 						if minNormalRatio >= 0 {
 							effThresh = computeMultiStageThreshold(rule.MinInputTokens, minNormalRatio)
 						}
+						if hasUserThreshold && userThreshold > effThresh {
+							effThresh = userThreshold
+						}
 						if estimatedInputTokens < effThresh {
 							continue
 						}
+					} else if hasUserThreshold && estimatedInputTokens < userThreshold {
+						nonStrictPerCallFallback = append(nonStrictPerCallFallback, chId)
+						continue
 					}
 					estCost = rule.Price
 				case "per_token":
@@ -562,6 +616,9 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 				return out
 			}
 		}
+		if len(nonStrictPerCallFallback) > 0 {
+			return nonStrictPerCallFallback
+		}
 	}
 
 	var preferredPerCall []int
@@ -570,6 +627,15 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		effectiveThreshold := c.baseMinTokens
 		if minNormalRatio >= 0 {
 			effectiveThreshold = computeMultiStageThreshold(c.baseMinTokens, minNormalRatio)
+		}
+		if hasUserThreshold {
+			if c.strict {
+				if userThreshold > effectiveThreshold {
+					effectiveThreshold = userThreshold
+				}
+			} else {
+				effectiveThreshold = userThreshold
+			}
 		}
 		if estimatedInputTokens >= effectiveThreshold {
 			preferredPerCall = append(preferredPerCall, c.chId)
@@ -639,8 +705,13 @@ func HasMatchingPerCallChannelForInput(group string, modelName string, userId in
 	if minNormalRatio < 0 {
 		return true
 	}
+	userThreshold, hasUserThreshold := ResolveUserPerCallMinInputTokens(userId, modelName)
 	for _, baseMin := range perCallMinTokens {
-		if estimatedInputTokens >= computeMultiStageThreshold(baseMin, minNormalRatio) {
+		eff := computeMultiStageThreshold(baseMin, minNormalRatio)
+		if hasUserThreshold {
+			eff = userThreshold
+		}
+		if estimatedInputTokens >= eff {
 			return true
 		}
 	}
