@@ -84,10 +84,36 @@ func estimateRequestInputTokensFromContext(c *gin.Context) int {
 					i = end
 					continue
 				}
-			} else if isBase64Char(body[j]) {
+			} else if isBase64Char(body[j]) || (body[j] == '\\' && j+1 < n && (body[j+1] == '/' || body[j+1] == 'n' || body[j+1] == 'r')) {
 				runLen := 0
 				k := j
-				for k < n && runLen < 512 && isBase64Char(body[k]) {
+				for k < n && body[k] != '"' && runLen < 512 {
+					c := body[k]
+					if c == '\\' && k+1 < n {
+						next := body[k+1]
+						if next == '/' {
+							runLen++
+							k += 2
+							continue
+						}
+						if next == 'n' || next == 'r' {
+							k += 2
+							continue
+						}
+						if next == 'u' && k+5 < n {
+							runLen++
+							k += 6
+							continue
+						}
+						break
+					}
+					if c == '\n' || c == '\r' {
+						k++
+						continue
+					}
+					if !isBase64Char(c) {
+						break
+					}
 					runLen++
 					k++
 				}
