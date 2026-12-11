@@ -2228,6 +2228,31 @@ func GetChannelApiAddresses(group string, extra ...interface{}) ([]*ChannelApiAd
 		channelIDs = append(channelIDs, ch.Id)
 	}
 
+	// 当未限定分组和模型时，补充 upstream_sources 中存在但 channels 表已删除/未挂载的历史上游地址
+	if strings.TrimSpace(group) == "" && modelName == "" {
+		var srcURLs []string
+		if err := DB.Model(&UpstreamSource{}).
+			Where("base_url IS NOT NULL AND base_url != ''").
+			Distinct("base_url").
+			Pluck("base_url", &srcURLs).Error; err == nil {
+			normExisting := make(map[string]struct{}, len(addrMap))
+			for u := range addrMap {
+				normExisting[strings.TrimRight(strings.ToLower(strings.TrimSpace(u)), "/")] = struct{}{}
+			}
+			for _, rawURL := range srcURLs {
+				u := strings.TrimSpace(rawURL)
+				if u == "" {
+					continue
+				}
+				norm := strings.TrimRight(strings.ToLower(u), "/")
+				if _, exists := normExisting[norm]; !exists {
+					normExisting[norm] = struct{}{}
+					addrMap[u] = &ChannelApiAddress{BaseURL: u}
+				}
+			}
+		}
+	}
+
 	if len(addrMap) == 0 {
 		return []*ChannelApiAddress{}, nil
 	}
