@@ -353,6 +353,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		if newAPIError == nil {
 			relayInfo.LastError = nil
+			model.RecordChannelRelayOutcome(channel.Id, true)
 			model.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName(), relayInfo.GetUpstreamModelName())
 			service.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName())
 			service.RecordChannelControlRequestMetric(c.Request.Context(), relayInfo.TokenGroup, true, int64(len(c.GetStringSlice("use_channel"))))
@@ -1043,6 +1044,9 @@ func processChannelAttemptError(c *gin.Context, channelError types.ChannelError,
 		if c != nil {
 			service.ClearCurrentChannelAffinityCache(c)
 		}
+	}
+	if channelError.ChannelId > 0 {
+		model.RecordChannelRelayOutcome(channelError.ChannelId, false)
 	}
 	if service.IsFastCircuitError(err) {
 		until := common.GetTimestamp() + int64((5*time.Minute)/time.Second)

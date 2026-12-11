@@ -448,6 +448,72 @@ func computeMultiStageThreshold(baseMinTokens int, minNormalRatio float64) int {
 	return scaled
 }
 
+type channelRelayHealth struct {
+	consecutiveFails int
+	demotedUntil     int64
+	lastProbeAt      int64
+}
+
+var (
+	channelRelayHealthMu  sync.RWMutex
+	channelRelayHealthMap = make(map[int]*channelRelayHealth)
+)
+
+// RecordChannelRelayOutcome 记录渠道在内存中继成功/失败结果，连续失败5次后临时后置90秒，成功1次立即恢复
+func RecordChannelRelayOutcome(channelId int, success bool) {
+	if channelId <= 0 {
+		return
+	}
+	now := time.Now().Unix()
+	channelRelayHealthMu.Lock()
+	defer channelRelayHealthMu.Unlock()
+	st, ok := channelRelayHealthMap[channelId]
+	if !ok {
+		if success {
+			return
+		}
+		st = &channelRelayHealth{}
+		channelRelayHealthMap[channelId] = st
+	}
+	if success {
+		st.consecutiveFails = 0
+		st.demotedUntil = 0
+		st.lastProbeAt = 0
+		return
+	}
+	st.consecutiveFails++
+	if st.consecutiveFails >= 5 {
+		st.demotedUntil = now + 90
+	}
+}
+
+// IsChannelTemporarilyDemoted 判断渠道是否处于短期故障后置期（每30秒放行1次探活以支持自动恢复）
+func IsChannelTemporarilyDemoted(channelId int) bool {
+	if channelId <= 0 {
+		return false
+	}
+	now := time.Now().Unix()
+	channelRelayHealthMu.RLock()
+	st, ok := channelRelayHealthMap[channelId]
+	if !ok || st.demotedUntil <= now {
+		channelRelayHealthMu.RUnlock()
+		return false
+	}
+	needProbe := now-st.lastProbeAt >= 30
+	channelRelayHealthMu.RUnlock()
+	if needProbe {
+		channelRelayHealthMu.Lock()
+		st, ok = channelRelayHealthMap[channelId]
+		if ok && st.demotedUntil > now && now-st.lastProbeAt >= 30 {
+			st.lastProbeAt = now
+			channelRelayHealthMu.Unlock()
+			return false
+		}
+		channelRelayHealthMu.Unlock()
+	}
+	return true
+}
+
 func ResolveUserPerCallMinInputTokens(userId int, modelName string) (int, bool) {
 	if userId <= 0 {
 		return 0, false
@@ -562,7 +628,6 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		}
 		var allowed []costCandidate
 		var nonStrictPerCallFallback []int
-		minCost := -1.0
 		for _, chId := range channels {
 			ch, ok := channelsIDM[chId]
 			if !ok {
@@ -600,15 +665,31 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 				estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, resolveChannelEffectiveCostRatio(ch, group))
 			}
 			allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
-			if minCost < 0 || estCost < minCost {
-				minCost = estCost
-			}
 		}
 		if len(allowed) > 0 {
-			const costTieBandUSD = 0.0005
-			out := make([]int, 0, len(allowed))
+			healthy := make([]costCandidate, 0, len(allowed))
+			demoted := make([]costCandidate, 0, len(allowed))
 			for _, item := range allowed {
-				if item.cost <= minCost+costTieBandUSD {
+				if IsChannelTemporarilyDemoted(item.chId) {
+					demoted = append(demoted, item)
+				} else {
+					healthy = append(healthy, item)
+				}
+			}
+			poolToPick := healthy
+			if len(poolToPick) == 0 {
+				poolToPick = demoted
+			}
+			poolMinCost := poolToPick[0].cost
+			for _, item := range poolToPick[1:] {
+				if item.cost < poolMinCost {
+					poolMinCost = item.cost
+				}
+			}
+			const costTieBandUSD = 0.0005
+			out := make([]int, 0, len(poolToPick))
+			for _, item := range poolToPick {
+				if item.cost <= poolMinCost+costTieBandUSD {
 					out = append(out, item.chId)
 				}
 			}

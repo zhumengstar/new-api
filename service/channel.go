@@ -79,7 +79,7 @@ func IsFastCircuitError(err *types.NewAPIError) bool {
 	if err.IsLocalUserQuotaError() {
 		return false
 	}
-	if err.GetErrorCode() == types.ErrorCodeChannelInvalidKey || err.GetErrorCode() == types.ErrorCodeInsufficientUserQuota || err.StatusCode == 401 || err.StatusCode == 402 {
+	if err.GetErrorCode() == types.ErrorCodeChannelInvalidKey || err.GetErrorCode() == types.ErrorCodeInsufficientUserQuota || err.StatusCode == 402 {
 		return true
 	}
 	if types.IsChannelBalanceExhaustedMessage(err.Error()) {
