@@ -2219,3 +2219,74 @@ func GetCachedChannelTodayIncomeMap(force bool) (map[int]int64, time.Time, error
 	return detail.ChannelIncomes, exp, nil
 }
 
+var (
+	modelAvgOutputMu         sync.RWMutex
+	modelAvgOutputCache      map[string]int
+	modelAvgOutputAt         int64
+	modelAvgOutputRefreshing bool
+)
+
+// GetModelAvgOutputTokens 返回指定模型近24小时的平均输出 Token 数（5分钟缓存，默认 1500，非阻塞刷新）
+func GetModelAvgOutputTokens(modelName string) int {
+	const defaultAvgOut = 1500
+	now := time.Now().Unix()
+
+	modelAvgOutputMu.RLock()
+	cached := modelAvgOutputCache
+	stale := cached == nil || now-modelAvgOutputAt >= 300
+	refreshing := modelAvgOutputRefreshing
+	modelAvgOutputMu.RUnlock()
+
+	if stale && !refreshing && LOG_DB != nil {
+		modelAvgOutputMu.Lock()
+		if !modelAvgOutputRefreshing && (modelAvgOutputCache == nil || now-modelAvgOutputAt >= 300) {
+			modelAvgOutputRefreshing = true
+			go func() {
+				defer func() {
+					modelAvgOutputMu.Lock()
+					modelAvgOutputRefreshing = false
+					modelAvgOutputMu.Unlock()
+				}()
+				type row struct {
+					ModelName string `gorm:"column:model_name"`
+					AvgOut    int    `gorm:"column:avg_out"`
+				}
+				var rows []row
+				cutoff := time.Now().Unix() - 86400
+				err := LOG_DB.Table("logs").
+					Select("model_name, COALESCE(ROUND(AVG(completion_tokens)), 1500) AS avg_out").
+					Where("type = ? AND completion_tokens > 0 AND created_at >= ?", LogTypeConsume, cutoff).
+					Group("model_name").
+					Scan(&rows).Error
+				if err == nil {
+					next := make(map[string]int, len(rows))
+					for _, r := range rows {
+						if r.ModelName != "" && r.AvgOut > 0 {
+							next[strings.ToLower(strings.TrimSpace(r.ModelName))] = r.AvgOut
+						}
+					}
+					modelAvgOutputMu.Lock()
+					modelAvgOutputCache = next
+					modelAvgOutputAt = time.Now().Unix()
+					modelAvgOutputMu.Unlock()
+				}
+			}()
+		}
+		modelAvgOutputMu.Unlock()
+	}
+
+	if cached != nil {
+		key := strings.ToLower(strings.TrimSpace(modelName))
+		if v, ok := cached[key]; ok && v > 0 {
+			return v
+		}
+		if norm := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(modelName, "-c"))); norm != "" {
+			if v, ok := cached[norm]; ok && v > 0 {
+				return v
+			}
+		}
+	}
+	return defaultAvgOut
+}
+
+

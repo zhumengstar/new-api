@@ -315,13 +315,13 @@ func GetRandomSatisfiedChannelExcluding(
 	return GetRandomSatisfiedChannelForUserExcluding(group, model, 0, retry, filters, excludedChannelIds)
 }
 
-func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName string) (int, bool, bool) {
+func ResolveChannelModelCostRule(ch *Channel, group string, modelName string) *SourceModelCostRule {
 	if ch == nil {
-		return 0, false, false
+		return nil
 	}
 	profiles := GetCachedUpstreamSourceProfiles()
 	if len(profiles) == 0 {
-		return 0, false, false
+		return nil
 	}
 	cleanURL := func(raw string) string {
 		u := strings.ToLower(strings.TrimSpace(raw))
@@ -349,13 +349,34 @@ func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName st
 		}
 	}
 	if !found || len(prof.ModelCostRules) == 0 {
-		return 0, false, false
+		return nil
 	}
-	rule := matchSourceModelCostRule(prof.ModelCostRules, ch.Id, group, modelName)
+	return matchSourceModelCostRule(prof.ModelCostRules, ch.Id, group, modelName)
+}
+
+func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName string) (int, bool, bool) {
+	rule := ResolveChannelModelCostRule(ch, group, modelName)
 	if rule != nil && rule.Mode == "per_call" && rule.MinInputTokens > 0 {
 		return rule.MinInputTokens, rule.StrictMinInput, true
 	}
 	return 0, false, false
+}
+
+func estimateModelRatioCostUSD(modelName string, estIn int, avgOut int, costRatio float64) float64 {
+	if costRatio <= 0 {
+		return 0
+	}
+	modelRatio, _, _ := ratio_setting.GetModelRatio(modelName)
+	if modelRatio <= 0 {
+		modelRatio = 1.0
+	}
+	compRatio := ratio_setting.GetCompletionRatio(modelName)
+	if compRatio <= 0 {
+		compRatio = 1.0
+	}
+	inPricePer1M := modelRatio * 2.0
+	outPricePer1M := inPricePer1M * compRatio
+	return ((float64(estIn)*inPricePer1M + float64(avgOut)*outPricePer1M) / 1_000_000.0) * costRatio
 }
 
 func resolveChannelEffectiveCostRatio(ch *Channel, group string) float64 {
@@ -483,6 +504,64 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			}
 		}
 		return out
+	}
+
+	// Gemini组 启用实时最低美元成本路由器：把按次、按量与按倍率渠道统一折算为单笔预估成本，选成本最低者（失败重试时自动顺延次低成本）
+	if group == "Gemini组" {
+		avgOut := GetModelAvgOutputTokens(modelName)
+		type costCandidate struct {
+			chId int
+			cost float64
+		}
+		var allowed []costCandidate
+		minCost := -1.0
+		for _, chId := range channels {
+			ch, ok := channelsIDM[chId]
+			if !ok {
+				continue
+			}
+			rule := ResolveChannelModelCostRule(ch, group, modelName)
+			var estCost float64
+			if rule != nil {
+				switch rule.Mode {
+				case "per_call":
+					if rule.MinInputTokens > 0 && rule.StrictMinInput {
+						effThresh := rule.MinInputTokens
+						if minNormalRatio >= 0 {
+							effThresh = computeMultiStageThreshold(rule.MinInputTokens, minNormalRatio)
+						}
+						if estimatedInputTokens < effThresh {
+							continue
+						}
+					}
+					estCost = rule.Price
+				case "per_token":
+					estCost = (float64(estimatedInputTokens)*rule.InputPrice + float64(avgOut)*rule.OutputPrice) / 1_000_000.0
+				case "ratio":
+					estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, rule.CostRatio)
+				default:
+					estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, resolveChannelEffectiveCostRatio(ch, group))
+				}
+			} else {
+				estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, resolveChannelEffectiveCostRatio(ch, group))
+			}
+			allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
+			if minCost < 0 || estCost < minCost {
+				minCost = estCost
+			}
+		}
+		if len(allowed) > 0 {
+			const costTieBandUSD = 0.0005
+			out := make([]int, 0, len(allowed))
+			for _, item := range allowed {
+				if item.cost <= minCost+costTieBandUSD {
+					out = append(out, item.chId)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
 	}
 
 	var preferredPerCall []int

@@ -269,7 +269,10 @@ func Distribute() func(c *gin.Context) {
 							if targetGroupForRule == "auto" {
 								targetGroupForRule = "*"
 							}
-							if minTokens, _, hasRule := model.ResolveChannelPerCallMinInputTokens(preferred, targetGroupForRule, modelRequest.Model); hasRule {
+							if usingGroup == "Gemini组" {
+								// Gemini组 启用实时最低成本路由：每笔请求重新按实时成本比价，不被旧亲和锁定
+								affinitySatisfied = false
+							} else if minTokens, _, hasRule := model.ResolveChannelPerCallMinInputTokens(preferred, targetGroupForRule, modelRequest.Model); hasRule {
 								if estInputTokens < minTokens {
 									affinitySatisfied = false
 								}
