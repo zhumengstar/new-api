@@ -250,6 +250,9 @@ func IsCCAntiGravityGroup(relayInfo *relaycommon.RelayInfo) bool {
 	if relayInfo == nil {
 		return false
 	}
+	if common.IsNoCacheBillingModel(relayInfo.GetOriginModelName()) || common.IsNoCacheBillingModel(relayInfo.GetBillingModelName()) {
+		return true
+	}
 	if relayInfo.ChannelMeta != nil && relayInfo.ChannelOtherSettings.StripClaudeResponseCache {
 		return true
 	}
@@ -713,16 +716,29 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		if cacheRead == 0 && summary.CacheTokens > 0 {
 			cacheRead = summary.CacheTokens
 		}
-		other.SetAdmin("upstream_usage", map[string]interface{}{
-			"prompt_tokens":         originUsage.PromptTokens,
-			"completion_tokens":     originUsage.CompletionTokens,
-			"total_tokens":          originUsage.TotalTokens,
-			"cache_read_tokens":     cacheRead,
-			"cache_creation_tokens": cacheCreation,
-			"cache_creation_5m":     originUsage.ClaudeCacheCreation5mTokens,
-			"cache_creation_1h":     originUsage.ClaudeCacheCreation1hTokens,
-			"is_claude_semantic":    summary.IsClaudeUsageSemantic,
-		})
+		if isCCAntiGravityGroup(relayInfo) {
+			other.SetAdmin("upstream_usage", map[string]interface{}{
+				"prompt_tokens":         summary.PromptTokens,
+				"completion_tokens":     summary.CompletionTokens,
+				"total_tokens":          summary.TotalTokens,
+				"cache_read_tokens":     0,
+				"cache_creation_tokens": 0,
+				"cache_creation_5m":     0,
+				"cache_creation_1h":     0,
+				"is_claude_semantic":    summary.IsClaudeUsageSemantic,
+			})
+		} else {
+			other.SetAdmin("upstream_usage", map[string]interface{}{
+				"prompt_tokens":         originUsage.PromptTokens,
+				"completion_tokens":     originUsage.CompletionTokens,
+				"total_tokens":          originUsage.TotalTokens,
+				"cache_read_tokens":     cacheRead,
+				"cache_creation_tokens": cacheCreation,
+				"cache_creation_5m":     originUsage.ClaudeCacheCreation5mTokens,
+				"cache_creation_1h":     originUsage.ClaudeCacheCreation1hTokens,
+				"is_claude_semantic":    summary.IsClaudeUsageSemantic,
+			})
+		}
 	}
 
 	if isCCAntiGravityGroup(relayInfo) && other != nil {

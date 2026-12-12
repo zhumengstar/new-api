@@ -103,6 +103,10 @@ func StringData(c *gin.Context, str string) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
+	if common.ShouldStripCacheForContext(c) {
+		str = common.StripCacheFieldsFromJSONString(str)
+	}
+
 	c.Render(-1, common.CustomEvent{Data: "data: " + str})
 	return FlushWriter(c)
 }
