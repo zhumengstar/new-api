@@ -158,6 +158,7 @@ func main() {
 	service.StartSystemTaskRunner()
 	service.StartChannelModelAutoRecovery()
 	service.StartChannelNoBalanceProbeTask()
+	service.StartPerCallThresholdAutoTuner()
 	model.InitRankingCron()
 
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
