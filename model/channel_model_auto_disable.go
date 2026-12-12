@@ -39,7 +39,46 @@ func ensureChannelModelAutoDisabledTable() {
 }
 
 func cooldownForModelStrike(strike int) time.Duration {
-	return 3 * time.Minute
+	switch {
+	case strike <= 1:
+		return 10 * time.Minute
+	case strike == 2:
+		return 30 * time.Minute
+	case strike == 3:
+		return 1 * time.Hour
+	case strike == 4:
+		return 3 * time.Hour
+	default:
+		return 6 * time.Hour
+	}
+}
+
+// NextProbeCooldown 根据连续失败次数、是否按次计费以及错误原因计算下一次测活退避时间。
+// 按次计费模型每次测活都产生真实成本，因此使用更长的退避间隔，避免浪费资金。
+func NextProbeCooldown(strike int, isPerCall bool, reason string) time.Duration {
+	lower := strings.ToLower(reason)
+	if strings.Contains(lower, "404") ||
+		strings.Contains(lower, "model_not_found") ||
+		strings.Contains(lower, "is not supported") ||
+		strings.Contains(lower, "is not available") {
+		if isPerCall {
+			return 12 * time.Hour
+		}
+		return 6 * time.Hour
+	}
+	if isPerCall {
+		switch {
+		case strike <= 1:
+			return 30 * time.Minute
+		case strike == 2:
+			return 2 * time.Hour
+		case strike == 3:
+			return 6 * time.Hour
+		default:
+			return 12 * time.Hour
+		}
+	}
+	return cooldownForModelStrike(strike)
 }
 
 // AutoDisableChannelModel 仅自动禁用指定渠道的单个模型（不禁用整个渠道），并在冷却到期后自动恢复
@@ -182,8 +221,8 @@ func GetDueAutoDisabledChannelModels(now int64) ([]ChannelModelAutoDisabled, err
 	return due, err
 }
 
-// BumpChannelModelProbeTime 测活失败后更新原因并推迟到下一次 3 分钟后测活
-func BumpChannelModelProbeTime(channelId int, modelName string, reason string, nextRecoverAt int64) error {
+// BumpChannelModelProbeFailed 测活失败后递增 strike_count 并按退避时间推迟下一次测活
+func BumpChannelModelProbeFailed(channelId int, modelName string, reason string, nextStrike int, nextRecoverAt int64) error {
 	if DB == nil || channelId <= 0 || strings.TrimSpace(modelName) == "" {
 		return nil
 	}
@@ -192,8 +231,12 @@ func BumpChannelModelProbeTime(channelId int, modelName string, reason string, n
 	if len(shortReason) > 400 {
 		shortReason = shortReason[:400]
 	}
+	if nextStrike < 1 {
+		nextStrike = 1
+	}
 	updates := map[string]any{
-		"recover_at": nextRecoverAt,
+		"recover_at":   nextRecoverAt,
+		"strike_count": nextStrike,
 	}
 	if shortReason != "" {
 		updates["reason"] = shortReason
@@ -201,6 +244,21 @@ func BumpChannelModelProbeTime(channelId int, modelName string, reason string, n
 	return DB.Model(&ChannelModelAutoDisabled{}).
 		Where("channel_id = ? AND model = ?", channelId, strings.TrimSpace(modelName)).
 		Updates(updates).Error
+}
+
+// CountRecentRealChannelModelSuccess 统计最近 windowSeconds 内该渠道模型的真实用户成功次数（排除模型测试），
+// 用于避免对明明有正常流量的模型发起无意义自测。
+func CountRecentRealChannelModelSuccess(channelId int, modelName string, windowSeconds int64) int64 {
+	if LOG_DB == nil || channelId <= 0 || strings.TrimSpace(modelName) == "" || windowSeconds <= 0 {
+		return 0
+	}
+	since := time.Now().Unix() - windowSeconds
+	var cnt int64
+	_ = LOG_DB.Table("logs").
+		Where("created_at >= ? AND channel_id = ? AND model_name = ? AND type = ? AND token_name != ?",
+			since, channelId, strings.TrimSpace(modelName), LogTypeConsume, "模型测试").
+		Count(&cnt).Error
+	return cnt
 }
 
 // RecoverChannelModel 测活成功后恢复渠道模型的启用状态并清理禁用记录

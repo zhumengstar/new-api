@@ -122,9 +122,79 @@ func isHardModelFailure(err *types.NewAPIError) bool {
 	return false
 }
 
-// ShouldTrackFrequentModelError 判断该错误是否应计入频繁报错滑窗统计（包括 403/429/500/502/503/504/520/524 等上游异常）
-func ShouldTrackFrequentModelError(err *types.NewAPIError) bool {
+// isRequestSpecificReason 判断错误原因是否属于单个请求本身的问题（超长上下文、内容拦截、参数错误、用户额度/取消等），
+// 而非渠道模型本身不可用。这类错误绝不能触发模型自动禁用或自测。
+func isRequestSpecificReason(reason string) bool {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"exceeds the maximum number of tokens",
+		"input token count exceeds",
+		"maximum context length",
+		"context length exceeded",
+		"context_length_exceeded",
+		"prompt is too long",
+		"request too large",
+		"payload too large",
+		"too many tokens",
+		"content guard",
+		"zero_width_obfuscation",
+		"content_filter",
+		"moderation",
+		"safety",
+		"invalid request",
+		"invalid_request",
+		"invalid argument",
+		"malformed",
+		"context canceled",
+		"client disconnected",
+		"not enough quota to pre-consume",
+		"insufficient user quota",
+		"用户额度不足",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRequestSpecificError(err *types.NewAPIError) bool {
 	if err == nil {
+		return false
+	}
+	if err.StatusCode == 400 || err.StatusCode == 413 || err.StatusCode == 422 {
+		return true
+	}
+	return isRequestSpecificReason(err.Error())
+}
+
+// isChannelModelPerCall 判断渠道的指定模型是否属于按次计费（per_call），按次模型每次测活都会产生真实成本。
+func isChannelModelPerCall(ch *model.Channel, modelName string) bool {
+	if ch == nil || strings.TrimSpace(modelName) == "" {
+		return false
+	}
+	groups := strings.Split(ch.Group, ",")
+	for _, g := range groups {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		if rule := model.ResolveChannelModelCostRule(ch, g, modelName); rule != nil && strings.EqualFold(strings.TrimSpace(rule.Mode), "per_call") {
+			return true
+		}
+	}
+	if rule := model.ResolveChannelModelCostRule(ch, "", modelName); rule != nil && strings.EqualFold(strings.TrimSpace(rule.Mode), "per_call") {
+		return true
+	}
+	return false
+}
+
+// ShouldTrackFrequentModelError 判断该错误是否应计入频繁报错滑窗统计（排除请求级错误，仅跟踪真正的上游模型异常）
+func ShouldTrackFrequentModelError(err *types.NewAPIError) bool {
+	if err == nil || isRequestSpecificError(err) {
 		return false
 	}
 	if err.GetErrorType() == types.ErrorTypeNewAPIError && !types.IsChannelError(err) && !isHardModelFailure(err) {
@@ -155,6 +225,10 @@ func AutoDisableChannelOrModel(channelError types.ChannelError, modelName string
 		if channelError.AutoBan {
 			DisableChannel(channelError, reason)
 		}
+		return
+	}
+	// 请求级错误（如输入超长 2.26M token、内容风控、参数非法、客户端断开）不计入模型故障，避免误禁用触发付费自测
+	if isRequestSpecificError(err) {
 		return
 	}
 
@@ -246,7 +320,34 @@ func ProbeAndRecoverChannelModels(ctx context.Context) (int, int) {
 				return
 			}
 			if ch.Status != common.ChannelStatusEnabled {
-				_ = model.BumpChannelModelProbeTime(item.ChannelId, item.Model, "", time.Now().Unix()+int64(channelModelProbeInterval/time.Second))
+				nextAt := time.Now().Unix() + int64((30*time.Minute)/time.Second)
+				_ = model.BumpChannelModelProbeFailed(item.ChannelId, item.Model, "", item.StrikeCount, nextAt)
+				return
+			}
+
+			// 1. 历史原因属于纯请求级错误（如输入超长、内容风控、用户额度不足），免测直接恢复，0 成本
+			if isRequestSpecificReason(item.Reason) {
+				if recErr := model.RecoverChannelModel(item.ChannelId, item.Model); recErr == nil {
+					recovered.Add(1)
+					common.SysLog(fmt.Sprintf("[ModelAutoEnable] 渠道 #%d 模型 %s 原因为请求级错误，已免测直接恢复启用", item.ChannelId, item.Model))
+				}
+				return
+			}
+
+			// 2. 最近 10 分钟内已有真实用户成功请求（非模型测试），说明模型健康，免测直接恢复，0 成本
+			if model.CountRecentRealChannelModelSuccess(item.ChannelId, item.Model, 10*60) > 0 {
+				if recErr := model.RecoverChannelModel(item.ChannelId, item.Model); recErr == nil {
+					recovered.Add(1)
+					common.SysLog(fmt.Sprintf("[ModelAutoEnable] 渠道 #%d 模型 %s 近期已有真实成功流量，已免测直接恢复启用", item.ChannelId, item.Model))
+				}
+				return
+			}
+
+			perCall := isChannelModelPerCall(ch, item.Model)
+			// 3. 按次计费模型每次测活都会产生真实扣费，只有确认已停用超过 30 分钟以上才允许低频测活
+			if perCall && (time.Now().Unix()-item.DisabledAt) < int64((30*time.Minute)/time.Second) {
+				nextAt := item.DisabledAt + int64((30*time.Minute)/time.Second)
+				_ = model.BumpChannelModelProbeFailed(item.ChannelId, item.Model, "", item.StrikeCount, nextAt)
 				return
 			}
 
@@ -265,9 +366,11 @@ func ProbeAndRecoverChannelModels(ctx context.Context) (int, int) {
 			}
 
 			stillFail.Add(1)
-			nextAt := time.Now().Unix() + int64(channelModelProbeInterval/time.Second)
-			_ = model.BumpChannelModelProbeTime(item.ChannelId, item.Model, probeErr.Error(), nextAt)
-			common.SysLog(fmt.Sprintf("[ModelAutoProbeFailed] 渠道 #%d 模型 %s 测活未通过，3分钟后再次测活；原因: %s", item.ChannelId, item.Model, probeErr.Error()))
+			nextStrike := item.StrikeCount + 1
+			cooldown := model.NextProbeCooldown(nextStrike, perCall, probeErr.Error())
+			nextAt := time.Now().Unix() + int64(cooldown/time.Second)
+			_ = model.BumpChannelModelProbeFailed(item.ChannelId, item.Model, probeErr.Error(), nextStrike, nextAt)
+			common.SysLog(fmt.Sprintf("[ModelAutoProbeFailed] 渠道 #%d 模型 %s 测活未通过 (strike=%d, per_call=%v)，%v 后再次测活；原因: %s", item.ChannelId, item.Model, nextStrike, perCall, cooldown, probeErr.Error()))
 		}()
 	}
 
@@ -332,6 +435,6 @@ func StartChannelModelAutoRecovery() {
 				_, _ = ProbeAndRecoverChannelModels(context.Background())
 			}
 		}()
-		common.SysLog("channel model auto-recovery probe worker started (probe_interval=3m, tick=60s)")
+		common.SysLog("channel model auto-recovery probe worker started (backoff=10m..6h, per_call=30m..12h, tick=60s)")
 	})
 }
