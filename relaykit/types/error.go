@@ -497,6 +497,14 @@ func IsChannelBalanceExhaustedMessage(msg string) bool {
 	}
 	lower := strings.ToLower(msg)
 
+	// Google Gemini 的标准 429 限流报错 "Resource has been exhausted (e.g. check quota)."
+	// 属于上游并发/速率资源耗尽，而非账户余额不足，避免误报红为无余额。
+	if (strings.Contains(lower, "resource has been exhausted") || strings.Contains(lower, "resource_exhausted")) &&
+		!strings.Contains(lower, "balance") && !strings.Contains(lower, "credit") &&
+		!strings.Contains(lower, "funds") && !strings.Contains(lower, "billing") && !strings.Contains(lower, "payment") {
+		return false
+	}
+
 	chineseMarkers := []string{
 		"余额不足",
 		"额度不足",
@@ -550,7 +558,6 @@ func IsChannelBalanceExhaustedMessage(msg string) bool {
 		"you exceeded your current quota",
 		"exceeded your current quota",
 		"quota reached. please upgrade",
-		"check quota",
 	}
 	for _, m := range englishMarkers {
 		if strings.Contains(lower, m) {
