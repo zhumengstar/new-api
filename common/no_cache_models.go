@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"hash/fnv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -9,15 +10,37 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// IsNoCacheBillingModel 判断是否为强制无缓存计费、无缓存响应且日志不展示缓存命中的模型。
+// IsNoCacheBillingModel 判断是否为强制无缓存计费的模型。
+// 按运营策略：除 gemini-4-hydrogen（保留约 20% 概率缓存计费）外，其余所有模型均按无缓存计费。
 func IsNoCacheBillingModel(modelName string) bool {
 	m := strings.ToLower(strings.TrimSpace(modelName))
-	switch m {
-	case "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon":
-		return true
-	default:
+	if m == "" {
 		return false
 	}
+	if strings.Contains(m, "gemini-4-hydrogen") || strings.Contains(m, "gemini4hydrogen") {
+		return false
+	}
+	return true
+}
+
+// ShouldNoCacheForRequest 判断单次请求是否强制无缓存计费与剥离缓存字段：
+// - gemini-4-hydrogen：基于 requestID 做确定性哈希，约 20% 概率保留缓存，约 80% 概率无缓存；
+// - 其他所有模型：100% 强制无缓存。
+func ShouldNoCacheForRequest(modelName, requestID string) bool {
+	m := strings.ToLower(strings.TrimSpace(modelName))
+	if m == "" {
+		return false
+	}
+	if strings.Contains(m, "gemini-4-hydrogen") || strings.Contains(m, "gemini4hydrogen") {
+		if requestID == "" {
+			return true
+		}
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(requestID))
+		// 20% 保留缓存（余数为 0），80% 无缓存（余数 1..4）
+		return h.Sum32()%5 != 0
+	}
+	return true
 }
 
 // ShouldStripCacheForContext 判断当前请求的下游响应是否需要剥离全部缓存字段。
@@ -25,11 +48,12 @@ func ShouldStripCacheForContext(c *gin.Context) bool {
 	if c == nil {
 		return false
 	}
-	if IsNoCacheBillingModel(c.GetString("original_model")) {
-		return true
+	reqID := c.GetString(RequestIdKey)
+	if m := strings.TrimSpace(c.GetString("original_model")); m != "" {
+		return ShouldNoCacheForRequest(m, reqID)
 	}
-	if IsNoCacheBillingModel(c.GetString("model")) {
-		return true
+	if m := strings.TrimSpace(c.GetString("model")); m != "" {
+		return ShouldNoCacheForRequest(m, reqID)
 	}
 	return false
 }
