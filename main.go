@@ -157,6 +157,7 @@ func main() {
 	controller.RegisterChannelModelProbeHandler()
 	service.StartSystemTaskRunner()
 	service.StartChannelModelAutoRecovery()
+	service.StartChannelNoBalanceProbeTask()
 	model.InitRankingCron()
 
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
