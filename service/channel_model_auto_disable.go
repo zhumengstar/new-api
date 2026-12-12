@@ -475,12 +475,12 @@ func StartChannelModelAutoRecovery() {
 			seedChannelModelFailuresFromLogs()
 			_, _ = ProbeAndRecoverChannelModels(context.Background())
 
-			ticker := time.NewTicker(60 * time.Second)
+			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
 			for range ticker.C {
 				_, _ = ProbeAndRecoverChannelModels(context.Background())
 			}
 		}()
-		common.SysLog("channel model auto-recovery canary worker started (canary_real_traffic, backoff=10m..6h, tick=60s)")
+		common.SysLog("channel model auto-recovery canary worker started (canary_real_traffic, interval=1m, tick=30s)")
 	})
 }

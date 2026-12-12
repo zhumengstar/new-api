@@ -39,18 +39,16 @@ func ensureChannelModelAutoDisabledTable() {
 }
 
 func cooldownForModelStrike(strike int) time.Duration {
-	switch {
-	case strike <= 1:
-		return 10 * time.Minute
-	case strike == 2:
-		return 30 * time.Minute
-	case strike == 3:
-		return 1 * time.Hour
-	case strike == 4:
-		return 3 * time.Hour
-	default:
-		return 6 * time.Hour
-	}
+	// 金丝雀真实用户请求测活 0 额外自测费用，默认每 1 分钟放行 1 次真实请求探测，确保上游恢复后 1 分钟内立即抢回高利润流量
+	return 1 * time.Minute
+}
+
+func isPermanentModelMissingReason(reason string) bool {
+	lower := strings.ToLower(reason)
+	return strings.Contains(lower, "404") ||
+		strings.Contains(lower, "model_not_found") ||
+		strings.Contains(lower, "is not supported") ||
+		strings.Contains(lower, "is not available")
 }
 
 // NextProbeCooldown 根据连续失败次数、是否按次计费以及错误原因计算下一次测活退避时间。
@@ -107,6 +105,9 @@ func AutoDisableChannelModel(channelId int, modelName string, reason string) (ti
 	}
 
 	cooldown := cooldownForModelStrike(strike)
+	if isPermanentModelMissingReason(reason) {
+		cooldown = 30 * time.Minute
+	}
 	recoverAt := now + int64(cooldown/time.Second)
 	shortReason := strings.TrimSpace(reason)
 	if len(shortReason) > 400 {
