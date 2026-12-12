@@ -30,6 +30,7 @@ export {
   USER_FORM_DEFAULT_VALUES,
   transformFormDataToPayload,
   transformUserToFormDefaults,
+  mergeAndSortPriceRules,
 } from './user-form'
 
 export {
