@@ -1,5 +1,16 @@
 import { useState } from 'react'
-import { ChevronDown, ChevronUp, SlidersHorizontal, X } from 'lucide-react'
+import {
+  Activity,
+  ChevronDown,
+  ChevronUp,
+  Coins,
+  Database,
+  Gauge,
+  RotateCcw,
+  SlidersHorizontal,
+  TrendingUp,
+  X,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -25,26 +36,26 @@ interface AdvancedFiltersProps {
 }
 
 const COST_MODE_ITEMS = [
-  { value: 'all', label: '成本模式: 全部' },
-  { value: 'per_call', label: '按次' },
-  { value: 'per_token', label: '按量' },
-  { value: 'ratio', label: '独立倍率 / 渠道倍率' },
+  { value: 'all', label: '全部模式' },
+  { value: 'per_call', label: '按次计费' },
+  { value: 'per_token', label: '按量计费' },
+  { value: 'ratio', label: '独立/渠道倍率' },
 ]
 
 const CACHE_STATUS_ITEMS = [
-  { value: 'all', label: '缓存: 全部' },
+  { value: 'all', label: '全部' },
   { value: 'hit', label: '有缓存命中' },
   { value: 'miss', label: '无缓存命中' },
 ]
 
 const RETRY_STATUS_ITEMS = [
-  { value: 'all', label: '重试: 全部' },
+  { value: 'all', label: '全部' },
   { value: 'single', label: '单次直达' },
   { value: 'retried', label: '发生过重试' },
 ]
 
 const STREAM_STATUS_ITEMS = [
-  { value: 'all', label: '状态/拦截: 全部' },
+  { value: 'all', label: '全部' },
   { value: 'eof', label: '正常 EOF/Done' },
   { value: 'client_gone', label: '客户端断开' },
   { value: 'error', label: '上游流异常' },
@@ -52,7 +63,7 @@ const STREAM_STATUS_ITEMS = [
 ]
 
 const BILLING_PATH_ITEMS = [
-  { value: 'all', label: '计费路径: 全部' },
+  { value: 'all', label: '全部' },
   { value: 'usage', label: '上游 usage' },
   { value: 'local', label: 'local_count_tokens' },
   { value: 'estimated', label: '估算 estimated' },
@@ -70,6 +81,36 @@ export function countActiveAdvancedFilters(filters: CommonLogFilters): number {
     filters.streamStatus,
     filters.billingPath,
   ].filter((v) => v != null && String(v).trim() !== '').length
+}
+
+function PillButton({
+  active,
+  activeClass,
+  idleClass,
+  onClick,
+  children,
+}: {
+  active: boolean
+  activeClass: string
+  idleClass?: string
+  onClick: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <button
+      type='button'
+      onClick={onClick}
+      className={cn(
+        'inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-all',
+        active
+          ? activeClass
+          : idleClass ||
+              'border-border/80 bg-background text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+      )}
+    >
+      {children}
+    </button>
+  )
 }
 
 export function CommonLogsAdvancedFilters({
@@ -104,23 +145,40 @@ export function CommonLogsAdvancedFilters({
     (filters.minInputTokens || '') === (min || '') &&
     (filters.maxInputTokens || '') === (max || '')
 
+  const toggleMarginPreset = (min?: string, max?: string) => {
+    onPatchAndApply(
+      isMarginPreset(min, max)
+        ? { minMarginPct: undefined, maxMarginPct: undefined }
+        : { minMarginPct: min, maxMarginPct: max }
+    )
+  }
+
+  const toggleTokenPreset = (min?: string, max?: string) => {
+    onPatchAndApply(
+      isTokenPreset(min, max)
+        ? { minInputTokens: undefined, maxInputTokens: undefined }
+        : { minInputTokens: min, maxInputTokens: max }
+    )
+  }
+
   return (
     <div className='w-full'>
-      <div className='flex flex-wrap items-center gap-2'>
-        <Button
+      {/* 快捷分色药丸栏（管理员专属） */}
+      <div className='flex flex-wrap items-center gap-1.5'>
+        <button
           type='button'
-          variant={activeCount > 0 ? 'secondary' : 'outline'}
-          size='sm'
-          className={cn(
-            'h-7 gap-1.5 text-xs',
-            activeCount > 0 && 'border-primary/40 text-primary'
-          )}
           onClick={() => setOpen((v) => !v)}
+          className={cn(
+            'inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-all',
+            activeCount > 0
+              ? 'border-indigo-300 bg-indigo-50 text-indigo-700 shadow-xs dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+              : 'border-border bg-background text-foreground hover:bg-muted/70'
+          )}
         >
           <SlidersHorizontal className='h-3.5 w-3.5' />
           <span>高级筛选</span>
           {activeCount > 0 && (
-            <span className='bg-primary text-primary-foreground inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-medium'>
+            <span className='inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-indigo-600 px-1 text-[10px] font-semibold text-white'>
               {activeCount}
             </span>
           )}
@@ -129,14 +187,15 @@ export function CommonLogsAdvancedFilters({
           ) : (
             <ChevronDown className='h-3.5 w-3.5 opacity-70' />
           )}
-        </Button>
+        </button>
 
-        {/* 高频快捷按钮：即使折叠也能一键切换按次/按量/亏损 */}
-        <Button
-          type='button'
-          variant={filters.costMode === 'per_call' ? 'default' : 'outline'}
-          size='sm'
-          className='h-7 px-2.5 text-xs'
+        <span className='bg-border mx-0.5 h-4 w-px' />
+
+        {/* 成本模式 */}
+        <PillButton
+          active={filters.costMode === 'per_call'}
+          activeClass='border-violet-400 bg-violet-600 text-white shadow-xs dark:border-violet-500'
+          idleClass='border-violet-200/80 bg-violet-50/50 text-violet-700 hover:bg-violet-100/70 dark:border-violet-900 dark:bg-violet-950/30 dark:text-violet-300'
           onClick={() =>
             onPatchAndApply({
               costMode: filters.costMode === 'per_call' ? undefined : 'per_call',
@@ -144,12 +203,11 @@ export function CommonLogsAdvancedFilters({
           }
         >
           按次
-        </Button>
-        <Button
-          type='button'
-          variant={filters.costMode === 'per_token' ? 'default' : 'outline'}
-          size='sm'
-          className='h-7 px-2.5 text-xs'
+        </PillButton>
+        <PillButton
+          active={filters.costMode === 'per_token'}
+          activeClass='border-sky-400 bg-sky-600 text-white shadow-xs dark:border-sky-500'
+          idleClass='border-sky-200/80 bg-sky-50/50 text-sky-700 hover:bg-sky-100/70 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-300'
           onClick={() =>
             onPatchAndApply({
               costMode: filters.costMode === 'per_token' ? undefined : 'per_token',
@@ -157,55 +215,52 @@ export function CommonLogsAdvancedFilters({
           }
         >
           按量
-        </Button>
-        <Button
-          type='button'
-          variant={isMarginPreset(undefined, '0') ? 'destructive' : 'outline'}
-          size='sm'
-          className='h-7 px-2.5 text-xs'
-          onClick={() =>
-            onPatchAndApply(
-              isMarginPreset(undefined, '0')
-                ? { minMarginPct: undefined, maxMarginPct: undefined }
-                : { minMarginPct: undefined, maxMarginPct: '0' }
-            )
-          }
+        </PillButton>
+
+        {/* 利润率档位 */}
+        <PillButton
+          active={isMarginPreset(undefined, '0')}
+          activeClass='border-rose-400 bg-rose-600 text-white shadow-xs'
+          idleClass='border-rose-200/80 bg-rose-50/50 text-rose-700 hover:bg-rose-100/70 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300'
+          onClick={() => toggleMarginPreset(undefined, '0')}
         >
-          利润 ≤ 0%
-        </Button>
-        <Button
-          type='button'
-          variant={isMarginPreset('0', '20') ? 'secondary' : 'outline'}
-          size='sm'
-          className='h-7 px-2.5 text-xs'
-          onClick={() =>
-            onPatchAndApply(
-              isMarginPreset('0', '20')
-                ? { minMarginPct: undefined, maxMarginPct: undefined }
-                : { minMarginPct: '0', maxMarginPct: '20' }
-            )
-          }
+          亏损 ≤0%
+        </PillButton>
+        <PillButton
+          active={isMarginPreset('0', '20')}
+          activeClass='border-amber-400 bg-amber-500 text-white shadow-xs'
+          idleClass='border-amber-200/80 bg-amber-50/60 text-amber-700 hover:bg-amber-100/70 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300'
+          onClick={() => toggleMarginPreset('0', '20')}
         >
           0~20% 低毛利
-        </Button>
-        <Button
-          type='button'
-          variant={filters.retryStatus === 'retried' ? 'secondary' : 'outline'}
-          size='sm'
-          className='h-7 px-2.5 text-xs'
+        </PillButton>
+        <PillButton
+          active={isMarginPreset('50', undefined)}
+          activeClass='border-emerald-400 bg-emerald-600 text-white shadow-xs'
+          idleClass='border-emerald-200/80 bg-emerald-50/50 text-emerald-700 hover:bg-emerald-100/70 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300'
+          onClick={() => toggleMarginPreset('50', undefined)}
+        >
+          ≥50% 高毛利
+        </PillButton>
+
+        {/* 重试 & 缓存 */}
+        <PillButton
+          active={filters.retryStatus === 'retried'}
+          activeClass='border-orange-400 bg-orange-500 text-white shadow-xs'
+          idleClass='border-orange-200/80 bg-orange-50/50 text-orange-700 hover:bg-orange-100/70 dark:border-orange-900 dark:bg-orange-950/30 dark:text-orange-300'
           onClick={() =>
             onPatchAndApply({
-              retryStatus: filters.retryStatus === 'retried' ? undefined : 'retried',
+              retryStatus:
+                filters.retryStatus === 'retried' ? undefined : 'retried',
             })
           }
         >
           发生重试
-        </Button>
-        <Button
-          type='button'
-          variant={filters.cacheStatus === 'hit' ? 'secondary' : 'outline'}
-          size='sm'
-          className='h-7 px-2.5 text-xs'
+        </PillButton>
+        <PillButton
+          active={filters.cacheStatus === 'hit'}
+          activeClass='border-teal-400 bg-teal-600 text-white shadow-xs'
+          idleClass='border-teal-200/80 bg-teal-50/50 text-teal-700 hover:bg-teal-100/70 dark:border-teal-900 dark:bg-teal-950/30 dark:text-teal-300'
           onClick={() =>
             onPatchAndApply({
               cacheStatus: filters.cacheStatus === 'hit' ? undefined : 'hit',
@@ -213,258 +268,333 @@ export function CommonLogsAdvancedFilters({
           }
         >
           有缓存命中
-        </Button>
+        </PillButton>
 
         {activeCount > 0 && (
-          <Button
+          <button
             type='button'
-            variant='ghost'
-            size='sm'
-            className='text-muted-foreground hover:text-foreground h-7 gap-1 px-2 text-xs'
             onClick={handleClearAdvanced}
+            className='text-muted-foreground hover:text-destructive inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs transition-colors'
           >
             <X className='h-3 w-3' />
-            清空高级条件
-          </Button>
+            <span>清空 ({activeCount})</span>
+          </button>
         )}
       </div>
 
+      {/* 展开态：分色卡片式高级筛选面板 */}
       {open && (
-        <div className='bg-muted/30 mt-2 flex flex-wrap items-center gap-2 rounded-md border p-2.5'>
-          {/* 成本模式 */}
-          <Select
-            items={COST_MODE_ITEMS}
-            value={filters.costMode || 'all'}
-            onValueChange={(v) =>
-              onPatchAndApply({
-                costMode: v && v !== 'all' ? v : undefined,
-              })
-            }
-          >
-            <SelectTrigger className='h-8 w-[145px] text-xs'>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent alignItemWithTrigger={false}>
-              <SelectGroup>
-                {COST_MODE_ITEMS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-
-          {/* 利润率百分比区间 */}
-          <div className='flex items-center gap-1'>
-            <span className='text-muted-foreground text-xs whitespace-nowrap'>
-              利润率%
-            </span>
-            <Input
-              type='number'
-              placeholder='最小%'
-              value={filters.minMarginPct ?? ''}
-              onChange={(e) =>
-                onChange('minMarginPct', e.target.value || undefined)
-              }
-              onKeyDown={onKeyDown}
-              className='h-8 w-[76px] px-2 text-xs'
-            />
-            <span className='text-muted-foreground text-xs'>~</span>
-            <Input
-              type='number'
-              placeholder='最大%'
-              value={filters.maxMarginPct ?? ''}
-              onChange={(e) =>
-                onChange('maxMarginPct', e.target.value || undefined)
-              }
-              onKeyDown={onKeyDown}
-              className='h-8 w-[76px] px-2 text-xs'
-            />
-            <Button
-              type='button'
-              variant={isMarginPreset('20', '50') ? 'secondary' : 'ghost'}
-              size='sm'
-              className='h-7 px-1.5 text-[11px]'
-              onClick={() =>
-                onPatchAndApply({ minMarginPct: '20', maxMarginPct: '50' })
-              }
-            >
-              20~50
-            </Button>
-            <Button
-              type='button'
-              variant={isMarginPreset('50', undefined) ? 'secondary' : 'ghost'}
-              size='sm'
-              className='h-7 px-1.5 text-[11px]'
-              onClick={() =>
-                onPatchAndApply({ minMarginPct: '50', maxMarginPct: undefined })
-              }
-            >
-              ≥50%
-            </Button>
-          </div>
-
-          {/* 输入 Token 区间 */}
-          <div className='flex items-center gap-1'>
-            <span className='text-muted-foreground text-xs whitespace-nowrap'>
-              输入Token
-            </span>
-            <Input
-              type='number'
-              placeholder='最小'
-              value={filters.minInputTokens ?? ''}
-              onChange={(e) =>
-                onChange('minInputTokens', e.target.value || undefined)
-              }
-              onKeyDown={onKeyDown}
-              className='h-8 w-[84px] px-2 text-xs'
-            />
-            <span className='text-muted-foreground text-xs'>~</span>
-            <Input
-              type='number'
-              placeholder='最大'
-              value={filters.maxInputTokens ?? ''}
-              onChange={(e) =>
-                onChange('maxInputTokens', e.target.value || undefined)
-              }
-              onKeyDown={onKeyDown}
-              className='h-8 w-[84px] px-2 text-xs'
-            />
-            <Button
-              type='button'
-              variant={isTokenPreset(undefined, '15000') ? 'secondary' : 'ghost'}
-              size='sm'
-              className='h-7 px-1.5 text-[11px]'
-              onClick={() =>
+        <div className='bg-card/80 mt-2.5 grid grid-cols-1 gap-2.5 rounded-xl border p-3 shadow-xs md:grid-cols-2 xl:grid-cols-5'>
+          {/* 卡片 1：成本模式 */}
+          <div className='rounded-lg border border-violet-200/70 bg-violet-50/40 p-2.5 dark:border-violet-900/60 dark:bg-violet-950/20'>
+            <div className='mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-violet-700 dark:text-violet-300'>
+              <Coins className='h-3.5 w-3.5' />
+              <span>成本计费模式</span>
+            </div>
+            <Select
+              items={COST_MODE_ITEMS}
+              value={filters.costMode || 'all'}
+              onValueChange={(v) =>
                 onPatchAndApply({
-                  minInputTokens: undefined,
-                  maxInputTokens: '15000',
+                  costMode: v && v !== 'all' ? v : undefined,
                 })
               }
             >
-              ≤15K
-            </Button>
-            <Button
-              type='button'
-              variant={isTokenPreset('50000', undefined) ? 'secondary' : 'ghost'}
-              size='sm'
-              className='h-7 px-1.5 text-[11px]'
-              onClick={() =>
-                onPatchAndApply({
-                  minInputTokens: '50000',
-                  maxInputTokens: undefined,
-                })
-              }
-            >
-              ≥50K
-            </Button>
+              <SelectTrigger className='bg-background h-8 w-full text-xs'>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent alignItemWithTrigger={false}>
+                <SelectGroup>
+                  {COST_MODE_ITEMS.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
           </div>
 
-          {/* 缓存命中 */}
-          <Select
-            items={CACHE_STATUS_ITEMS}
-            value={filters.cacheStatus || 'all'}
-            onValueChange={(v) =>
-              onPatchAndApply({
-                cacheStatus: v && v !== 'all' ? v : undefined,
-              })
-            }
-          >
-            <SelectTrigger className='h-8 w-[122px] text-xs'>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent alignItemWithTrigger={false}>
-              <SelectGroup>
-                {CACHE_STATUS_ITEMS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+          {/* 卡片 2：利润率百分比 */}
+          <div className='rounded-lg border border-emerald-200/70 bg-emerald-50/40 p-2.5 dark:border-emerald-900/60 dark:bg-emerald-950/20'>
+            <div className='mb-1.5 flex items-center justify-between text-xs font-semibold text-emerald-700 dark:text-emerald-300'>
+              <span className='flex items-center gap-1.5'>
+                <TrendingUp className='h-3.5 w-3.5' />
+                <span>利润率区间 (%)</span>
+              </span>
+              <div className='flex items-center gap-1'>
+                <button
+                  type='button'
+                  onClick={() => toggleMarginPreset('20', '50')}
+                  className={cn(
+                    'rounded px-1 py-0.5 text-[10px] font-medium',
+                    isMarginPreset('20', '50')
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-emerald-700 hover:bg-emerald-100 dark:text-emerald-300 dark:hover:bg-emerald-900/50'
+                  )}
+                >
+                  20~50
+                </button>
+                <button
+                  type='button'
+                  onClick={() => toggleMarginPreset(undefined, '0')}
+                  className={cn(
+                    'rounded px-1 py-0.5 text-[10px] font-medium',
+                    isMarginPreset(undefined, '0')
+                      ? 'bg-rose-600 text-white'
+                      : 'text-rose-600 hover:bg-rose-100 dark:text-rose-400 dark:hover:bg-rose-900/50'
+                  )}
+                >
+                  ≤0
+                </button>
+              </div>
+            </div>
+            <div className='flex items-center gap-1.5'>
+              <Input
+                type='number'
+                placeholder='最小%'
+                value={filters.minMarginPct ?? ''}
+                onChange={(e) =>
+                  onChange('minMarginPct', e.target.value || undefined)
+                }
+                onKeyDown={onKeyDown}
+                className='bg-background h-8 px-2 text-xs'
+              />
+              <span className='text-muted-foreground text-xs'>~</span>
+              <Input
+                type='number'
+                placeholder='最大%'
+                value={filters.maxMarginPct ?? ''}
+                onChange={(e) =>
+                  onChange('maxMarginPct', e.target.value || undefined)
+                }
+                onKeyDown={onKeyDown}
+                className='bg-background h-8 px-2 text-xs'
+              />
+            </div>
+          </div>
 
-          {/* 重试状态 */}
-          <Select
-            items={RETRY_STATUS_ITEMS}
-            value={filters.retryStatus || 'all'}
-            onValueChange={(v) =>
-              onPatchAndApply({
-                retryStatus: v && v !== 'all' ? v : undefined,
-              })
-            }
-          >
-            <SelectTrigger className='h-8 w-[122px] text-xs'>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent alignItemWithTrigger={false}>
-              <SelectGroup>
-                {RETRY_STATUS_ITEMS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+          {/* 卡片 3：输入 Token 区间 */}
+          <div className='rounded-lg border border-sky-200/70 bg-sky-50/40 p-2.5 dark:border-sky-900/60 dark:bg-sky-950/20'>
+            <div className='mb-1.5 flex items-center justify-between text-xs font-semibold text-sky-700 dark:text-sky-300'>
+              <span className='flex items-center gap-1.5'>
+                <Gauge className='h-3.5 w-3.5' />
+                <span>输入 Token</span>
+              </span>
+              <div className='flex items-center gap-1'>
+                <button
+                  type='button'
+                  onClick={() => toggleTokenPreset(undefined, '15000')}
+                  className={cn(
+                    'rounded px-1 py-0.5 text-[10px] font-medium',
+                    isTokenPreset(undefined, '15000')
+                      ? 'bg-sky-600 text-white'
+                      : 'text-sky-700 hover:bg-sky-100 dark:text-sky-300 dark:hover:bg-sky-900/50'
+                  )}
+                >
+                  ≤15K
+                </button>
+                <button
+                  type='button'
+                  onClick={() => toggleTokenPreset('15000', '50000')}
+                  className={cn(
+                    'rounded px-1 py-0.5 text-[10px] font-medium',
+                    isTokenPreset('15000', '50000')
+                      ? 'bg-sky-600 text-white'
+                      : 'text-sky-700 hover:bg-sky-100 dark:text-sky-300 dark:hover:bg-sky-900/50'
+                  )}
+                >
+                  15~50K
+                </button>
+                <button
+                  type='button'
+                  onClick={() => toggleTokenPreset('50000', undefined)}
+                  className={cn(
+                    'rounded px-1 py-0.5 text-[10px] font-medium',
+                    isTokenPreset('50000', undefined)
+                      ? 'bg-sky-600 text-white'
+                      : 'text-sky-700 hover:bg-sky-100 dark:text-sky-300 dark:hover:bg-sky-900/50'
+                  )}
+                >
+                  ≥50K
+                </button>
+              </div>
+            </div>
+            <div className='flex items-center gap-1.5'>
+              <Input
+                type='number'
+                placeholder='最小'
+                value={filters.minInputTokens ?? ''}
+                onChange={(e) =>
+                  onChange('minInputTokens', e.target.value || undefined)
+                }
+                onKeyDown={onKeyDown}
+                className='bg-background h-8 px-2 text-xs'
+              />
+              <span className='text-muted-foreground text-xs'>~</span>
+              <Input
+                type='number'
+                placeholder='最大'
+                value={filters.maxInputTokens ?? ''}
+                onChange={(e) =>
+                  onChange('maxInputTokens', e.target.value || undefined)
+                }
+                onKeyDown={onKeyDown}
+                className='bg-background h-8 px-2 text-xs'
+              />
+            </div>
+          </div>
 
-          {/* 流状态/拦截原因 */}
-          <Select
-            items={STREAM_STATUS_ITEMS}
-            value={filters.streamStatus || 'all'}
-            onValueChange={(v) =>
-              onPatchAndApply({
-                streamStatus: v && v !== 'all' ? v : undefined,
-              })
-            }
-          >
-            <SelectTrigger className='h-8 w-[148px] text-xs'>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent alignItemWithTrigger={false}>
-              <SelectGroup>
-                {STREAM_STATUS_ITEMS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+          {/* 卡片 4：缓存与重试 */}
+          <div className='rounded-lg border border-amber-200/70 bg-amber-50/40 p-2.5 dark:border-amber-900/60 dark:bg-amber-950/20'>
+            <div className='mb-1.5 flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300'>
+              <Database className='h-3.5 w-3.5' />
+              <span>缓存与重试</span>
+            </div>
+            <div className='grid grid-cols-2 gap-1.5'>
+              <Select
+                items={CACHE_STATUS_ITEMS}
+                value={filters.cacheStatus || 'all'}
+                onValueChange={(v) =>
+                  onPatchAndApply({
+                    cacheStatus: v && v !== 'all' ? v : undefined,
+                  })
+                }
+              >
+                <SelectTrigger className='bg-background h-8 text-xs'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {CACHE_STATUS_ITEMS.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              <Select
+                items={RETRY_STATUS_ITEMS}
+                value={filters.retryStatus || 'all'}
+                onValueChange={(v) =>
+                  onPatchAndApply({
+                    retryStatus: v && v !== 'all' ? v : undefined,
+                  })
+                }
+              >
+                <SelectTrigger className='bg-background h-8 text-xs'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {RETRY_STATUS_ITEMS.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
 
-          {/* 计费路径 */}
-          <Select
-            items={BILLING_PATH_ITEMS}
-            value={filters.billingPath || 'all'}
-            onValueChange={(v) =>
-              onPatchAndApply({
-                billingPath: v && v !== 'all' ? v : undefined,
-              })
-            }
-          >
-            <SelectTrigger className='h-8 w-[148px] text-xs'>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent alignItemWithTrigger={false}>
-              <SelectGroup>
-                {BILLING_PATH_ITEMS.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+          {/* 卡片 5：流状态 / 计费路径 + 应用按钮 */}
+          <div className='rounded-lg border border-indigo-200/70 bg-indigo-50/40 p-2.5 dark:border-indigo-900/60 dark:bg-indigo-950/20'>
+            <div className='mb-1.5 flex items-center justify-between text-xs font-semibold text-indigo-700 dark:text-indigo-300'>
+              <span className='flex items-center gap-1.5'>
+                <Activity className='h-3.5 w-3.5' />
+                <span>状态与计费路径</span>
+              </span>
+              <div className='flex items-center gap-1'>
+                {activeCount > 0 && (
+                  <button
+                    type='button'
+                    onClick={handleClearAdvanced}
+                    title='清空全部高级条件'
+                    className='text-muted-foreground hover:text-destructive rounded p-0.5 transition-colors'
+                  >
+                    <RotateCcw className='h-3 w-3' />
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className='grid grid-cols-2 gap-1.5'>
+              <Select
+                items={STREAM_STATUS_ITEMS}
+                value={filters.streamStatus || 'all'}
+                onValueChange={(v) =>
+                  onPatchAndApply({
+                    streamStatus: v && v !== 'all' ? v : undefined,
+                  })
+                }
+              >
+                <SelectTrigger className='bg-background h-8 text-xs'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {STREAM_STATUS_ITEMS.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              <Select
+                items={BILLING_PATH_ITEMS}
+                value={filters.billingPath || 'all'}
+                onValueChange={(v) =>
+                  onPatchAndApply({
+                    billingPath: v && v !== 'all' ? v : undefined,
+                  })
+                }
+              >
+                <SelectTrigger className='bg-background h-8 text-xs'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {BILLING_PATH_ITEMS.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
 
-          <Button
-            type='button'
-            size='sm'
-            className='h-8 px-3 text-xs'
-            onClick={onApply}
-          >
-            应用区间
-          </Button>
+          {/* 底部统一操作栏：区间输入后点应用，或回车直接触发 */}
+          <div className='flex items-center justify-between border-t pt-2 md:col-span-2 xl:col-span-5'>
+            <span className='text-muted-foreground text-[11px]'>
+              下拉与快捷按钮点击即刻生效；手动输入「利润率% / Token」后按回车或点击右侧应用区间。所有条件仅管理员可见，与顶部统计栏实时联动。
+            </span>
+            <div className='flex items-center gap-2'>
+              {activeCount > 0 && (
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='sm'
+                  className='h-7 gap-1 px-2.5 text-xs'
+                  onClick={handleClearAdvanced}
+                >
+                  <X className='h-3 w-3' />
+                  清空高级条件
+                </Button>
+              )}
+              <Button
+                type='button'
+                size='sm'
+                className='h-7 bg-indigo-600 px-3 text-xs text-white hover:bg-indigo-700'
+                onClick={onApply}
+              >
+                应用区间筛选
+              </Button>
+            </div>
+          </div>
         </div>
       )}
     </div>
