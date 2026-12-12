@@ -514,13 +514,9 @@ func IsChannelTemporarilyDemoted(channelId int) bool {
 	return true
 }
 
-// IsGeminiPooledGroup 判断是否归入 Gemini组 统一调度池（仅复用 Gemini组 渠道与最低成本路由，不改变用户实际计费与前端展示分组）
+// IsGeminiPooledGroup 通用判断所有 Gemini 系列分组（忽略大小写），统一复用 Gemini组 调度池与最低成本路由，不改变用户实际计费与前端展示分组
 func IsGeminiPooledGroup(group string) bool {
-	switch strings.TrimSpace(group) {
-	case "Gemini组", "Gemini4按量组", "GeminiAs组", "Gemini4按次组", "gemini专用组", "gemini对接专供组", "geminicli按次2", "GeminiUltra", "gemini反重力按次":
-		return true
-	}
-	return false
+	return strings.Contains(strings.ToLower(strings.TrimSpace(group)), "gemini")
 }
 
 func ResolveUserPerCallMinInputTokens(userId int, modelName string) (int, bool) {
