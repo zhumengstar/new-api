@@ -259,19 +259,19 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
   return (
     <div
       className={cn(
-        'bg-card/50 rounded-lg border p-2.5 sm:p-3',
+        'bg-card/50 rounded-lg border px-2 py-1.5',
         props.className
       )}
     >
-      <div className='flex w-full flex-wrap items-center gap-2'>
+      <div className='flex w-full flex-wrap items-center gap-1.5'>
         {props.primaryFilters}
         {advancedOpen && props.advancedFilters}
         {advancedToggle}
       </div>
 
-      <div className='mt-2 flex w-full flex-wrap items-center gap-2'>
+      <div className='mt-1.5 flex w-full flex-wrap items-center gap-1.5'>
         {props.stats}
-        <div className='ms-auto flex flex-wrap items-center justify-end gap-1.5 sm:gap-2'>
+        <div className='ms-auto flex flex-wrap items-center justify-end gap-1.5'>
           {props.actionStart}
           {props.showAutoRefresh !== false && <AutoRefreshControl />}
           <Button
