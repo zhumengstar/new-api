@@ -606,9 +606,11 @@ func populateLogPrecomputedFields(log *Log) {
 	effGroupRatio := 1.0
 
 	if log.Other != "" {
-		if gjson.Get(log.Other, "cache_tokens").Int() > 0 {
+		cacheTokens := gjson.Get(log.Other, "cache_tokens").Int()
+		if cacheTokens > 0 {
 			cacheHit = true
 		}
+		RecordUserModelCacheSample(log.UserId, log.ModelName, log.PromptTokens, cacheTokens)
 		if arr := gjson.Get(log.Other, "admin_info.use_channel"); arr.IsArray() && len(arr.Array()) > 1 {
 			isRetried = true
 		}

@@ -628,6 +628,9 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		return out
 	}
 
+	// 动态缓存感知：对未关闭缓存的模型，按用户近 5 分钟缓存命中率折算有效输入 token，防止高缓存请求走按次倒挂
+	effectiveInputForRouting := EffectiveInputTokensForCacheAwareRouting(userId, modelName, estimatedInputTokens)
+
 	// Gemini组 及所有其他 Gemini 分组统一启用实时最低美元成本路由器：把按次、按量与按倍率渠道统一折算为单笔预估成本，选成本最低者（失败重试时自动顺延次低成本）
 	if IsGeminiPooledGroup(group) {
 		avgOut := GetUserOrModelAvgOutputTokens(userId, modelName)
@@ -659,23 +662,23 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 						if hasUserThreshold && effUserThresh > effThresh {
 							effThresh = effUserThresh
 						}
-						if estimatedInputTokens < effThresh {
+						if effectiveInputForRouting < effThresh {
 							continue
 						}
-					} else if hasUserThreshold && estimatedInputTokens < effUserThresh {
+					} else if hasUserThreshold && effectiveInputForRouting < effUserThresh {
 						nonStrictPerCallFallback = append(nonStrictPerCallFallback, chId)
 						continue
 					}
 					estCost = rule.Price
 				case "per_token":
-					estCost = (float64(estimatedInputTokens)*rule.InputPrice + float64(avgOut)*rule.OutputPrice) / 1_000_000.0
+					estCost = (float64(effectiveInputForRouting)*rule.InputPrice + float64(avgOut)*rule.OutputPrice) / 1_000_000.0
 				case "ratio":
-					estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, rule.CostRatio)
+					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, rule.CostRatio)
 				default:
-					estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, resolveChannelEffectiveCostRatio(ch, group))
+					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, resolveChannelEffectiveCostRatio(ch, group))
 				}
 			} else {
-				estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, resolveChannelEffectiveCostRatio(ch, group))
+				estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, resolveChannelEffectiveCostRatio(ch, group))
 			}
 			allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
 		}
@@ -735,7 +738,7 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 				effectiveThreshold = effUserThresh
 			}
 		}
-		if estimatedInputTokens >= effectiveThreshold {
+		if effectiveInputForRouting >= effectiveThreshold {
 			preferredPerCall = append(preferredPerCall, c.chId)
 		} else if !c.strict {
 			nonStrictFallback = append(nonStrictFallback, c.chId)
