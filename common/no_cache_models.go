@@ -2,7 +2,6 @@ package common
 
 import (
 	"bytes"
-	"hash/fnv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -26,22 +25,14 @@ func IsNoCacheBillingModel(modelName string) bool {
 
 // ShouldNoCacheForRequest 判断单次请求是否强制无缓存计费与剥离缓存字段：
 // - gemini-4-carbon / gemini-4-neon / gemini-4-argon：100% 强制无缓存；
-// - gemini-4-hydrogen：基于 requestID 确定性哈希，约 20% 保留缓存、80% 无缓存；
+// - gemini-4-hydrogen：实测上游真实缓存命中率仅 ~9.4%（低于 20% 目标），因此尽量全量放行真实缓存（不剥离），
+//   使带缓存请求比例达到真实上限且不超过 20%；
 // - 其他所有模型：完全不影响，正常缓存计费与返回。
 func ShouldNoCacheForRequest(modelName, requestID string) bool {
 	m := strings.ToLower(strings.TrimSpace(modelName))
 	switch m {
 	case "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon":
 		return true
-	}
-	if strings.Contains(m, "gemini-4-hydrogen") || strings.Contains(m, "gemini4hydrogen") {
-		if requestID == "" {
-			return true
-		}
-		h := fnv.New32a()
-		_, _ = h.Write([]byte(requestID))
-		// 20% 保留缓存（余数为 0），80% 无缓存（余数 1..4）
-		return h.Sum32()%5 != 0
 	}
 	return false
 }

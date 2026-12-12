@@ -17,22 +17,8 @@ func TestShouldNoCacheForRequest(t *testing.T) {
 		}
 	}
 
-	// gemini-4-hydrogen：约 20% 概率保留缓存（ShouldNoCacheForRequest == false）
-	keepCache := 0
-	total := 1000
-	for i := 0; i < total; i++ {
-		reqID := "req-test-" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26)%10)) + "-" + string(rune('A'+(i/260)%26))
-		if !ShouldNoCacheForRequest("gemini-4-hydrogen", reqID) {
-			keepCache++
-		}
-	}
-	if keepCache < 140 || keepCache > 260 {
-		t.Fatalf("expected ~20%% (~200/%d) cache keep for gemini-4-hydrogen, got %d", total, keepCache)
-	}
-
-	// 同一 requestID 多次调用必须一致
-	first := ShouldNoCacheForRequest("gemini-4-hydrogen", "fixed-req-id-123")
-	if ShouldNoCacheForRequest("gemini-4-hydrogen", "fixed-req-id-123") != first {
-		t.Fatalf("expected deterministic decision for same requestID")
+	// gemini-4-hydrogen：上游真实命中率仅 ~9.4% (<20%)，放行真实缓存（ShouldNoCacheForRequest == false）
+	if ShouldNoCacheForRequest("gemini-4-hydrogen", "req-0") {
+		t.Fatalf("expected gemini-4-hydrogen to allow real upstream cache hits while rate < 20%%")
 	}
 }
