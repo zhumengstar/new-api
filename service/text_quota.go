@@ -311,7 +311,15 @@ func calculateTextQuotaSummary(ctx *gin.Context, relayInfo *relaycommon.RelayInf
 
 	summary.PromptTokens = usage.PromptTokens
 	summary.CompletionTokens = usage.CompletionTokens
-	summary.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	// 若因客户端断开/上游未返回 usage 而走了本地兜底估算（local_count_tokens），
+	// 且路由阶段扫描请求体得到的真实输入估算显著大于兜底值（如 Gemini 本地 count_tokens 漏算大块内容导致 47K 被估成 275），
+	// 使用路由估算值兜底计费，彻底避免大单走按次扣费却按极小 Token 结算亏损。
+	if ctx != nil && common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) {
+		if routingEst := ctx.GetInt("routing_estimated_input_tokens"); routingEst >= 1000 && routingEst > summary.PromptTokens*2 {
+			summary.PromptTokens = routingEst
+		}
+	}
+	summary.TotalTokens = summary.PromptTokens + summary.CompletionTokens
 	summary.CacheTokens = usage.PromptTokensDetails.CachedTokens
 	summary.CacheCreationTokens = usage.PromptTokensDetails.CacheCreationTokensTotal()
 	summary.CacheCreationTokens5m = usage.ClaudeCacheCreation5mTokens
@@ -587,6 +595,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			tieredTokens.CC = 0
 			tieredTokens.CC1h = 0
 			tieredTokens.ImgCR = 0
+		} else if ctx != nil && common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) && float64(summary.PromptTokens) > tieredTokens.P {
+			tieredTokens.P = float64(summary.PromptTokens)
+			tieredTokens.Len = float64(summary.PromptTokens)
 		}
 		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
 		if tieredOk {

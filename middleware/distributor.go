@@ -231,6 +231,7 @@ func Distribute() func(c *gin.Context) {
 				}
 				estInputTokens := estimateRequestInputTokensFromContext(c)
 				if estInputTokens > 0 {
+					c.Set("routing_estimated_input_tokens", estInputTokens)
 					constraints.AddFilter(taskdto.ChannelFilter{
 						Kind:                 taskdto.FilterEstimatedInputTokens,
 						EstimatedInputTokens: estInputTokens,
