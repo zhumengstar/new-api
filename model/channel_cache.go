@@ -640,6 +640,10 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		}
 		var allowed []costCandidate
 		var nonStrictPerCallFallback []int
+		var breakEvenPerCallFallback []costCandidate
+		const fallbackUserRatioBaseline = 0.30
+		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, fallbackUserRatioBaseline)
+
 		for _, chId := range channels {
 			ch, ok := channelsIDM[chId]
 			if !ok {
@@ -663,6 +667,11 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 							effThresh = effUserThresh
 						}
 						if effectiveInputForRouting < effThresh {
+							// 平时严格遵守 min_input_tokens；仅当所有按量渠道都已不可用即将报 503 时，
+							// 若预估用户营收 >= 按次单价（至少不亏钱），则加入兜底池挽回成交
+							if rule.Price > 0 && estUserRev >= rule.Price {
+								breakEvenPerCallFallback = append(breakEvenPerCallFallback, costCandidate{chId: chId, cost: rule.Price})
+							}
 							continue
 						}
 					} else if hasUserThreshold && effectiveInputForRouting < effUserThresh {
@@ -706,6 +715,23 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			out := make([]int, 0, len(poolToPick))
 			for _, item := range poolToPick {
 				if item.cost <= poolMinCost+costTieBandUSD {
+					out = append(out, item.chId)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+		if len(breakEvenPerCallFallback) > 0 {
+			minFB := breakEvenPerCallFallback[0].cost
+			for _, item := range breakEvenPerCallFallback[1:] {
+				if item.cost < minFB {
+					minFB = item.cost
+				}
+			}
+			out := make([]int, 0, len(breakEvenPerCallFallback))
+			for _, item := range breakEvenPerCallFallback {
+				if item.cost <= minFB+0.0005 {
 					out = append(out, item.chId)
 				}
 			}
