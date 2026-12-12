@@ -72,6 +72,13 @@ func clearChannelInfo(channel *model.Channel) {
 		channel.ChannelInfo.MultiKeyDisabledReason = nil
 		channel.ChannelInfo.MultiKeyDisabledTime = nil
 	}
+	if reason, noBal := model.GetChannelNoBalanceMap()[channel.Id]; noBal {
+		channel.UpstreamNoBalance = true
+		channel.UpstreamNoBalanceReason = reason
+	} else {
+		channel.UpstreamNoBalance = false
+		channel.UpstreamNoBalanceReason = ""
+	}
 }
 
 func applyCachedChannelSiteType(channel *model.Channel) {

@@ -104,6 +104,8 @@ export const channelSchema = z.object({
       })
     )
     .optional(),
+  upstream_no_balance: z.boolean().optional(),
+  upstream_no_balance_reason: z.string().optional(),
   model_cost_rules: z
     .array(
       z.object({
