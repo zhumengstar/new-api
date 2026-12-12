@@ -1799,7 +1799,7 @@ export function CommonLogsFilterBar<TData>(
         onReset={handleReset}
       />
       {isAdmin && (
-        <div className='mt-2'>
+        <div className='-mt-2.5'>
           <CommonLogsAdvancedFilters
             filters={filters}
             onChange={handleChange}

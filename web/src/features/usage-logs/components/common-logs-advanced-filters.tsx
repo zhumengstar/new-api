@@ -37,9 +37,8 @@ interface AdvancedFiltersProps {
 
 const COST_MODE_ITEMS = [
   { value: 'all', label: '全部模式' },
-  { value: 'per_call', label: '按次计费' },
-  { value: 'per_token', label: '按量计费' },
-  { value: 'ratio', label: '独立/渠道倍率' },
+  { value: 'per_call', label: '按次' },
+  { value: 'per_token', label: '按量' },
 ]
 
 const CACHE_STATUS_ITEMS = [
@@ -190,18 +189,6 @@ export function CommonLogsAdvancedFilters({
             }
           >
             按量
-          </PillButton>
-          <PillButton
-            active={filters.costMode === 'ratio'}
-            activeClass='border-indigo-400 bg-indigo-600 text-white shadow-xs dark:border-indigo-500'
-            idleClass='border-indigo-200/80 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100/80 dark:border-indigo-900 dark:bg-indigo-950/30 dark:text-indigo-300'
-            onClick={() =>
-              onPatchAndApply({
-                costMode: filters.costMode === 'ratio' ? undefined : 'ratio',
-              })
-            }
-          >
-            倍率
           </PillButton>
 
           <span className='bg-border mx-0.5 h-3.5 w-px' />

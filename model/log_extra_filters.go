@@ -346,7 +346,7 @@ func applyLogCostModeFilter(tx *gorm.DB, mode string, prefix string) *gorm.DB {
 	for chID := range meta.channelTypeMap {
 		prof, hasProf := resolveProfile(chID)
 		if !hasProf || len(prof.ModelCostRules) == 0 {
-			if mode == "ratio" {
+			if mode == "ratio" || mode == "per_token" {
 				defaultRatioChIDs = append(defaultRatioChIDs, chID)
 			}
 			continue
@@ -360,20 +360,25 @@ func applyLogCostModeFilter(tx *gorm.DB, mode string, prefix string) *gorm.DB {
 				continue
 			}
 			val := 0
-			if r.Mode == mode {
+			if mode == "per_token" {
+				// 业务口径：「按量」包含按 token 单价（per_token）以及按倍率（ratio）计费的所有非按次请求
+				if r.Mode != "per_call" {
+					val = 1
+				}
+			} else if r.Mode == mode {
 				val = 1
 			}
 			whenParts = append(whenParts, fmt.Sprintf("WHEN %s THEN %d", cond, val))
 			whenArgs = append(whenArgs, args...)
 		}
 		if len(whenParts) == 0 {
-			if mode == "ratio" {
+			if mode == "ratio" || mode == "per_token" {
 				defaultRatioChIDs = append(defaultRatioChIDs, chID)
 			}
 			continue
 		}
 		fallback := 0
-		if mode == "ratio" {
+		if mode == "ratio" || mode == "per_token" {
 			fallback = 1
 		}
 		caseExpr := "CASE " + strings.Join(whenParts, " ") + fmt.Sprintf(" ELSE %d END = 1", fallback)
