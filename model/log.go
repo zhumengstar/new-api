@@ -818,6 +818,7 @@ func getUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ? and logs.completion_tokens > 0", userId, LogTypeConsume)
 	} else if logType == LogTypeProfitPositive || logType == LogTypeProfitNegative {
 		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, LogTypeConsume)
+		tx = applyLogProfitFilter(tx, logType == LogTypeProfitPositive, "logs.")
 	} else {
 		tx = LOG_DB.Where("logs.user_id = ? and logs.type = ?", userId, logType)
 	}
