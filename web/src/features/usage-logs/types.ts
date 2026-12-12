@@ -56,6 +56,15 @@ export interface CommonLogFilters extends CommonFilters {
   upstreamRequestId?: string
   statusCode?: string
   baseUrl?: string
+  costMode?: string
+  minMarginPct?: string
+  maxMarginPct?: string
+  minInputTokens?: string
+  maxInputTokens?: string
+  cacheStatus?: string
+  retryStatus?: string
+  streamStatus?: string
+  billingPath?: string
 }
 
 /**
@@ -411,6 +420,15 @@ export interface GetLogsParams {
   upstream_request_id?: string
   status_code?: string
   base_url?: string
+  cost_mode?: string
+  min_margin_pct?: string
+  max_margin_pct?: string
+  min_input_tokens?: string
+  max_input_tokens?: string
+  cache_status?: string
+  retry_status?: string
+  stream_status?: string
+  billing_path?: string
 }
 
 export interface GetLogsResponse {
@@ -435,6 +453,15 @@ export interface GetLogStatsParams {
   group?: string
   request_id?: string
   upstream_request_id?: string
+  cost_mode?: string
+  min_margin_pct?: string
+  max_margin_pct?: string
+  min_input_tokens?: string
+  max_input_tokens?: string
+  cache_status?: string
+  retry_status?: string
+  stream_status?: string
+  billing_path?: string
 }
 
 export interface GetLogStatsResponse {

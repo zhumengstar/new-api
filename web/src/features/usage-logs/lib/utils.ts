@@ -204,6 +204,33 @@ export function buildApiParams(config: {
     ...(isAdmin && searchParams.baseUrl
       ? { base_url: String(searchParams.baseUrl) }
       : {}),
+    ...(isAdmin && searchParams.costMode
+      ? { cost_mode: String(searchParams.costMode) }
+      : {}),
+    ...(isAdmin && searchParams.minMarginPct
+      ? { min_margin_pct: String(searchParams.minMarginPct) }
+      : {}),
+    ...(isAdmin && searchParams.maxMarginPct
+      ? { max_margin_pct: String(searchParams.maxMarginPct) }
+      : {}),
+    ...(isAdmin && searchParams.minInputTokens
+      ? { min_input_tokens: String(searchParams.minInputTokens) }
+      : {}),
+    ...(isAdmin && searchParams.maxInputTokens
+      ? { max_input_tokens: String(searchParams.maxInputTokens) }
+      : {}),
+    ...(isAdmin && searchParams.cacheStatus
+      ? { cache_status: String(searchParams.cacheStatus) }
+      : {}),
+    ...(isAdmin && searchParams.retryStatus
+      ? { retry_status: String(searchParams.retryStatus) }
+      : {}),
+    ...(isAdmin && searchParams.streamStatus
+      ? { stream_status: String(searchParams.streamStatus) }
+      : {}),
+    ...(isAdmin && searchParams.billingPath
+      ? { billing_path: String(searchParams.billingPath) }
+      : {}),
     ...buildTimeRangeParams(searchParams, false),
   }
 

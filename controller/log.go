@@ -40,7 +40,8 @@ func GetAllLogs(c *gin.Context) {
 	if c.Query("exclude_error") == "1" || c.Query("exclude_error") == "true" {
 		excludeError = "exclude_error"
 	}
-	logs, total, err := model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), channel, group, requestId, upstreamRequestId, statusCode, baseURL, excludeError)
+	extraEncoded := model.ParseLogExtraFilters(c).Encode()
+	logs, total, err := model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), channel, group, requestId, upstreamRequestId, statusCode, baseURL, excludeError, extraEncoded)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -189,7 +190,8 @@ func GetLogsStat(c *gin.Context) {
 	group := c.Query("group")
 	baseURL := strings.TrimSpace(c.Query("base_url"))
 	requestId := strings.TrimSpace(c.Query("request_id"))
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId)
+	extraEncoded := model.ParseLogExtraFilters(c).Encode()
+	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId, extraEncoded)
 	if err != nil {
 		common.ApiError(c, err)
 		return

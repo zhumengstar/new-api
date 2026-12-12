@@ -61,6 +61,7 @@ import { buildSearchParams } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
 import type { CommonLogFilters } from '../types'
 import { ApiAddressHoverPanel } from './api-address-hover-panel'
+import { CommonLogsAdvancedFilters } from './common-logs-advanced-filters'
 import { CommonLogsStats } from './common-logs-stats'
 import { CompactDateTimeRangePicker } from './compact-date-time-range-picker'
 import {
@@ -121,6 +122,15 @@ function buildSearchSourceKey(values: {
   upstreamRequestId?: unknown
   statusCode?: unknown
   baseUrl?: unknown
+  costMode?: unknown
+  minMarginPct?: unknown
+  maxMarginPct?: unknown
+  minInputTokens?: unknown
+  maxInputTokens?: unknown
+  cacheStatus?: unknown
+  retryStatus?: unknown
+  streamStatus?: unknown
+  billingPath?: unknown
   type?: unknown
 }) {
   return [
@@ -135,6 +145,15 @@ function buildSearchSourceKey(values: {
     values.upstreamRequestId,
     values.statusCode,
     values.baseUrl,
+    values.costMode,
+    values.minMarginPct,
+    values.maxMarginPct,
+    values.minInputTokens,
+    values.maxInputTokens,
+    values.cacheStatus,
+    values.retryStatus,
+    values.streamStatus,
+    values.billingPath,
     Array.isArray(values.type) ? values.type.join(',') : values.type,
   ]
     .map((value) => String(value ?? ''))
@@ -588,6 +607,15 @@ export function CommonLogsFilterBar<TData>(
       upstreamRequestId: searchParams.upstreamRequestId,
       statusCode: searchParams.statusCode,
       baseUrl: searchParams.baseUrl,
+      costMode: searchParams.costMode,
+      minMarginPct: searchParams.minMarginPct,
+      maxMarginPct: searchParams.maxMarginPct,
+      minInputTokens: searchParams.minInputTokens,
+      maxInputTokens: searchParams.maxInputTokens,
+      cacheStatus: searchParams.cacheStatus,
+      retryStatus: searchParams.retryStatus,
+      streamStatus: searchParams.streamStatus,
+      billingPath: searchParams.billingPath,
       type: searchParams.type,
     }
     const filters: CommonLogFilters = {
@@ -604,6 +632,15 @@ export function CommonLogsFilterBar<TData>(
       upstreamRequestId: searchParams.upstreamRequestId || undefined,
       statusCode: searchParams.statusCode || undefined,
       baseUrl: searchParams.baseUrl || undefined,
+      costMode: searchParams.costMode || undefined,
+      minMarginPct: searchParams.minMarginPct || undefined,
+      maxMarginPct: searchParams.maxMarginPct || undefined,
+      minInputTokens: searchParams.minInputTokens || undefined,
+      maxInputTokens: searchParams.maxInputTokens || undefined,
+      cacheStatus: searchParams.cacheStatus || undefined,
+      retryStatus: searchParams.retryStatus || undefined,
+      streamStatus: searchParams.streamStatus || undefined,
+      billingPath: searchParams.billingPath || undefined,
     }
     return {
       sourceKey: buildSearchSourceKey(sourceValues),
@@ -622,6 +659,15 @@ export function CommonLogsFilterBar<TData>(
     searchParams.upstreamRequestId,
     searchParams.statusCode,
     searchParams.baseUrl,
+    searchParams.costMode,
+    searchParams.minMarginPct,
+    searchParams.maxMarginPct,
+    searchParams.minInputTokens,
+    searchParams.maxInputTokens,
+    searchParams.cacheStatus,
+    searchParams.retryStatus,
+    searchParams.streamStatus,
+    searchParams.billingPath,
     searchParams.type,
   ])
   const [draft, setDraft] = useState<CommonLogDraft>(() => searchState)
@@ -1221,6 +1267,15 @@ export function CommonLogsFilterBar<TData>(
         upstreamRequestId: nextSearch.upstreamRequestId,
         statusCode: nextSearch.statusCode,
         baseUrl: nextSearch.baseUrl,
+        costMode: nextSearch.costMode,
+        minMarginPct: nextSearch.minMarginPct,
+        maxMarginPct: nextSearch.maxMarginPct,
+        minInputTokens: nextSearch.minInputTokens,
+        maxInputTokens: nextSearch.maxInputTokens,
+        cacheStatus: nextSearch.cacheStatus,
+        retryStatus: nextSearch.retryStatus,
+        streamStatus: nextSearch.streamStatus,
+        billingPath: nextSearch.billingPath,
         type: nextSearch.type,
       })
       const isSameSearch =
@@ -1259,6 +1314,15 @@ export function CommonLogsFilterBar<TData>(
       upstreamRequestId: undefined,
       statusCode: undefined,
       baseUrl: undefined,
+      costMode: undefined,
+      minMarginPct: undefined,
+      maxMarginPct: undefined,
+      minInputTokens: undefined,
+      maxInputTokens: undefined,
+      cacheStatus: undefined,
+      retryStatus: undefined,
+      streamStatus: undefined,
+      billingPath: undefined,
     }
     const resetSearch = {
       page: 1,
@@ -1274,6 +1338,15 @@ export function CommonLogsFilterBar<TData>(
       upstreamRequestId: undefined,
       statusCode: undefined,
       baseUrl: undefined,
+      costMode: undefined,
+      minMarginPct: undefined,
+      maxMarginPct: undefined,
+      minInputTokens: undefined,
+      maxInputTokens: undefined,
+      cacheStatus: undefined,
+      retryStatus: undefined,
+      streamStatus: undefined,
+      billingPath: undefined,
     }
     setDraft({
       sourceKey: buildSearchSourceKey({}),
@@ -1725,6 +1798,20 @@ export function CommonLogsFilterBar<TData>(
         searchLoading={fetchingLogs > 0}
         onReset={handleReset}
       />
+      {isAdmin && (
+        <div className='mt-2'>
+          <CommonLogsAdvancedFilters
+            filters={filters}
+            onChange={handleChange}
+            onApply={() => handleApply(filters, logType)}
+            onKeyDown={handleKeyDown}
+            onPatchAndApply={(patch) => {
+              const nextFilters = { ...filters, ...patch }
+              handleApply(nextFilters, logType)
+            }}
+          />
+        </div>
+      )}
       {isAdmin && (
         <QuickSourceDialog
           source={editingSource}

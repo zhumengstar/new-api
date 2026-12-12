@@ -64,6 +64,33 @@ export function buildSearchParams(
         ...(commonFilters.baseUrl?.trim() && {
           baseUrl: commonFilters.baseUrl.trim(),
         }),
+        ...(commonFilters.costMode?.trim() && {
+          costMode: commonFilters.costMode.trim(),
+        }),
+        ...(commonFilters.minMarginPct?.trim() && {
+          minMarginPct: commonFilters.minMarginPct.trim(),
+        }),
+        ...(commonFilters.maxMarginPct?.trim() && {
+          maxMarginPct: commonFilters.maxMarginPct.trim(),
+        }),
+        ...(commonFilters.minInputTokens?.trim() && {
+          minInputTokens: commonFilters.minInputTokens.trim(),
+        }),
+        ...(commonFilters.maxInputTokens?.trim() && {
+          maxInputTokens: commonFilters.maxInputTokens.trim(),
+        }),
+        ...(commonFilters.cacheStatus?.trim() && {
+          cacheStatus: commonFilters.cacheStatus.trim(),
+        }),
+        ...(commonFilters.retryStatus?.trim() && {
+          retryStatus: commonFilters.retryStatus.trim(),
+        }),
+        ...(commonFilters.streamStatus?.trim() && {
+          streamStatus: commonFilters.streamStatus.trim(),
+        }),
+        ...(commonFilters.billingPath?.trim() && {
+          billingPath: commonFilters.billingPath.trim(),
+        }),
       }
     }
     case 'drawing': {

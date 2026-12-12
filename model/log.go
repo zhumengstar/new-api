@@ -690,6 +690,14 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 			tx = tx.Where("1 = 0")
 		}
 	}
+	var extraFilterKey string
+	if len(extra) > 3 {
+		extraFilterKey = strings.TrimSpace(extra[3])
+	}
+	if extraFilterKey != "" {
+		ef := ParseLogExtraFiltersString(extraFilterKey)
+		tx = ApplyLogExtraFilters(tx, ef, "logs.", logType)
+	}
 	order := "logs.created_at desc, logs.id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
@@ -701,7 +709,7 @@ func GetAllLogs(logType int, startTimestamp int64, endTimestamp int64, modelName
 	countKey := buildLogCountCacheKey(
 		"all",
 		strconv.Itoa(logType), normalizeTimestampForCountCache(startTimestamp), normalizeTimestampForCountCache(endTimestamp),
-		modelName, username, tokenName, strconv.Itoa(channel), group, requestId, upstreamRequestId, code, baseURL, excludeTag,
+		modelName, username, tokenName, strconv.Itoa(channel), group, requestId, upstreamRequestId, code, baseURL, excludeTag, extraFilterKey,
 	)
 	countTx := tx.Session(&gorm.Session{})
 	listTx := tx.Session(&gorm.Session{})
@@ -915,9 +923,9 @@ var (
 	logStatGroup   singleflight.Group
 )
 
-func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, baseURL string, requestId string) (Stat, error) {
+func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, baseURL string, requestId string, extraEncoded string) (Stat, error) {
 	val, err, _ := logStatGroup.Do(cacheKey, func() (interface{}, error) {
-		res, queryErr := sumUsedQuotaFromDB(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId)
+		res, queryErr := sumUsedQuotaFromDB(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId, extraEncoded)
 		if queryErr != nil {
 			return Stat{}, queryErr
 		}
@@ -962,15 +970,19 @@ func refreshLogStatCache(cacheKey string, logType int, startTimestamp int64, end
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, extra ...string) (stat Stat, err error) {
 	var baseURL string
 	var requestId string
+	var extraEncoded string
 	if len(extra) > 0 {
 		baseURL = strings.TrimSpace(extra[0])
 	}
 	if len(extra) > 1 {
 		requestId = strings.TrimSpace(extra[1])
 	}
+	if len(extra) > 2 {
+		extraEncoded = strings.TrimSpace(extra[2])
+	}
 	normStart := normalizeTimestampForCountCache(startTimestamp)
 	normEnd := normalizeTimestampForCountCache(endTimestamp)
-	cacheKey := fmt.Sprintf("%d:%s:%s:%s:%s:%s:%d:%s:%s:%s", logType, normStart, normEnd, modelName, username, tokenName, channel, group, baseURL, requestId)
+	cacheKey := fmt.Sprintf("%d:%s:%s:%s:%s:%s:%d:%s:%s:%s:%s", logType, normStart, normEnd, modelName, username, tokenName, channel, group, baseURL, requestId, extraEncoded)
 	now := time.Now()
 
 	logStatCacheMu.RLock()
@@ -982,13 +994,13 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 		}
 		if now.Before(item.staleUntil) {
 			go func() {
-				_, _ = refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId)
+				_, _ = refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId, extraEncoded)
 			}()
 			return item.stat, nil
 		}
 	}
 
-	return refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId)
+	return refreshLogStatCache(cacheKey, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, baseURL, requestId, extraEncoded)
 }
 
 func applyLogStatFilters(q *gorm.DB, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, channelIDs []int, hasBaseURL bool, requestId string, includeTimeRange bool) (*gorm.DB, error) {
@@ -1044,12 +1056,17 @@ func applyLogStatFilters(q *gorm.DB, logType int, startTimestamp int64, endTimes
 func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, extra ...string) (stat Stat, err error) {
 	var baseURL string
 	var requestId string
+	var extraEncoded string
 	if len(extra) > 0 {
 		baseURL = strings.TrimSpace(extra[0])
 	}
 	if len(extra) > 1 {
 		requestId = strings.TrimSpace(extra[1])
 	}
+	if len(extra) > 2 {
+		extraEncoded = strings.TrimSpace(extra[2])
+	}
+	ef := ParseLogExtraFiltersString(extraEncoded)
 
 	var (
 		channelIDs []int
@@ -1071,6 +1088,9 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 	if err != nil {
 		return stat, err
 	}
+	if !ef.IsEmpty() {
+		tx = ApplyLogExtraFilters(tx, ef, "", logType)
+	}
 
 	rpmTpmQuery, err := applyLogStatFilters(
 		LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm, COALESCE(sum(quota), 0) mpm"),
@@ -1078,6 +1098,9 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 	)
 	if err != nil {
 		return stat, err
+	}
+	if !ef.IsEmpty() {
+		rpmTpmQuery = ApplyLogExtraFilters(rpmTpmQuery, ef, "", logType)
 	}
 	// 只统计最近60秒的rpm、tpm和mpm
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
@@ -1089,6 +1112,9 @@ func sumUsedQuotaFromDB(logType int, startTimestamp int64, endTimestamp int64, m
 	)
 	if err != nil {
 		return stat, err
+	}
+	if !ef.IsEmpty() {
+		costQuery = ApplyLogExtraFilters(costQuery, ef, "", logType)
 	}
 
 	var (
