@@ -3,7 +3,6 @@ package model
 import (
 	"fmt"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -24,53 +23,61 @@ type LogExtraFilters struct {
 	BillingPath    string   // "usage" | "local" | "estimated"
 }
 
-// ParseLogExtraFilters 从 HTTP query 解析多维度筛选参数。
-func ParseLogExtraFilters(c *gin.Context) LogExtraFilters {
-	if c == nil {
-		return LogExtraFilters{}
-	}
+func trimQueryQuotes(s string) string {
+	return strings.Trim(strings.TrimSpace(s), "\"'")
+}
+
+func parseLogExtraFiltersFromGetter(get func(key string) string) LogExtraFilters {
 	var f LogExtraFilters
-	switch strings.ToLower(strings.TrimSpace(c.Query("cost_mode"))) {
+	switch strings.ToLower(trimQueryQuotes(get("cost_mode"))) {
 	case "per_call", "per_token", "ratio":
-		f.CostMode = strings.ToLower(strings.TrimSpace(c.Query("cost_mode")))
+		f.CostMode = strings.ToLower(trimQueryQuotes(get("cost_mode")))
 	}
-	if raw := strings.TrimSpace(c.Query("min_margin_pct")); raw != "" {
+	if raw := trimQueryQuotes(get("min_margin_pct")); raw != "" {
 		if v, err := strconv.ParseFloat(raw, 64); err == nil {
 			f.MinMarginPct = &v
 		}
 	}
-	if raw := strings.TrimSpace(c.Query("max_margin_pct")); raw != "" {
+	if raw := trimQueryQuotes(get("max_margin_pct")); raw != "" {
 		if v, err := strconv.ParseFloat(raw, 64); err == nil {
 			f.MaxMarginPct = &v
 		}
 	}
-	if raw := strings.TrimSpace(c.Query("min_input_tokens")); raw != "" {
+	if raw := trimQueryQuotes(get("min_input_tokens")); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
 			f.MinInputTokens = &v
 		}
 	}
-	if raw := strings.TrimSpace(c.Query("max_input_tokens")); raw != "" {
+	if raw := trimQueryQuotes(get("max_input_tokens")); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
 			f.MaxInputTokens = &v
 		}
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Query("cache_status"))) {
+	switch strings.ToLower(trimQueryQuotes(get("cache_status"))) {
 	case "hit", "miss":
-		f.CacheStatus = strings.ToLower(strings.TrimSpace(c.Query("cache_status")))
+		f.CacheStatus = strings.ToLower(trimQueryQuotes(get("cache_status")))
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Query("retry_status"))) {
+	switch strings.ToLower(trimQueryQuotes(get("retry_status"))) {
 	case "single", "retried":
-		f.RetryStatus = strings.ToLower(strings.TrimSpace(c.Query("retry_status")))
+		f.RetryStatus = strings.ToLower(trimQueryQuotes(get("retry_status")))
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Query("stream_status"))) {
+	switch strings.ToLower(trimQueryQuotes(get("stream_status"))) {
 	case "eof", "client_gone", "error", "block":
-		f.StreamStatus = strings.ToLower(strings.TrimSpace(c.Query("stream_status")))
+		f.StreamStatus = strings.ToLower(trimQueryQuotes(get("stream_status")))
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Query("billing_path"))) {
+	switch strings.ToLower(trimQueryQuotes(get("billing_path"))) {
 	case "usage", "local", "estimated":
-		f.BillingPath = strings.ToLower(strings.TrimSpace(c.Query("billing_path")))
+		f.BillingPath = strings.ToLower(trimQueryQuotes(get("billing_path")))
 	}
 	return f
+}
+
+// ParseLogExtraFilters 从 HTTP query 解析多维度筛选参数（自动剥离 TanStack Router 可能附带的双引号）。
+func ParseLogExtraFilters(c *gin.Context) LogExtraFilters {
+	if c == nil {
+		return LogExtraFilters{}
+	}
+	return parseLogExtraFiltersFromGetter(c.Query)
 }
 
 func (f LogExtraFilters) IsEmpty() bool {
@@ -131,48 +138,7 @@ func ParseLogExtraFiltersString(raw string) LogExtraFilters {
 	if err != nil {
 		return LogExtraFilters{}
 	}
-	var f LogExtraFilters
-	switch strings.ToLower(strings.TrimSpace(vals.Get("cost_mode"))) {
-	case "per_call", "per_token", "ratio":
-		f.CostMode = strings.ToLower(strings.TrimSpace(vals.Get("cost_mode")))
-	}
-	if s := strings.TrimSpace(vals.Get("min_margin_pct")); s != "" {
-		if v, e := strconv.ParseFloat(s, 64); e == nil {
-			f.MinMarginPct = &v
-		}
-	}
-	if s := strings.TrimSpace(vals.Get("max_margin_pct")); s != "" {
-		if v, e := strconv.ParseFloat(s, 64); e == nil {
-			f.MaxMarginPct = &v
-		}
-	}
-	if s := strings.TrimSpace(vals.Get("min_input_tokens")); s != "" {
-		if v, e := strconv.Atoi(s); e == nil && v >= 0 {
-			f.MinInputTokens = &v
-		}
-	}
-	if s := strings.TrimSpace(vals.Get("max_input_tokens")); s != "" {
-		if v, e := strconv.Atoi(s); e == nil && v >= 0 {
-			f.MaxInputTokens = &v
-		}
-	}
-	switch strings.ToLower(strings.TrimSpace(vals.Get("cache_status"))) {
-	case "hit", "miss":
-		f.CacheStatus = strings.ToLower(strings.TrimSpace(vals.Get("cache_status")))
-	}
-	switch strings.ToLower(strings.TrimSpace(vals.Get("retry_status"))) {
-	case "single", "retried":
-		f.RetryStatus = strings.ToLower(strings.TrimSpace(vals.Get("retry_status")))
-	}
-	switch strings.ToLower(strings.TrimSpace(vals.Get("stream_status"))) {
-	case "eof", "client_gone", "error", "block":
-		f.StreamStatus = strings.ToLower(strings.TrimSpace(vals.Get("stream_status")))
-	}
-	switch strings.ToLower(strings.TrimSpace(vals.Get("billing_path"))) {
-	case "usage", "local", "estimated":
-		f.BillingPath = strings.ToLower(strings.TrimSpace(vals.Get("billing_path")))
-	}
-	return f
+	return parseLogExtraFiltersFromGetter(vals.Get)
 }
 
 // ApplyLogExtraFilters 将可组合的多维度筛选条件叠加到 GORM 查询上。
@@ -316,7 +282,6 @@ func loadNormalizedSourceProfiles() (map[string]SourceCostProfile, func(raw stri
 }
 
 // buildPerCallMatchSQL 构建「命中按次单价规则」的极简 SQL 表达式（仅包含实际配置了 per_call 规则的少数渠道）。
-// 业务上「按量 (per_token)」直接取 NOT(perCallSQL)，SQL 体积缩小 90%+，执行速度显著提升。
 func buildPerCallMatchSQL(prefix string) (string, []any, bool) {
 	meta, err := getLogCostMetaSnapshot()
 	if err != nil {
@@ -402,6 +367,27 @@ func applyLogCostModeFilter(tx *gorm.DB, mode string, prefix string) *gorm.DB {
 	return tx.Where("NOT "+sqlExpr, args...)
 }
 
+// buildEffectiveGroupRatioSQL 优先取日志行真实的 other.group_ratio（已包含 user_group_ratio 专属折扣），
+// 缺失时回退到全局分组倍率，确保利润率百分比与前端单行展示的 (+XX%) 100% 一致！
+func buildEffectiveGroupRatioSQL(prefix string, meta *logCostMetaSnapshot) (string, []any) {
+	otherCol := prefix + "other"
+	groupCol := prefix + logGroupCol
+	var args []any
+	fallbackParts := []string{"CASE"}
+	for g, r := range meta.groupRatioMap {
+		if r > 0 {
+			fallbackParts = append(fallbackParts, fmt.Sprintf("WHEN %s = ? THEN %.8f", groupCol, r))
+			args = append(args, g)
+		}
+	}
+	fallbackParts = append(fallbackParts, "ELSE 1.0 END")
+	fallbackExpr := "(" + strings.Join(fallbackParts, " ") + ")"
+
+	// 直接使用正则/子串提取数值，避免全表 jsonb 解析，安全且极快
+	extracted := fmt.Sprintf("NULLIF(SUBSTRING(%s FROM '\"group_ratio\":([0-9]+(?:\\.[0-9]+)?)'), '')::double precision", otherCol)
+	return fmt.Sprintf("COALESCE(NULLIF(%s, 0), %s)", extracted, fallbackExpr), args
+}
+
 func applyLogMarginPctFilter(tx *gorm.DB, minPct *float64, maxPct *float64, prefix string) *gorm.DB {
 	meta, err := getLogCostMetaSnapshot()
 	if err != nil {
@@ -450,30 +436,7 @@ func applyLogMarginPctFilter(tx *gorm.DB, minPct *float64, maxPct *float64, pref
 	promptCol := prefix + "prompt_tokens"
 	compCol := prefix + "completion_tokens"
 
-	var groupRatioArgs []any
-	groupCaseParts := []string{"CASE"}
-	for g, r := range meta.groupRatioMap {
-		if r > 0 {
-			groupCaseParts = append(groupCaseParts, fmt.Sprintf("WHEN %s = ? THEN %.8f", groupCol, r))
-			groupRatioArgs = append(groupRatioArgs, g)
-		}
-	}
-	groupCaseParts = append(groupCaseParts, "ELSE 1.0 END")
-	groupRatioExpr := "(" + strings.Join(groupCaseParts, " ") + ")"
-
-	matchMarginPct := func(costRatio, groupRatio float64) bool {
-		if groupRatio <= 0 {
-			groupRatio = 1.0
-		}
-		marginPct := (1.0 - costRatio/groupRatio) * 100.0
-		if minPct != nil && marginPct < *minPct {
-			return false
-		}
-		if maxPct != nil && marginPct > *maxPct {
-			return false
-		}
-		return true
-	}
+	effGroupRatioExpr, effGroupRatioArgs := buildEffectiveGroupRatioSQL(prefix, meta)
 
 	buildMarginCond := func(costExpr string, costArgs []any) (string, []any) {
 		var parts []string
@@ -492,47 +455,26 @@ func applyLogMarginPctFilter(tx *gorm.DB, minPct *float64, maxPct *float64, pref
 		return "(" + strings.Join(parts, " AND ") + ")", args
 	}
 
-	allGroups := make([]string, 0, len(meta.groupRatioMap))
-	for g := range meta.groupRatioMap {
-		allGroups = append(allGroups, g)
-	}
-	sort.Strings(allGroups)
-
+	// 纯倍率渠道按相同的 costRatio 合并，避免为上百个渠道重复生成相同表达式
+	chIDsByCostRatio := make(map[string][]int)
+	costRatioValues := make(map[string]float64)
 	var orClauses []string
 	var orArgs []any
-	var alwaysMatchChIDs []int
-	chIDsByGroupSet := make(map[string][]int)
-	groupSetValues := make(map[string][]string)
 
 	for chID := range meta.channelTypeMap {
 		prof, hasProf := resolveProfile(chID)
 		if !hasProf || len(prof.ModelCostRules) == 0 {
-			// 纯倍率渠道：在 Go 中预判匹配的分组集合，SQL 退化为极快的 IN 查询（零逐行算术开销）
-			var matched []string
-			for _, g := range allGroups {
-				gr := meta.groupRatioMap[g]
-				cr, hasCost := resolveCostRatio(chID, g)
-				if !hasCost {
-					cr = 0
-				}
-				if matchMarginPct(cr, gr) {
-					matched = append(matched, g)
-				}
+			cr, hasCost := resolveCostRatio(chID, "")
+			if !hasCost {
+				cr = 0
 			}
-			if len(matched) == 0 {
-				continue
-			}
-			if len(matched) == len(allGroups) {
-				alwaysMatchChIDs = append(alwaysMatchChIDs, chID)
-			} else {
-				key := strings.Join(matched, "\x00")
-				chIDsByGroupSet[key] = append(chIDsByGroupSet[key], chID)
-				groupSetValues[key] = matched
-			}
+			key := fmt.Sprintf("%.6f", cr)
+			chIDsByCostRatio[key] = append(chIDsByCostRatio[key], chID)
+			costRatioValues[key] = cr
 			continue
 		}
 
-		// 有模型级规则的少数渠道：构建精确 CASE 表达式
+		// 有模型级规则的少数渠道：精确构建 CASE costExpr
 		ordered := buildOrderedRulesForChannel(chID, prof)
 		var whenParts []string
 		var whenArgs []any
@@ -554,8 +496,8 @@ func applyLogMarginPctFilter(tx *gorm.DB, minPct *float64, maxPct *float64, pref
 				}
 			case "ratio":
 				if r.CostRatio >= 0 {
-					costExpr = fmt.Sprintf("(%s * %.8f / %s)", quotaCol, r.CostRatio, groupRatioExpr)
-					exprArgs = append(exprArgs, groupRatioArgs...)
+					costExpr = fmt.Sprintf("(%s * %.8f / %s)", quotaCol, r.CostRatio, effGroupRatioExpr)
+					exprArgs = append(exprArgs, effGroupRatioArgs...)
 				}
 			}
 			if costExpr == "" {
@@ -569,8 +511,8 @@ func applyLogMarginPctFilter(tx *gorm.DB, minPct *float64, maxPct *float64, pref
 		fallbackExpr := "0"
 		var fallbackArgs []any
 		if cr, ok := resolveCostRatio(chID, ""); ok && cr > 0 {
-			fallbackExpr = fmt.Sprintf("(%s * %.8f / %s)", quotaCol, cr, groupRatioExpr)
-			fallbackArgs = append(fallbackArgs, groupRatioArgs...)
+			fallbackExpr = fmt.Sprintf("(%s * %.8f / %s)", quotaCol, cr, effGroupRatioExpr)
+			fallbackArgs = append(fallbackArgs, effGroupRatioArgs...)
 		}
 
 		var fullCostExpr string
@@ -590,13 +532,39 @@ func applyLogMarginPctFilter(tx *gorm.DB, minPct *float64, maxPct *float64, pref
 		orArgs = append(orArgs, condArgs...)
 	}
 
-	if len(alwaysMatchChIDs) > 0 {
-		orClauses = append(orClauses, fmt.Sprintf("(%s IN (?) AND %s > 0)", chCol, quotaCol))
-		orArgs = append(orArgs, alwaysMatchChIDs)
-	}
-	for key, ids := range chIDsByGroupSet {
-		orClauses = append(orClauses, fmt.Sprintf("(%s IN (?) AND %s IN (?) AND %s > 0)", chCol, groupCol, quotaCol))
-		orArgs = append(orArgs, ids, groupSetValues[key])
+	// 纯倍率渠道按 costRatio 直接对比真实 effGroupRatio：margin >= minPct <=> costRatio <= effGroupRatio * (1 - minPct/100)
+	// 完全不依赖除法，极快且 100% 精确匹配用户专属折扣倍率！
+	for key, ids := range chIDsByCostRatio {
+		cr := costRatioValues[key]
+		var parts []string
+		var args []any
+		if minPct != nil {
+			factor := 1.0 - (*minPct)/100.0
+			if factor <= 0 {
+				if cr > 0 {
+					continue
+				}
+				parts = append(parts, fmt.Sprintf("%s > 0", quotaCol))
+			} else {
+				parts = append(parts, fmt.Sprintf("(%s > 0 AND %.8f <= (%s) * %.8f)", quotaCol, cr, effGroupRatioExpr, factor))
+				args = append(args, effGroupRatioArgs...)
+			}
+		}
+		if maxPct != nil {
+			factor := 1.0 - (*maxPct)/100.0
+			if factor <= 0 {
+				parts = append(parts, fmt.Sprintf("(%s = 0 AND %.8f > 0)", quotaCol, cr))
+			} else {
+				parts = append(parts, fmt.Sprintf("((%s > 0 AND %.8f >= (%s) * %.8f) OR (%s = 0 AND %.8f > 0))", quotaCol, cr, effGroupRatioExpr, factor, quotaCol, cr))
+				args = append(args, effGroupRatioArgs...)
+			}
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		orClauses = append(orClauses, fmt.Sprintf("(%s IN (?) AND %s)", chCol, strings.Join(parts, " AND ")))
+		orArgs = append(orArgs, ids)
+		orArgs = append(orArgs, args...)
 	}
 
 	if len(orClauses) == 0 {
