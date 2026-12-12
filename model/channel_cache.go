@@ -1017,7 +1017,18 @@ func BuildEffectiveRetryExcludedChannelIds(
 		}
 	}
 	for id, cnt := range triedCounts {
-		if cnt > 0 {
+		maxAttempts := 1
+		if common.MemoryCacheEnabled && IsGeminiPooledGroup(group) {
+			channelSyncLock.RLock()
+			if ch, ok := channelsIDM[id]; ok && ch != nil {
+				if rule := ResolveChannelModelCostRule(ch, group, modelName); rule != nil && rule.Mode == "per_call" {
+					// 按次低价渠道遇到偶发非硬错误时，允许二次重试（最多尝试 2 次），避免大请求过早掉入高价按量渠道
+					maxAttempts = 2
+				}
+			}
+			channelSyncLock.RUnlock()
+		}
+		if cnt >= maxAttempts {
 			res[id] = true
 		}
 	}
