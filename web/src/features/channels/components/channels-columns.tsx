@@ -582,6 +582,13 @@ export function NameCell({
 
   const siteURL = channel.base_url?.trim()
   const canOpenSite = Boolean(siteURL && /^https?:\/\//i.test(siteURL))
+  const hasSiteBalance = channel.balance_updated_time > 0
+  const isNoBalance =
+    (hasSiteBalance && (channel.balance || 0) <= 0) ||
+    (channel.status === 3 &&
+      /余额不足|insufficient.*balance|insufficient.*quota|credit balance is too low|额度不足/i.test(
+        `${channel.other_info || ''} ${channel.remark || ''}`
+      ))
 
   return (
     <div className='flex min-w-0 items-center gap-1'>
@@ -593,11 +600,19 @@ export function NameCell({
           setEditing(true)
           requestAnimationFrame(() => inputRef.current?.focus())
         }}
-        title={`${t('Edit')} ${t('Name')}`}
+        title={
+          isNoBalance
+            ? `上游无余额（${t('Edit')} ${t('Name')}）`
+            : `${t('Edit')} ${t('Name')}`
+        }
       >
         <TruncatedText
           text={value}
-          className='font-medium'
+          className={
+            isNoBalance
+              ? 'font-semibold text-red-600 dark:text-red-400'
+              : 'font-medium'
+          }
           maxWidth='max-w-full'
         />
       </button>
