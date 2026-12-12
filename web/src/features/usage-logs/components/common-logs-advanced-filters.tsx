@@ -163,123 +163,209 @@ export function CommonLogsAdvancedFilters({
 
   return (
     <div className='w-full'>
-      {/* 快捷分色药丸栏（管理员专属） */}
-      <div className='flex flex-wrap items-center gap-1.5'>
-        <button
-          type='button'
-          onClick={() => setOpen((v) => !v)}
-          className={cn(
-            'inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-all',
-            activeCount > 0
-              ? 'border-indigo-300 bg-indigo-50 text-indigo-700 shadow-xs dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
-              : 'border-border bg-background text-foreground hover:bg-muted/70'
-          )}
-        >
-          <SlidersHorizontal className='h-3.5 w-3.5' />
-          <span>高级筛选</span>
+      {/* 快捷分色药丸栏（充分利用整行宽度，管理员专属） */}
+      <div className='bg-muted/25 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5'>
+        <div className='flex flex-wrap items-center gap-1.5'>
+          {/* 成本模式 */}
+          <PillButton
+            active={filters.costMode === 'per_call'}
+            activeClass='border-violet-400 bg-violet-600 text-white shadow-xs dark:border-violet-500'
+            idleClass='border-violet-200/80 bg-violet-50/70 text-violet-700 hover:bg-violet-100/80 dark:border-violet-900 dark:bg-violet-950/30 dark:text-violet-300'
+            onClick={() =>
+              onPatchAndApply({
+                costMode: filters.costMode === 'per_call' ? undefined : 'per_call',
+              })
+            }
+          >
+            按次
+          </PillButton>
+          <PillButton
+            active={filters.costMode === 'per_token'}
+            activeClass='border-sky-400 bg-sky-600 text-white shadow-xs dark:border-sky-500'
+            idleClass='border-sky-200/80 bg-sky-50/70 text-sky-700 hover:bg-sky-100/80 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-300'
+            onClick={() =>
+              onPatchAndApply({
+                costMode: filters.costMode === 'per_token' ? undefined : 'per_token',
+              })
+            }
+          >
+            按量
+          </PillButton>
+          <PillButton
+            active={filters.costMode === 'ratio'}
+            activeClass='border-indigo-400 bg-indigo-600 text-white shadow-xs dark:border-indigo-500'
+            idleClass='border-indigo-200/80 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100/80 dark:border-indigo-900 dark:bg-indigo-950/30 dark:text-indigo-300'
+            onClick={() =>
+              onPatchAndApply({
+                costMode: filters.costMode === 'ratio' ? undefined : 'ratio',
+              })
+            }
+          >
+            倍率
+          </PillButton>
+
+          <span className='bg-border mx-0.5 h-3.5 w-px' />
+
+          {/* 利润率档位 */}
+          <PillButton
+            active={isMarginPreset(undefined, '0')}
+            activeClass='border-rose-400 bg-rose-600 text-white shadow-xs'
+            idleClass='border-rose-200/80 bg-rose-50/70 text-rose-700 hover:bg-rose-100/80 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300'
+            onClick={() => toggleMarginPreset(undefined, '0')}
+          >
+            亏损 ≤0%
+          </PillButton>
+          <PillButton
+            active={isMarginPreset('0', '20')}
+            activeClass='border-amber-400 bg-amber-500 text-white shadow-xs'
+            idleClass='border-amber-200/80 bg-amber-50/70 text-amber-700 hover:bg-amber-100/80 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300'
+            onClick={() => toggleMarginPreset('0', '20')}
+          >
+            0~20% 低毛利
+          </PillButton>
+          <PillButton
+            active={isMarginPreset('20', '50')}
+            activeClass='border-teal-400 bg-teal-600 text-white shadow-xs'
+            idleClass='border-teal-200/80 bg-teal-50/70 text-teal-700 hover:bg-teal-100/80 dark:border-teal-900 dark:bg-teal-950/30 dark:text-teal-300'
+            onClick={() => toggleMarginPreset('20', '50')}
+          >
+            20~50% 正常
+          </PillButton>
+          <PillButton
+            active={isMarginPreset('50', undefined)}
+            activeClass='border-emerald-400 bg-emerald-600 text-white shadow-xs'
+            idleClass='border-emerald-200/80 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/80 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300'
+            onClick={() => toggleMarginPreset('50', undefined)}
+          >
+            ≥50% 高毛利
+          </PillButton>
+
+          <span className='bg-border mx-0.5 h-3.5 w-px' />
+
+          {/* 输入规模 */}
+          <PillButton
+            active={isTokenPreset(undefined, '15000')}
+            activeClass='border-cyan-400 bg-cyan-600 text-white shadow-xs'
+            idleClass='border-cyan-200/80 bg-cyan-50/70 text-cyan-700 hover:bg-cyan-100/80 dark:border-cyan-900 dark:bg-cyan-950/30 dark:text-cyan-300'
+            onClick={() => toggleTokenPreset(undefined, '15000')}
+          >
+            ≤15K 小请求
+          </PillButton>
+          <PillButton
+            active={isTokenPreset('50000', undefined)}
+            activeClass='border-blue-400 bg-blue-600 text-white shadow-xs'
+            idleClass='border-blue-200/80 bg-blue-50/70 text-blue-700 hover:bg-blue-100/80 dark:border-blue-900 dark:bg-blue-950/30 dark:text-blue-300'
+            onClick={() => toggleTokenPreset('50000', undefined)}
+          >
+            ≥50K 大请求
+          </PillButton>
+
+          <span className='bg-border mx-0.5 h-3.5 w-px' />
+
+          {/* 诊断状态 */}
+          <PillButton
+            active={filters.retryStatus === 'retried'}
+            activeClass='border-orange-400 bg-orange-500 text-white shadow-xs'
+            idleClass='border-orange-200/80 bg-orange-50/70 text-orange-700 hover:bg-orange-100/80 dark:border-orange-900 dark:bg-orange-950/30 dark:text-orange-300'
+            onClick={() =>
+              onPatchAndApply({
+                retryStatus:
+                  filters.retryStatus === 'retried' ? undefined : 'retried',
+              })
+            }
+          >
+            发生重试
+          </PillButton>
+          <PillButton
+            active={filters.cacheStatus === 'hit'}
+            activeClass='border-emerald-500 bg-emerald-600 text-white shadow-xs'
+            idleClass='border-emerald-200/80 bg-emerald-50/60 text-emerald-700 hover:bg-emerald-100/80 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300'
+            onClick={() =>
+              onPatchAndApply({
+                cacheStatus: filters.cacheStatus === 'hit' ? undefined : 'hit',
+              })
+            }
+          >
+            有缓存
+          </PillButton>
+          <PillButton
+            active={filters.streamStatus === 'client_gone'}
+            activeClass='border-slate-500 bg-slate-600 text-white shadow-xs'
+            idleClass='border-slate-200 bg-slate-50/80 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-300'
+            onClick={() =>
+              onPatchAndApply({
+                streamStatus:
+                  filters.streamStatus === 'client_gone'
+                    ? undefined
+                    : 'client_gone',
+              })
+            }
+          >
+            客户端断开
+          </PillButton>
+          <PillButton
+            active={filters.streamStatus === 'block'}
+            activeClass='border-pink-500 bg-pink-600 text-white shadow-xs'
+            idleClass='border-pink-200/80 bg-pink-50/70 text-pink-700 hover:bg-pink-100/80 dark:border-pink-900 dark:bg-pink-950/30 dark:text-pink-300'
+            onClick={() =>
+              onPatchAndApply({
+                streamStatus:
+                  filters.streamStatus === 'block' ? undefined : 'block',
+              })
+            }
+          >
+            内容拦截
+          </PillButton>
+          <PillButton
+            active={filters.billingPath === 'local'}
+            activeClass='border-yellow-500 bg-yellow-500 text-white shadow-xs'
+            idleClass='border-yellow-200/80 bg-yellow-50/70 text-yellow-800 hover:bg-yellow-100/80 dark:border-yellow-900 dark:bg-yellow-950/30 dark:text-yellow-300'
+            onClick={() =>
+              onPatchAndApply({
+                billingPath:
+                  filters.billingPath === 'local' ? undefined : 'local',
+              })
+            }
+          >
+            local 计费
+          </PillButton>
+        </div>
+
+        <div className='flex shrink-0 items-center gap-1.5'>
           {activeCount > 0 && (
-            <span className='inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-indigo-600 px-1 text-[10px] font-semibold text-white'>
-              {activeCount}
-            </span>
+            <button
+              type='button'
+              onClick={handleClearAdvanced}
+              className='text-muted-foreground hover:text-destructive inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs transition-colors'
+            >
+              <X className='h-3 w-3' />
+              <span>清空 ({activeCount})</span>
+            </button>
           )}
-          {open ? (
-            <ChevronUp className='h-3.5 w-3.5 opacity-70' />
-          ) : (
-            <ChevronDown className='h-3.5 w-3.5 opacity-70' />
-          )}
-        </button>
-
-        <span className='bg-border mx-0.5 h-4 w-px' />
-
-        {/* 成本模式 */}
-        <PillButton
-          active={filters.costMode === 'per_call'}
-          activeClass='border-violet-400 bg-violet-600 text-white shadow-xs dark:border-violet-500'
-          idleClass='border-violet-200/80 bg-violet-50/50 text-violet-700 hover:bg-violet-100/70 dark:border-violet-900 dark:bg-violet-950/30 dark:text-violet-300'
-          onClick={() =>
-            onPatchAndApply({
-              costMode: filters.costMode === 'per_call' ? undefined : 'per_call',
-            })
-          }
-        >
-          按次
-        </PillButton>
-        <PillButton
-          active={filters.costMode === 'per_token'}
-          activeClass='border-sky-400 bg-sky-600 text-white shadow-xs dark:border-sky-500'
-          idleClass='border-sky-200/80 bg-sky-50/50 text-sky-700 hover:bg-sky-100/70 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-300'
-          onClick={() =>
-            onPatchAndApply({
-              costMode: filters.costMode === 'per_token' ? undefined : 'per_token',
-            })
-          }
-        >
-          按量
-        </PillButton>
-
-        {/* 利润率档位 */}
-        <PillButton
-          active={isMarginPreset(undefined, '0')}
-          activeClass='border-rose-400 bg-rose-600 text-white shadow-xs'
-          idleClass='border-rose-200/80 bg-rose-50/50 text-rose-700 hover:bg-rose-100/70 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300'
-          onClick={() => toggleMarginPreset(undefined, '0')}
-        >
-          亏损 ≤0%
-        </PillButton>
-        <PillButton
-          active={isMarginPreset('0', '20')}
-          activeClass='border-amber-400 bg-amber-500 text-white shadow-xs'
-          idleClass='border-amber-200/80 bg-amber-50/60 text-amber-700 hover:bg-amber-100/70 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300'
-          onClick={() => toggleMarginPreset('0', '20')}
-        >
-          0~20% 低毛利
-        </PillButton>
-        <PillButton
-          active={isMarginPreset('50', undefined)}
-          activeClass='border-emerald-400 bg-emerald-600 text-white shadow-xs'
-          idleClass='border-emerald-200/80 bg-emerald-50/50 text-emerald-700 hover:bg-emerald-100/70 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-300'
-          onClick={() => toggleMarginPreset('50', undefined)}
-        >
-          ≥50% 高毛利
-        </PillButton>
-
-        {/* 重试 & 缓存 */}
-        <PillButton
-          active={filters.retryStatus === 'retried'}
-          activeClass='border-orange-400 bg-orange-500 text-white shadow-xs'
-          idleClass='border-orange-200/80 bg-orange-50/50 text-orange-700 hover:bg-orange-100/70 dark:border-orange-900 dark:bg-orange-950/30 dark:text-orange-300'
-          onClick={() =>
-            onPatchAndApply({
-              retryStatus:
-                filters.retryStatus === 'retried' ? undefined : 'retried',
-            })
-          }
-        >
-          发生重试
-        </PillButton>
-        <PillButton
-          active={filters.cacheStatus === 'hit'}
-          activeClass='border-teal-400 bg-teal-600 text-white shadow-xs'
-          idleClass='border-teal-200/80 bg-teal-50/50 text-teal-700 hover:bg-teal-100/70 dark:border-teal-900 dark:bg-teal-950/30 dark:text-teal-300'
-          onClick={() =>
-            onPatchAndApply({
-              cacheStatus: filters.cacheStatus === 'hit' ? undefined : 'hit',
-            })
-          }
-        >
-          有缓存命中
-        </PillButton>
-
-        {activeCount > 0 && (
           <button
             type='button'
-            onClick={handleClearAdvanced}
-            className='text-muted-foreground hover:text-destructive inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs transition-colors'
+            onClick={() => setOpen((v) => !v)}
+            className={cn(
+              'inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-all',
+              activeCount > 0
+                ? 'border-indigo-300 bg-indigo-50 text-indigo-700 shadow-xs dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                : 'border-border bg-background text-foreground hover:bg-muted/70'
+            )}
           >
-            <X className='h-3 w-3' />
-            <span>清空 ({activeCount})</span>
+            <SlidersHorizontal className='h-3.5 w-3.5' />
+            <span>自定义区间</span>
+            {activeCount > 0 && (
+              <span className='inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-indigo-600 px-1 text-[10px] font-semibold text-white'>
+                {activeCount}
+              </span>
+            )}
+            {open ? (
+              <ChevronUp className='h-3.5 w-3.5 opacity-70' />
+            ) : (
+              <ChevronDown className='h-3.5 w-3.5 opacity-70' />
+            )}
           </button>
-        )}
+        </div>
       </div>
 
       {/* 展开态：分色卡片式高级筛选面板 */}
