@@ -43,23 +43,9 @@ func zeroBillingUsageCompletion(usage *dto.Usage) {
 	if usage == nil {
 		return
 	}
-	usage.CompletionTokens = 0
-	usage.TotalTokens = usage.PromptTokens
-	if usage.BillingUsage != nil {
-		if usage.BillingUsage.OpenAIUsage != nil {
-			usage.BillingUsage.OpenAIUsage.CompletionTokens = 0
-			usage.BillingUsage.OpenAIUsage.OutputTokens = 0
-			usage.BillingUsage.OpenAIUsage.TotalTokens = usage.BillingUsage.OpenAIUsage.PromptTokens
-		}
-		if usage.BillingUsage.ClaudeUsage != nil {
-			usage.BillingUsage.ClaudeUsage.OutputTokens = 0
-		}
-		if usage.BillingUsage.GeminiUsageMetadata != nil {
-			usage.BillingUsage.GeminiUsageMetadata.CandidatesTokenCount = 0
-			usage.BillingUsage.GeminiUsageMetadata.ThoughtsTokenCount = 0
-			usage.BillingUsage.GeminiUsageMetadata.TotalTokenCount = usage.BillingUsage.GeminiUsageMetadata.PromptTokenCount + usage.BillingUsage.GeminiUsageMetadata.ToolUsePromptTokenCount
-		}
-	} else {
+	// 上游若已真实思考/生成（例如 finishReason=OTHER/SAFETY 耗时数十秒并返回了 candidatesTokenCount/thoughtsTokenCount），
+	// 必须保留真实输出 Token 计费与日志展示，禁止清零导致账单不符及平台漏收亏损。
+	if usage.BillingUsage == nil {
 		attachEstimatedGeminiBillingUsage(usage)
 	}
 }
