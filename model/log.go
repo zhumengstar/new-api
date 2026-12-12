@@ -491,6 +491,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		Other:             otherStr,
 	}
 	populateLogPrecomputedFields(log)
+	ClearChannelBalanceExhausted(log.ChannelId)
 	err := createLog(log)
 	if err != nil {
 		logger.LogError(c, "failed to record log: "+err.Error())

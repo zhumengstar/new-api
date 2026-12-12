@@ -285,7 +285,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			if channel != nil {
 				processChannelAttemptError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), channelErr, false, relayInfo)
 				relayInfo.LastError = channelErr
-				if types.IsChannelError(channelErr) || service.IsFastCircuitError(channelErr) || isChannelBalanceExhaustedError(channelErr) {
+				if isChannelBalanceExhaustedError(channelErr) {
+					model.RecordChannelBalanceExhausted(channel.Id, channelErr.Error())
+					retryParam.MarkChannelHardExcluded(channel.Id)
+				} else if types.IsChannelError(channelErr) || service.IsFastCircuitError(channelErr) {
 					retryParam.MarkChannelHardExcluded(channel.Id)
 				}
 				if shouldRetry(c, channelErr, common.RetryTimes-retryParam.GetRetry()) {
@@ -362,7 +365,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		isUnsupported, _ := isChannelModelUnsupportedError(newAPIError)
-		if isUnsupported || service.IsFastCircuitError(newAPIError) || isChannelBalanceExhaustedError(newAPIError) || types.IsChannelError(newAPIError) {
+		if isChannelBalanceExhaustedError(newAPIError) {
+			model.RecordChannelBalanceExhausted(channel.Id, newAPIError.Error())
+			retryParam.MarkChannelHardExcluded(channel.Id)
+		} else if isUnsupported || service.IsFastCircuitError(newAPIError) || types.IsChannelError(newAPIError) {
 			retryParam.MarkChannelHardExcluded(channel.Id)
 		}
 		if isUnsupported && relayInfo.LastError != nil {

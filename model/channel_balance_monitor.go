@@ -15,15 +15,50 @@ var (
 	channelNoBalanceCachedAt time.Time
 	channelNoBalanceMap      = make(map[int]string)
 	channelNoBalanceFetching bool
+	// liveNoBalanceMap 内存实时记录上游无余额事件，即使「报错日志」DB 开关关闭也能立即爆红
+	liveNoBalanceMap = make(map[int]string)
 )
 
-// GetChannelNoBalanceMap 基于近 24 小时日志动态评估上游无余额的渠道（15s 缓存实时刷新）。
-// 仅当某渠道在近 24 小时出现明确余额/额度不足报错，且其后没有任何成功消费记录时，才会返回 true。
+// RecordChannelBalanceExhausted 在请求命中上游余额不足时立即标记该渠道为无余额状态（不依赖报错日志入库开关）。
+func RecordChannelBalanceExhausted(channelId int, reason string) {
+	if channelId <= 0 {
+		return
+	}
+	if len(reason) > 160 {
+		reason = reason[:160]
+	}
+	if reason == "" {
+		reason = "上游余额不足"
+	}
+	channelNoBalanceMu.Lock()
+	liveNoBalanceMap[channelId] = reason
+	channelNoBalanceMap[channelId] = reason
+	channelNoBalanceMu.Unlock()
+}
+
+// ClearChannelBalanceExhausted 当某渠道有新的成功消费时，立即清除其无余额红标（充值后自动恢复）。
+func ClearChannelBalanceExhausted(channelId int) {
+	if channelId <= 0 {
+		return
+	}
+	channelNoBalanceMu.Lock()
+	delete(liveNoBalanceMap, channelId)
+	delete(channelNoBalanceMap, channelId)
+	channelNoBalanceMu.Unlock()
+}
+
+// GetChannelNoBalanceMap 合并内存实时无余额标记与近 24 小时日志动态评估（15s 缓存实时刷新）。
 func GetChannelNoBalanceMap() map[int]string {
 	now := time.Now()
 	channelNoBalanceMu.RLock()
 	fresh := !channelNoBalanceCachedAt.IsZero() && now.Sub(channelNoBalanceCachedAt) < channelNoBalanceCacheTTL
-	cur := channelNoBalanceMap
+	cur := make(map[int]string, len(channelNoBalanceMap)+len(liveNoBalanceMap))
+	for k, v := range channelNoBalanceMap {
+		cur[k] = v
+	}
+	for k, v := range liveNoBalanceMap {
+		cur[k] = v
+	}
 	channelNoBalanceMu.RUnlock()
 	if fresh {
 		return cur
@@ -31,14 +66,26 @@ func GetChannelNoBalanceMap() map[int]string {
 
 	channelNoBalanceMu.Lock()
 	if !channelNoBalanceCachedAt.IsZero() && now.Sub(channelNoBalanceCachedAt) < channelNoBalanceCacheTTL {
-		cur = channelNoBalanceMap
+		out := make(map[int]string, len(channelNoBalanceMap)+len(liveNoBalanceMap))
+		for k, v := range channelNoBalanceMap {
+			out[k] = v
+		}
+		for k, v := range liveNoBalanceMap {
+			out[k] = v
+		}
 		channelNoBalanceMu.Unlock()
-		return cur
+		return out
 	}
 	if channelNoBalanceFetching {
-		cur = channelNoBalanceMap
+		out := make(map[int]string, len(channelNoBalanceMap)+len(liveNoBalanceMap))
+		for k, v := range channelNoBalanceMap {
+			out[k] = v
+		}
+		for k, v := range liveNoBalanceMap {
+			out[k] = v
+		}
 		channelNoBalanceMu.Unlock()
-		return cur
+		return out
 	}
 	channelNoBalanceFetching = true
 	channelNoBalanceMu.Unlock()
@@ -46,11 +93,18 @@ func GetChannelNoBalanceMap() map[int]string {
 	next := queryChannelNoBalanceFromLogs()
 
 	channelNoBalanceMu.Lock()
+	for k, v := range liveNoBalanceMap {
+		next[k] = v
+	}
 	channelNoBalanceMap = next
 	channelNoBalanceCachedAt = time.Now()
 	channelNoBalanceFetching = false
+	out := make(map[int]string, len(next))
+	for k, v := range next {
+		out[k] = v
+	}
 	channelNoBalanceMu.Unlock()
-	return next
+	return out
 }
 
 func queryChannelNoBalanceFromLogs() map[int]string {
