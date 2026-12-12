@@ -2090,7 +2090,7 @@ export function UsersMutateDrawer({
                               ...perCallModels.map((p) => p.model),
                             ])
                           ).map((m) => ({ label: m, value: m }))}
-                          value={draftThresholdModels}
+                          selected={draftThresholdModels}
                           onChange={setDraftThresholdModels}
                           placeholder={t('选择模型（如 gemini-4-neon）')}
                           className='min-h-8 text-xs bg-background'
