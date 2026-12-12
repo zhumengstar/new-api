@@ -168,9 +168,9 @@ func ApplyLogExtraFilters(tx *gorm.DB, f LogExtraFilters, prefix string, current
 	}
 
 	if f.RetryStatus == "retried" {
-		tx = tx.Where(fmt.Sprintf("(%sis_retried = TRUE OR (%sis_retried IS NULL AND %s LIKE '%%\"use_channel\":[%%,%%'))", prefix, prefix, otherCol))
+		tx = tx.Where(fmt.Sprintf("(%sis_retried = TRUE OR (%sis_retried IS NULL AND %s LIKE '%%\"use_channel\":[\"%%\",\"%%'))", prefix, prefix, otherCol))
 	} else if f.RetryStatus == "single" {
-		tx = tx.Where(fmt.Sprintf("(%sis_retried = FALSE OR (%sis_retried IS NULL AND (%s IS NULL OR %s NOT LIKE '%%\"use_channel\":[%%,%%')))", prefix, prefix, otherCol, otherCol))
+		tx = tx.Where(fmt.Sprintf("(%sis_retried = FALSE OR (%sis_retried IS NULL AND (%s IS NULL OR %s NOT LIKE '%%\"use_channel\":[\"%%\",\"%%')))", prefix, prefix, otherCol, otherCol))
 	}
 
 	switch f.StreamStatus {
