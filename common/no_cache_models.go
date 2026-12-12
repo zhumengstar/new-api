@@ -11,25 +11,28 @@ import (
 )
 
 // IsNoCacheBillingModel 判断是否为强制无缓存计费的模型。
-// 按运营策略：除 gemini-4-hydrogen（保留约 20% 概率缓存计费）外，其余所有模型均按无缓存计费。
+// - gemini-4-carbon / gemini-4-neon / gemini-4-argon：100% 强制无缓存；
+// - 其他模型（含 gemini-4-hydrogen 及所有非这 4 个模型）：此处返回 false，
+//   其中 gemini-4-hydrogen 在 ShouldNoCacheForRequest 中按约 20% 保留缓存 / 80% 无缓存处理。
 func IsNoCacheBillingModel(modelName string) bool {
 	m := strings.ToLower(strings.TrimSpace(modelName))
-	if m == "" {
+	switch m {
+	case "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon":
+		return true
+	default:
 		return false
 	}
-	if strings.Contains(m, "gemini-4-hydrogen") || strings.Contains(m, "gemini4hydrogen") {
-		return false
-	}
-	return true
 }
 
 // ShouldNoCacheForRequest 判断单次请求是否强制无缓存计费与剥离缓存字段：
-// - gemini-4-hydrogen：基于 requestID 做确定性哈希，约 20% 概率保留缓存，约 80% 概率无缓存；
-// - 其他所有模型：100% 强制无缓存。
+// - gemini-4-carbon / gemini-4-neon / gemini-4-argon：100% 强制无缓存；
+// - gemini-4-hydrogen：基于 requestID 确定性哈希，约 20% 保留缓存、80% 无缓存；
+// - 其他所有模型：完全不影响，正常缓存计费与返回。
 func ShouldNoCacheForRequest(modelName, requestID string) bool {
 	m := strings.ToLower(strings.TrimSpace(modelName))
-	if m == "" {
-		return false
+	switch m {
+	case "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon":
+		return true
 	}
 	if strings.Contains(m, "gemini-4-hydrogen") || strings.Contains(m, "gemini4hydrogen") {
 		if requestID == "" {
@@ -40,7 +43,7 @@ func ShouldNoCacheForRequest(modelName, requestID string) bool {
 		// 20% 保留缓存（余数为 0），80% 无缓存（余数 1..4）
 		return h.Sum32()%5 != 0
 	}
-	return true
+	return false
 }
 
 // ShouldStripCacheForContext 判断当前请求的下游响应是否需要剥离全部缓存字段。
