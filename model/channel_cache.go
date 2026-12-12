@@ -514,6 +514,15 @@ func IsChannelTemporarilyDemoted(channelId int) bool {
 	return true
 }
 
+// IsGeminiPooledGroup 判断是否归入 Gemini组 统一调度池（仅复用 Gemini组 渠道与最低成本路由，不改变用户实际计费与前端展示分组）
+func IsGeminiPooledGroup(group string) bool {
+	switch strings.TrimSpace(group) {
+	case "Gemini组", "Gemini4按量组", "GeminiAs组", "Gemini4按次组", "gemini专用组", "gemini对接专供组", "geminicli按次2", "GeminiUltra", "gemini反重力按次":
+		return true
+	}
+	return false
+}
+
 func ResolveUserPerCallMinInputTokens(userId int, modelName string) (int, bool) {
 	if userId <= 0 {
 		return 0, false
@@ -619,8 +628,8 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		return out
 	}
 
-	// Gemini组 启用实时最低美元成本路由器：把按次、按量与按倍率渠道统一折算为单笔预估成本，选成本最低者（失败重试时自动顺延次低成本）
-	if group == "Gemini组" {
+	// Gemini组 及所有其他 Gemini 分组统一启用实时最低美元成本路由器：把按次、按量与按倍率渠道统一折算为单笔预估成本，选成本最低者（失败重试时自动顺延次低成本）
+	if IsGeminiPooledGroup(group) {
 		avgOut := GetUserOrModelAvgOutputTokens(userId, modelName)
 		type costCandidate struct {
 			chId int
@@ -745,6 +754,7 @@ func HasMatchingPerCallChannelForInput(group string, modelName string, userId in
 	defer channelSyncLock.RUnlock()
 
 	var pool []int
+	routingGroup := group
 	isRestricted := userId > 0 && group2userRestricted != nil && group2userRestricted[group] != nil && group2userRestricted[group][userId]
 	if isRestricted {
 		if group2userModel2channels != nil && group2userModel2channels[group] != nil && group2userModel2channels[group][userId] != nil {
@@ -755,11 +765,16 @@ func HasMatchingPerCallChannelForInput(group string, modelName string, userId in
 				}
 			}
 		}
-	} else if group2model2channels != nil && group2model2channels[group] != nil {
-		pool = group2model2channels[group][modelName]
-		if len(pool) == 0 {
-			if norm := ratio_setting.RoutingMatchModelName(modelName); norm != "" && norm != modelName {
-				pool = group2model2channels[group][norm]
+	} else {
+		if IsGeminiPooledGroup(group) {
+			routingGroup = "Gemini组"
+		}
+		if group2model2channels != nil && group2model2channels[routingGroup] != nil {
+			pool = group2model2channels[routingGroup][modelName]
+			if len(pool) == 0 {
+				if norm := ratio_setting.RoutingMatchModelName(modelName); norm != "" && norm != modelName {
+					pool = group2model2channels[routingGroup][norm]
+				}
 			}
 		}
 	}
@@ -819,6 +834,7 @@ func GetRandomSatisfiedChannelForUserExcluding(
 	defer channelSyncLock.RUnlock()
 
 	var candidatePool []int
+	routingGroup := group
 	isRestricted := userId > 0 && group2userRestricted != nil && group2userRestricted[group] != nil && group2userRestricted[group][userId]
 
 	if isRestricted {
@@ -836,7 +852,21 @@ func GetRandomSatisfiedChannelForUserExcluding(
 			return nil, nil
 		}
 	} else {
-		if group2model2channels != nil && group2model2channels[group] != nil {
+		if IsGeminiPooledGroup(group) {
+			routingGroup = "Gemini组"
+		}
+		if group2model2channels != nil && group2model2channels[routingGroup] != nil {
+			candidatePool = group2model2channels[routingGroup][model]
+			if len(candidatePool) == 0 {
+				normalizedModel := ratio_setting.RoutingMatchModelName(model)
+				if normalizedModel != "" && normalizedModel != model {
+					candidatePool = group2model2channels[routingGroup][normalizedModel]
+				}
+			}
+		}
+		if len(candidatePool) == 0 && routingGroup != group && group2model2channels != nil && group2model2channels[group] != nil {
+			// 若 Gemini组 暂无该模型，平滑回退到原分组自身的渠道池
+			routingGroup = group
 			candidatePool = group2model2channels[group][model]
 			if len(candidatePool) == 0 {
 				normalizedModel := ratio_setting.RoutingMatchModelName(model)
@@ -853,7 +883,7 @@ func GetRandomSatisfiedChannelForUserExcluding(
 	// First, filter candidates by constraints
 	channels, _ := filterCandidateIDs(candidatePool, model, filters)
 	channels = filterChannelsByExcludedChannelIds(channels, excludedChannelIds)
-	channels = applyEstimatedInputTokensRouting(channels, group, model, filters)
+	channels = applyEstimatedInputTokensRouting(channels, routingGroup, model, filters)
 
 	if len(channels) == 0 {
 		return nil, nil

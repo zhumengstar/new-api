@@ -270,8 +270,8 @@ func Distribute() func(c *gin.Context) {
 							if targetGroupForRule == "auto" {
 								targetGroupForRule = "*"
 							}
-							if usingGroup == "Gemini组" {
-								// Gemini组 启用实时最低成本路由：每笔请求重新按实时成本比价，不被旧亲和锁定
+							if model.IsGeminiPooledGroup(usingGroup) {
+								// Gemini组 及其他 Gemini 分组统一启用实时最低成本路由：每笔请求重新按实时成本比价，不被旧亲和锁定
 								affinitySatisfied = false
 							} else if minTokens, strict, hasRule := model.ResolveChannelPerCallMinInputTokens(preferred, targetGroupForRule, modelRequest.Model); hasRule {
 								if userThresh, hasUserThresh := model.ResolveUserPerCallMinInputTokens(userId, modelRequest.Model); hasUserThresh {
