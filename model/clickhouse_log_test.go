@@ -101,6 +101,34 @@ func TestClickHouseLogOrder(t *testing.T) {
 	assert.Equal(t, "logs.created_at desc, logs.request_id desc", clickHouseLogOrder("logs."))
 }
 
+func TestBuildLogLikeConditionUsesStandardEscape(t *testing.T) {
+	originalLogDatabaseType := common.LogDatabaseType()
+	t.Cleanup(func() {
+		common.SetLogDatabaseType(originalLogDatabaseType)
+	})
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+
+	condition, pattern, err := buildLogLikeCondition("logs.model_name", "gpt_4%")
+
+	require.NoError(t, err)
+	assert.Equal(t, "logs.model_name LIKE ? ESCAPE '!'", condition)
+	assert.Equal(t, "gpt!_4%", pattern)
+}
+
+func TestBuildLogLikeConditionUsesClickHouseEscaping(t *testing.T) {
+	originalLogDatabaseType := common.LogDatabaseType()
+	t.Cleanup(func() {
+		common.SetLogDatabaseType(originalLogDatabaseType)
+	})
+	common.SetLogDatabaseType(common.DatabaseTypeClickHouse)
+
+	condition, pattern, err := buildLogLikeCondition("logs.model_name", `gpt_4\mini%`)
+
+	require.NoError(t, err)
+	assert.Equal(t, "logs.model_name LIKE ?", condition)
+	assert.Equal(t, `gpt\_4\\mini%`, pattern)
+}
+
 func TestEnsureLogRequestId(t *testing.T) {
 	empty := &Log{}
 	ensureLogRequestId(empty)
@@ -123,32 +151,4 @@ func TestAssignDisplayLogIds(t *testing.T) {
 	assert.Equal(t, []int{21, 22, 23}, []int{logs[0].Id, logs[1].Id, logs[2].Id})
 
 	assert.NotPanics(t, func() { assignDisplayLogIds(nil, 0) })
-}
-
-func TestCompactLogOtherForListOmitsLargeRequestBody(t *testing.T) {
-	largePrompt := strings.Repeat("x", maxListRequestBodyPreviewBytes+128)
-	other := map[string]interface{}{
-		"group_ratio": 0.66,
-		"request_body": map[string]interface{}{
-			"method": "POST",
-			"path":   "/v1/chat/completions",
-			"size":   len(largePrompt),
-			"body": map[string]interface{}{
-				"model":  "test-model",
-				"prompt": largePrompt,
-			},
-		},
-	}
-	log := &Log{Other: common.MapToJsonStr(other)}
-
-	compactLogOtherForList(log)
-
-	var compacted map[string]interface{}
-	require.NoError(t, common.UnmarshalJsonStr(log.Other, &compacted))
-	assert.Equal(t, 0.66, compacted["group_ratio"])
-	requestBody, ok := compacted["request_body"].(map[string]interface{})
-	require.True(t, ok)
-	assert.Equal(t, true, requestBody["body_omitted"])
-	assert.NotContains(t, requestBody, "body")
-	assert.NotEmpty(t, requestBody["body_preview"])
 }

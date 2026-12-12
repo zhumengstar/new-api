@@ -19,8 +19,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
@@ -43,10 +43,16 @@ const (
 	modelsDevHost               = "models.dev"
 	modelsDevPath               = "/api.json"
 	modelsDevInputCostRatioBase = 1000.0
-	customPricingPresetID       = -102
-	customPricingPresetName     = "自定义价格（price.muling.store）"
-	customPricingPresetBaseURL  = "https://price.muling.store"
-	customPricingPresetEndpoint = "/api/pricing"
+
+	openRouterPresetID       = -103
+	openRouterPresetName     = "OpenRouter 官方价格预设"
+	openRouterPresetBaseURL  = "https://openrouter.ai"
+	openRouterPresetEndpoint = "https://openrouter.ai/api/v1/models"
+
+	liteLLMPresetID       = -104
+	liteLLMPresetName     = "LiteLLM 官方价格预设"
+	liteLLMPresetBaseURL  = "https://raw.githubusercontent.com"
+	liteLLMPresetEndpoint = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 )
 
 func nearlyEqual(a, b float64) bool {
@@ -56,7 +62,7 @@ func nearlyEqual(a, b float64) bool {
 	return b-a < floatEpsilon
 }
 
-func valuesEqual(a, b interface{}) bool {
+func valuesEqual(a, b any) bool {
 	af, aok := a.(float64)
 	bf, bok := b.(float64)
 	if aok && bok {
@@ -141,6 +147,75 @@ func getLocalPricingSyncData() map[string]any {
 	data["audio_ratio"] = ratio_setting.GetAudioRatioCopy()
 	data["audio_completion_ratio"] = ratio_setting.GetAudioCompletionRatioCopy()
 	return data
+}
+
+// effectivePricingSyncData follows the billing engine's mode precedence. An
+// inactive expression and numeric settings covered by an active expression
+// are not separate prices and must not appear as synchronization differences.
+func effectivePricingSyncData(data map[string]any) map[string]any {
+	result := make(map[string]any, len(pricingSyncFields))
+	names := make(map[string]struct{})
+	for _, field := range pricingSyncFields {
+		entries := make(map[string]any)
+		for name, raw := range valueMap(data[field]) {
+			value := normalizeSyncValue(field, raw)
+			if numericPricingSyncFields[field] {
+				number, ok := value.(float64)
+				if !ok || math.IsNaN(number) || math.IsInf(number, 0) || number < 0 {
+					continue
+				}
+			}
+			entries[name] = value
+			names[name] = struct{}{}
+		}
+		result[field] = entries
+	}
+	modes := valueMap(result[billing_setting.BillingModeField])
+	expressions := valueMap(result[billing_setting.BillingExprField])
+	for name := range names {
+		expression, _ := expressions[name].(string)
+		if modes[name] == billing_setting.BillingModeTieredExpr {
+			if strings.TrimSpace(expression) == "" {
+				for _, field := range pricingSyncFields {
+					delete(valueMap(result[field]), name)
+				}
+				continue
+			}
+			expressions[name] = strings.TrimSpace(expression)
+			for field := range numericPricingSyncFields {
+				delete(valueMap(result[field]), name)
+			}
+			continue
+		}
+		delete(expressions, name)
+		modes[name] = billing_setting.BillingModeRatio
+		_, fixed := valueMap(result["model_price"])[name]
+		_, token := valueMap(result["model_ratio"])[name]
+		if !fixed && !token {
+			for _, field := range pricingSyncFields {
+				delete(valueMap(result[field]), name)
+			}
+			continue
+		}
+		if fixed {
+			for field := range numericPricingSyncFields {
+				if field != "model_price" {
+					delete(valueMap(result[field]), name)
+				}
+			}
+		}
+	}
+	return result
+}
+
+func modelPricingSyncValues(data map[string]any, name string) map[string]any {
+	values := make(map[string]any)
+	for _, field := range pricingSyncFields {
+		if value, exists := valueMap(data[field])[name]; exists {
+			values[field] = value
+		}
+	}
+	return values
 }
 
 func FetchUpstreamRatios(c *gin.Context) {
@@ -229,12 +304,21 @@ func FetchUpstreamRatios(c *gin.Context) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			isOpenRouter := chItem.Endpoint == "openrouter"
+			isOpenRouter := chItem.Endpoint == "openrouter" || chItem.ID == openRouterPresetID
+			isLiteLLM := chItem.ID == liteLLMPresetID
 
 			endpoint := chItem.Endpoint
 			var fullURL string
-			if isOpenRouter {
-				fullURL = chItem.BaseURL + "/v1/models"
+			if chItem.ID == openRouterPresetID {
+				fullURL = openRouterPresetEndpoint
+			} else if chItem.ID == liteLLMPresetID {
+				fullURL = liteLLMPresetEndpoint
+			} else if isOpenRouter {
+				if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
+					fullURL = endpoint
+				} else {
+					fullURL = chItem.BaseURL + "/v1/models"
+				}
 			} else if strings.HasPrefix(endpoint, "http://") || strings.HasPrefix(endpoint, "https://") {
 				fullURL = endpoint
 			} else {
@@ -246,6 +330,12 @@ func FetchUpstreamRatios(c *gin.Context) {
 				fullURL = chItem.BaseURL + endpoint
 			}
 			isModelsDev := isModelsDevAPIEndpoint(fullURL)
+			if !isOpenRouter {
+				isOpenRouter = isOpenRouterAPIEndpoint(fullURL)
+			}
+			if !isLiteLLM {
+				isLiteLLM = isLiteLLMAPIEndpoint(fullURL)
+			}
 
 			uniqueName := chItem.Name
 			if chItem.ID != 0 {
@@ -262,32 +352,21 @@ func FetchUpstreamRatios(c *gin.Context) {
 				return
 			}
 
-			// OpenRouter requires Bearer token auth
-			if isOpenRouter && chItem.ID != 0 {
+			// OpenRouter channel auth: only set Authorization header if we have an explicit positive channel ID with API key
+			if isOpenRouter && chItem.ID > 0 {
 				dbCh, err := model.GetChannelById(chItem.ID, true)
-				if err != nil {
-					ch <- upstreamResult{Name: uniqueName, Err: "failed to get channel key: " + err.Error()}
-					return
+				if err == nil {
+					key, _, apiErr := dbCh.GetNextEnabledKey()
+					if apiErr == nil && strings.TrimSpace(key) != "" {
+						httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+					}
 				}
-				key, _, apiErr := dbCh.GetNextEnabledKey()
-				if apiErr != nil {
-					ch <- upstreamResult{Name: uniqueName, Err: "failed to get enabled channel key: " + apiErr.Error()}
-					return
-				}
-				if strings.TrimSpace(key) == "" {
-					ch <- upstreamResult{Name: uniqueName, Err: "no API key configured for this channel"}
-					return
-				}
-				httpReq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
-			} else if isOpenRouter {
-				ch <- upstreamResult{Name: uniqueName, Err: "OpenRouter requires a valid channel with API key"}
-				return
 			}
 
 			// 简单重试：最多 3 次，指数退避
 			var resp *http.Response
 			var lastErr error
-			for attempt := 0; attempt < 3; attempt++ {
+			for attempt := range 3 {
 				resp, lastErr = client.Do(httpReq)
 				if lastErr == nil {
 					break
@@ -295,7 +374,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 				time.Sleep(time.Duration(200*(1<<attempt)) * time.Millisecond)
 			}
 			if lastErr != nil {
-				logger.LogWarn(c.Request.Context(), "http error on "+chItem.Name+": "+lastErr.Error())
+				logger.LogWarn(c.Request.Context(), "fetch failed from "+chItem.Name+": "+lastErr.Error())
 				ch <- upstreamResult{Name: uniqueName, Err: lastErr.Error()}
 				return
 			}
@@ -335,6 +414,18 @@ func FetchUpstreamRatios(c *gin.Context) {
 				converted, err := convertModelsDevToRatioData(bytes.NewReader(bodyBytes))
 				if err != nil {
 					logger.LogWarn(c.Request.Context(), "models.dev parse failed from "+chItem.Name+": "+err.Error())
+					ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
+					return
+				}
+				ch <- upstreamResult{Name: uniqueName, Data: converted}
+				return
+			}
+
+			// type5: LiteLLM model_prices_and_context_window.json -> convert spec pricing to ratios
+			if isLiteLLM {
+				converted, err := convertLiteLLMToRatioData(bytes.NewReader(bodyBytes))
+				if err != nil {
+					logger.LogWarn(c.Request.Context(), "LiteLLM parse failed from "+chItem.Name+": "+err.Error())
 					ch <- upstreamResult{Name: uniqueName, Err: err.Error()}
 					return
 				}
@@ -385,9 +476,9 @@ func FetchUpstreamRatios(c *gin.Context) {
 			var pricingItems []struct {
 				ModelName            string   `json:"model_name"`
 				QuotaType            int      `json:"quota_type"`
-				ModelRatio           float64  `json:"model_ratio"`
-				ModelPrice           float64  `json:"model_price"`
-				CompletionRatio      float64  `json:"completion_ratio"`
+				ModelRatio           *float64 `json:"model_ratio"`
+				ModelPrice           *float64 `json:"model_price"`
+				CompletionRatio      *float64 `json:"completion_ratio"`
 				CacheRatio           *float64 `json:"cache_ratio"`
 				CreateCacheRatio     *float64 `json:"create_cache_ratio"`
 				ImageRatio           *float64 `json:"image_ratio"`
@@ -417,16 +508,22 @@ func FetchUpstreamRatios(c *gin.Context) {
 				if item.ModelName == "" {
 					continue
 				}
-				if item.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(item.BillingExpr) != "" {
+				if item.BillingMode == billing_setting.BillingModeTieredExpr {
 					billingModeMap[item.ModelName] = billing_setting.BillingModeTieredExpr
 					billingExprMap[item.ModelName] = item.BillingExpr
+					continue
 				}
 				if item.QuotaType == 1 {
-					modelPriceMap[item.ModelName] = item.ModelPrice
+					if item.ModelPrice != nil {
+						modelPriceMap[item.ModelName] = *item.ModelPrice
+					}
 				} else {
-					modelRatioMap[item.ModelName] = item.ModelRatio
-					// completionRatio 可能为 0，此时也直接赋值，保持与上游一致
-					completionRatioMap[item.ModelName] = item.CompletionRatio
+					if item.ModelRatio != nil {
+						modelRatioMap[item.ModelName] = *item.ModelRatio
+					}
+					if item.CompletionRatio != nil {
+						completionRatioMap[item.ModelName] = *item.CompletionRatio
+					}
 				}
 				if item.CacheRatio != nil {
 					cacheRatioMap[item.ModelName] = *item.CacheRatio
@@ -499,7 +596,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 	wg.Wait()
 	close(ch)
 
-	localData := getLocalPricingSyncData()
+	localData := effectivePricingSyncData(getLocalPricingSyncData())
 
 	var testResults []dto.TestResult
 	var successfulChannels []struct {
@@ -522,22 +619,39 @@ func FetchUpstreamRatios(c *gin.Context) {
 			successfulChannels = append(successfulChannels, struct {
 				name string
 				data map[string]any
-			}{name: r.Name, data: r.Data})
+			}{name: r.Name, data: effectivePricingSyncData(r.Data)})
 		}
 	}
 
-	enabledModels, err := getEnabledChannelModels()
-	if err != nil {
-		logger.LogError(c.Request.Context(), "failed to query enabled channel models: "+err.Error())
-		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "查询已启用渠道模型失败"})
-		return
+	differences := buildDifferences(localData, successfulChannels)
+	type modelSyncPrices struct {
+		Current   map[string]any            `json:"current"`
+		Upstreams map[string]map[string]any `json:"upstreams"`
 	}
-	differences := buildDifferences(localData, successfulChannels, enabledModels)
+	prices := make(map[string]modelSyncPrices, len(differences))
+	for name, fields := range differences {
+		row := modelSyncPrices{Current: modelPricingSyncValues(localData, name), Upstreams: make(map[string]map[string]any)}
+		_, expressionPriority := fields[billing_setting.BillingExprField]
+		for _, channel := range successfulChannels {
+			candidate := modelPricingSyncValues(channel.data, name)
+			if expressionPriority && candidate[billing_setting.BillingModeField] != billing_setting.BillingModeTieredExpr {
+				continue
+			}
+			_, hasRatio := candidate["model_ratio"]
+			_, hasPrice := candidate["model_price"]
+			_, hasExpression := candidate[billing_setting.BillingExprField]
+			if hasRatio || hasPrice || hasExpression {
+				row.Upstreams[channel.name] = candidate
+			}
+		}
+		prices[name] = row
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
 			"differences":  differences,
+			"prices":       prices,
 			"test_results": testResults,
 		},
 	})
@@ -546,23 +660,70 @@ func FetchUpstreamRatios(c *gin.Context) {
 func buildDifferences(localData map[string]any, successfulChannels []struct {
 	name string
 	data map[string]any
-}, enabledModels map[string]struct{}) map[string]map[string]dto.DifferenceItem {
+}) map[string]map[string]dto.DifferenceItem {
 	differences := make(map[string]map[string]dto.DifferenceItem)
+	localData = effectivePricingSyncData(localData)
+	normalizedChannels := make([]struct {
+		name string
+		data map[string]any
+	}, 0, len(successfulChannels))
+	for _, channel := range successfulChannels {
+		channel.data = effectivePricingSyncData(channel.data)
+		normalizedChannels = append(normalizedChannels, channel)
+	}
+	successfulChannels = normalizedChannels
 
-	allModels := make(map[string]struct{})
-
-	for _, field := range pricingSyncFields {
-		for modelName := range valueMap(localData[field]) {
-			if _, enabled := enabledModels[modelName]; enabled {
-				allModels[modelName] = struct{}{}
+	// 提取当前所有渠道（包含已启用与未启用）以及能力中的所有模型名称白名单
+	channelModelSet := make(map[string]struct{})
+	var channelModelsList []string
+	_ = model.DB.Model(&model.Channel{}).Pluck("models", &channelModelsList).Error
+	for _, mList := range channelModelsList {
+		for _, m := range strings.Split(mList, ",") {
+			m = strings.TrimSpace(m)
+			if m != "" {
+				channelModelSet[m] = struct{}{}
 			}
 		}
 	}
+	var abilityModels []string
+	_ = model.DB.Table("abilities").Distinct("model").Pluck("model", &abilityModels).Error
+	for _, m := range abilityModels {
+		m = strings.TrimSpace(m)
+		if m != "" {
+			channelModelSet[m] = struct{}{}
+		}
+	}
 
-	for _, channel := range successfulChannels {
+	allModels := make(map[string]struct{})
+
+	if len(channelModelSet) > 0 {
 		for _, field := range pricingSyncFields {
-			for modelName := range valueMap(channel.data[field]) {
-				if _, enabled := enabledModels[modelName]; enabled {
+			for modelName := range valueMap(localData[field]) {
+				if _, ok := channelModelSet[modelName]; ok {
+					allModels[modelName] = struct{}{}
+				}
+			}
+		}
+
+		for _, channel := range successfulChannels {
+			for _, field := range pricingSyncFields {
+				for modelName := range valueMap(channel.data[field]) {
+					if _, ok := channelModelSet[modelName]; ok {
+						allModels[modelName] = struct{}{}
+					}
+				}
+			}
+		}
+	} else {
+		for _, field := range pricingSyncFields {
+			for modelName := range valueMap(localData[field]) {
+				allModels[modelName] = struct{}{}
+			}
+		}
+
+		for _, channel := range successfulChannels {
+			for _, field := range pricingSyncFields {
+				for modelName := range valueMap(channel.data[field]) {
 					allModels[modelName] = struct{}{}
 				}
 			}
@@ -605,19 +766,31 @@ func buildDifferences(localData map[string]any, successfulChannels []struct {
 	}
 
 	for modelName := range allModels {
+		expressionPriority := valueMap(localData[billing_setting.BillingModeField])[modelName] == billing_setting.BillingModeTieredExpr
+		for _, channel := range successfulChannels {
+			if valueMap(channel.data[billing_setting.BillingModeField])[modelName] == billing_setting.BillingModeTieredExpr {
+				expressionPriority = true
+			}
+		}
 		for _, ratioType := range pricingSyncFields {
-			var localValue interface{} = nil
+			if expressionPriority && numericPricingSyncFields[ratioType] {
+				continue
+			}
+			var localValue any = nil
 			if val, exists := valueMap(localData[ratioType])[modelName]; exists {
 				localValue = normalizeSyncValue(ratioType, val)
 			}
 
-			upstreamValues := make(map[string]interface{})
+			upstreamValues := make(map[string]any)
 			confidenceValues := make(map[string]bool)
 			hasUpstreamValue := false
 			hasDifference := false
 
 			for _, channel := range successfulChannels {
-				var upstreamValue interface{} = nil
+				if expressionPriority && valueMap(channel.data[billing_setting.BillingModeField])[modelName] != billing_setting.BillingModeTieredExpr {
+					continue
+				}
+				var upstreamValue any = nil
 
 				if val, exists := valueMap(channel.data[ratioType])[modelName]; exists {
 					upstreamValue = normalizeSyncValue(ratioType, val)
@@ -709,29 +882,6 @@ func buildDifferences(localData map[string]any, successfulChannels []struct {
 	return differences
 }
 
-// getEnabledChannelModels limits comparison to models exposed by enabled
-// channels. Price sources can advertise a broader catalog than this site uses.
-func getEnabledChannelModels() (map[string]struct{}, error) {
-	channels, err := model.GetAllChannels(0, 0, true, false)
-	if err != nil {
-		return nil, err
-	}
-
-	enabledModels := make(map[string]struct{})
-	for _, channel := range channels {
-		if channel == nil || channel.Status != common.ChannelStatusEnabled {
-			continue
-		}
-		for _, modelName := range channel.GetModels() {
-			modelName = strings.TrimSpace(modelName)
-			if modelName != "" {
-				enabledModels[modelName] = struct{}{}
-			}
-		}
-	}
-	return enabledModels, nil
-}
-
 func roundRatioValue(value float64) float64 {
 	return math.Round(value*1e6) / 1e6
 }
@@ -749,6 +899,28 @@ func isModelsDevAPIEndpoint(rawURL string) bool {
 		path = "/"
 	}
 	return path == modelsDevPath
+}
+
+func isOpenRouterAPIEndpoint(rawURL string) bool {
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsedURL.Hostname())
+	if host != "openrouter.ai" && host != "www.openrouter.ai" {
+		return false
+	}
+	path := strings.TrimSuffix(parsedURL.Path, "/")
+	return path == "/api/v1/models" || path == "/v1/models"
+}
+
+func isLiteLLMAPIEndpoint(rawURL string) bool {
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	path := strings.ToLower(parsedURL.Path)
+	return strings.HasSuffix(path, "model_prices_and_context_window.json")
 }
 
 // convertOpenRouterToRatioData parses OpenRouter's /v1/models response and converts
@@ -827,6 +999,21 @@ func convertOpenRouterToRatioData(reader io.Reader) (map[string]any, error) {
 				cacheRatioMap[m.ID] = cacheRatio
 			}
 		}
+
+		// Also register normalized short name without namespace prefix (e.g. google/gemini-2.5-flash -> gemini-2.5-flash)
+		shortID := m.ID
+		if idx := strings.Index(shortID, "/"); idx != -1 {
+			shortID = shortID[idx+1:]
+		}
+		if shortID != "" && shortID != m.ID {
+			if _, exists := modelRatioMap[shortID]; !exists {
+				modelRatioMap[shortID] = ratio
+				completionRatioMap[shortID] = compRatio
+				if crVal, ok := cacheRatioMap[m.ID]; ok {
+					cacheRatioMap[shortID] = crVal
+				}
+			}
+		}
 	}
 
 	converted := make(map[string]any)
@@ -838,6 +1025,82 @@ func convertOpenRouterToRatioData(reader io.Reader) (map[string]any, error) {
 	}
 	if len(cacheRatioMap) > 0 {
 		converted["cache_ratio"] = cacheRatioMap
+	}
+
+	return converted, nil
+}
+
+type litellmModelSpec struct {
+	InputCostPerToken       *float64 `json:"input_cost_per_token"`
+	OutputCostPerToken      *float64 `json:"output_cost_per_token"`
+	CacheReadInputTokenCost *float64 `json:"cache_read_input_token_cost"`
+	InputCostPerImage       *float64 `json:"input_cost_per_image"`
+	LitellmProvider         string   `json:"litellm_provider"`
+	Mode                    string   `json:"mode"`
+}
+
+func convertLiteLLMToRatioData(reader io.Reader) (map[string]any, error) {
+	var liteResp map[string]litellmModelSpec
+	if err := common.DecodeJson(reader, &liteResp); err != nil {
+		return nil, fmt.Errorf("failed to decode LiteLLM response: %w", err)
+	}
+
+	modelRatioMap := make(map[string]any)
+	completionRatioMap := make(map[string]any)
+	cacheRatioMap := make(map[string]any)
+	modelPriceMap := make(map[string]any)
+
+	addModel := func(name string, spec litellmModelSpec) {
+		name = strings.TrimSpace(name)
+		if name == "" || name == "sample_spec" {
+			return
+		}
+
+		if spec.InputCostPerToken != nil && *spec.InputCostPerToken > 0 {
+			promptPrice := *spec.InputCostPerToken
+			ratio := roundRatioValue(promptPrice * 1000 * ratio_setting.USD)
+			modelRatioMap[name] = ratio
+
+			if spec.OutputCostPerToken != nil && *spec.OutputCostPerToken >= 0 {
+				compRatio := roundRatioValue(*spec.OutputCostPerToken / promptPrice)
+				completionRatioMap[name] = compRatio
+			}
+			if spec.CacheReadInputTokenCost != nil && *spec.CacheReadInputTokenCost >= 0 {
+				cacheRatio := roundRatioValue(*spec.CacheReadInputTokenCost / promptPrice)
+				cacheRatioMap[name] = cacheRatio
+			}
+		} else if spec.InputCostPerImage != nil && *spec.InputCostPerImage > 0 {
+			modelPriceMap[name] = roundRatioValue(*spec.InputCostPerImage)
+		}
+	}
+
+	for mName, spec := range liteResp {
+		addModel(mName, spec)
+
+		// Also register normalized short name without namespace prefix (e.g. gemini/gemini-2.5-flash -> gemini-2.5-flash)
+		shortName := mName
+		if idx := strings.Index(shortName, "/"); idx != -1 {
+			shortName = shortName[idx+1:]
+		}
+		if shortName != "" && shortName != mName {
+			if _, exists := modelRatioMap[shortName]; !exists {
+				addModel(shortName, spec)
+			}
+		}
+	}
+
+	converted := make(map[string]any)
+	if len(modelRatioMap) > 0 {
+		converted["model_ratio"] = modelRatioMap
+	}
+	if len(completionRatioMap) > 0 {
+		converted["completion_ratio"] = completionRatioMap
+	}
+	if len(cacheRatioMap) > 0 {
+		converted["cache_ratio"] = cacheRatioMap
+	}
+	if len(modelPriceMap) > 0 {
+		converted["model_price"] = modelPriceMap
 	}
 
 	return converted, nil
@@ -1031,12 +1294,7 @@ func GetSyncableChannels(c *gin.Context) {
 		return
 	}
 
-	syncableChannels := []dto.SyncableChannel{{
-		ID:      customPricingPresetID,
-		Name:    customPricingPresetName,
-		BaseURL: customPricingPresetBaseURL,
-		Status:  common.ChannelStatusEnabled,
-	}}
+	var syncableChannels []dto.SyncableChannel
 	for _, channel := range channels {
 		if channel.GetBaseURL() != "" {
 			syncableChannels = append(syncableChannels, dto.SyncableChannel{
@@ -1060,6 +1318,20 @@ func GetSyncableChannels(c *gin.Context) {
 		ID:      modelsDevPresetID,
 		Name:    modelsDevPresetName,
 		BaseURL: modelsDevPresetBaseURL,
+		Status:  1,
+	})
+
+	syncableChannels = append(syncableChannels, dto.SyncableChannel{
+		ID:      openRouterPresetID,
+		Name:    openRouterPresetName,
+		BaseURL: openRouterPresetBaseURL,
+		Status:  1,
+	})
+
+	syncableChannels = append(syncableChannels, dto.SyncableChannel{
+		ID:      liteLLMPresetID,
+		Name:    liteLLMPresetName,
+		BaseURL: liteLLMPresetBaseURL,
 		Status:  1,
 	})
 

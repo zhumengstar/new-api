@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
-	"strings"
+	"strconv"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -215,22 +214,7 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 			if err != nil {
 				logger.LogError(ctx, "UpdateMidjourneyTask task error: "+err.Error())
 			} else if won && shouldReturnQuota {
-				err = model.IncreaseUserQuota(task.UserId, task.Quota, false)
-				if err != nil {
-					logger.LogError(ctx, "fail to increase user quota: "+err.Error())
-				}
-				model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
-					UserId:    task.UserId,
-					LogType:   model.LogTypeRefund,
-					Content:   "",
-					ChannelId: task.ChannelId,
-					ModelName: service.CovertMjpActionToModelName(task.Action),
-					Quota:     task.Quota,
-					Other: map[string]interface{}{
-						"task_id": task.MjId,
-						"reason":  "构图失败",
-					},
-				})
+				service.RefundMidjourneyQuota(ctx, task, "构图失败")
 			}
 		}
 	}
@@ -305,26 +289,21 @@ func GetAllMidjourney(c *gin.Context) {
 		StartTimestamp: c.Query("start_timestamp"),
 		EndTimestamp:   c.Query("end_timestamp"),
 	}
-	scopedUserIDs, scoped, err := model.GetScopedUserIDs(c.GetInt("id"), c.GetInt("role"))
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	if scoped {
-		queryParams.UserIDs = scopedUserIDs
-	}
 
-	fetchSize := pageInfo.GetEndIdx()
-	items := model.GetAllTasks(0, fetchSize, queryParams)
+	items := model.GetAllTasks(pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	total := model.CountAllTasks(queryParams)
-	generatedImageLogs, generatedImageTotal := model.GetAllGeneratedImageLogs(0, fetchSize, queryParams)
-	generatedItems := generatedImageLogsToMidjourney(generatedImageLogs)
-	items, skippedExistingItems := filterMidjourneyItemsDuplicatedByGeneratedLogs(items, generatedImageLogs)
-	items = append(items, generatedItems...)
-	total += generatedImageTotal - int64(skippedExistingItems)
-	normalizeMidjourneyLogItems(items)
-	sortMidjourneyBySubmitTime(items)
-	items = sliceMidjourneyPage(items, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+
+	if setting.MjForwardUrlEnabled {
+		for i, midjourney := range items {
+			midjourney.ImageUrl = system_setting.ServerAddress + "/mj/image/" + midjourney.MjId
+			items[i] = midjourney
+		}
+	}
+	if c.GetInt("role") < common.RoleAdminUser {
+		for i := range items {
+			items[i].ChannelId = 0
+		}
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(items)
 	common.ApiSuccess(c, pageInfo)
@@ -334,266 +313,37 @@ func GetUserMidjourney(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 
 	userId := c.GetInt("id")
+	startTimestamp := c.Query("start_timestamp")
+	endTimestamp := c.Query("end_timestamp")
+	if c.GetInt("role") < common.RoleAdminUser && common.UserOnlyViewTodayLogsEnabled {
+		minStart := model.ShanghaiUserLogMinStartUnix()
+		startVal, _ := strconv.ParseInt(startTimestamp, 10, 64)
+		if startVal < minStart {
+			startTimestamp = strconv.FormatInt(minStart, 10)
+		}
+	}
 
 	queryParams := model.TaskQueryParams{
 		MjID:           c.Query("mj_id"),
-		StartTimestamp: c.Query("start_timestamp"),
-		EndTimestamp:   c.Query("end_timestamp"),
+		StartTimestamp: startTimestamp,
+		EndTimestamp:   endTimestamp,
 	}
 
-	fetchSize := pageInfo.GetEndIdx()
-	items := model.GetAllUserTask(userId, 0, fetchSize, queryParams)
+	items := model.GetAllUserTask(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	total := model.CountAllUserTask(userId, queryParams)
-	generatedImageLogs, generatedImageTotal := model.GetAllUserGeneratedImageLogs(userId, 0, fetchSize, queryParams)
-	generatedItems := generatedImageLogsToMidjourney(generatedImageLogs)
-	items, skippedExistingItems := filterMidjourneyItemsDuplicatedByGeneratedLogs(items, generatedImageLogs)
-	items = append(items, generatedItems...)
-	total += generatedImageTotal - int64(skippedExistingItems)
-	normalizeMidjourneyLogItems(items)
-	sortMidjourneyBySubmitTime(items)
-	items = sliceMidjourneyPage(items, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+
+	if setting.MjForwardUrlEnabled {
+		for i, midjourney := range items {
+			midjourney.ImageUrl = system_setting.ServerAddress + "/mj/image/" + midjourney.MjId
+			items[i] = midjourney
+		}
+	}
+	if c.GetInt("role") < common.RoleAdminUser {
+		for i := range items {
+			items[i].ChannelId = 0
+		}
+	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(items)
 	common.ApiSuccess(c, pageInfo)
-}
-
-func filterMidjourneyItemsDuplicatedByGeneratedLogs(items []*model.Midjourney, generatedLogs []*model.GeneratedImageLog) ([]*model.Midjourney, int) {
-	if len(items) == 0 || len(generatedLogs) == 0 {
-		return items, 0
-	}
-
-	generatedRequestIDs := make(map[string]bool, len(generatedLogs))
-	for _, log := range generatedLogs {
-		if log == nil || strings.TrimSpace(log.RequestId) == "" {
-			continue
-		}
-		generatedRequestIDs[strings.TrimSpace(log.RequestId)] = true
-	}
-	if len(generatedRequestIDs) == 0 {
-		return items, 0
-	}
-
-	filtered := make([]*model.Midjourney, 0, len(items))
-	skipped := 0
-	for _, item := range items {
-		if item == nil {
-			continue
-		}
-		mjID := strings.TrimSpace(item.MjId)
-		requestID := strings.TrimPrefix(mjID, "generated-image-")
-		if requestID != mjID && generatedRequestIDs[requestID] {
-			skipped++
-			continue
-		}
-		filtered = append(filtered, item)
-	}
-	return filtered, skipped
-}
-
-func generatedImageLogsToMidjourney(logs []*model.GeneratedImageLog) []*model.Midjourney {
-	items := make([]*model.Midjourney, 0, len(logs))
-	for _, log := range logs {
-		if log == nil {
-			continue
-		}
-		imageURL := firstGeneratedImageURL(log.Other)
-		startTime := log.CreatedAt - int64(log.UseTime)
-		if startTime <= 0 || startTime > log.CreatedAt {
-			startTime = log.CreatedAt
-		}
-		items = append(items, &model.Midjourney{
-			Id:         log.Id,
-			Code:       1,
-			UserId:     log.UserId,
-			Action:     "IMAGE_GENERATION",
-			MjId:       fmt.Sprintf("generated-image-%d", log.Id),
-			Prompt:     generatedImagePrompt(log.Other, log.Prompt),
-			ModelName:  log.ModelName,
-			SubmitTime: log.CreatedAt * 1000,
-			StartTime:  startTime * 1000,
-			FinishTime: log.CreatedAt * 1000,
-			ImageUrl:   imageURL,
-			ImageSize:  generatedImageSize(log.Other, log.Prompt),
-			Status:     "SUCCESS",
-			Progress:   "100%",
-			ChannelId:  log.ChannelId,
-			Quota:      log.Quota,
-		})
-	}
-	return items
-}
-
-func generatedImagePrompt(other string, fallback string) string {
-	otherMap, _ := common.StrToMap(other)
-	if requestBody, ok := otherMap["request_body"].(map[string]interface{}); ok {
-		if body, ok := requestBody["body"].(map[string]interface{}); ok {
-			if prompt, ok := body["prompt"].(string); ok && strings.TrimSpace(prompt) != "" {
-				return prompt
-			}
-		}
-	}
-	if prompt, ok := otherMap["prompt"].(string); ok && strings.TrimSpace(prompt) != "" {
-		return prompt
-	}
-	if prompt, ok := otherMap["image_prompt"].(string); ok && strings.TrimSpace(prompt) != "" {
-		return prompt
-	}
-	return fallback
-}
-
-func generatedImageSize(other string, content string) string {
-	otherMap, _ := common.StrToMap(other)
-	parts := make([]string, 0, 2)
-
-	if images, ok := otherMap["generated_images"].([]interface{}); ok {
-		for _, image := range images {
-			imageMap, ok := image.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			width, hasWidth := imageMap["width"]
-			height, hasHeight := imageMap["height"]
-			if hasWidth && hasHeight {
-				parts = append(parts, fmt.Sprintf("%.0fx%.0f", generatedImageNumber(width), generatedImageNumber(height)))
-			}
-			if fileSize := generatedImageFileSize(imageMap["size"]); fileSize != "" {
-				parts = append(parts, fileSize)
-			}
-			if len(parts) > 0 {
-				return strings.Join(parts, " / ")
-			}
-		}
-	}
-
-	if size := generatedImageRequestedSize(other); size != "" {
-		parts = append(parts, size)
-	} else if size := extractImageSizeFromContent(content); size != "" {
-		parts = append(parts, size)
-	}
-	return strings.Join(parts, " / ")
-}
-
-func generatedImageRequestedSize(other string) string {
-	otherMap, _ := common.StrToMap(other)
-	if requestBody, ok := otherMap["request_body"].(map[string]interface{}); ok {
-		if body, ok := requestBody["body"].(map[string]interface{}); ok {
-			if size, ok := body["size"].(string); ok && strings.TrimSpace(size) != "" {
-				return strings.TrimSpace(size)
-			}
-		}
-	}
-	if size, ok := otherMap["image_size"].(string); ok && strings.TrimSpace(size) != "" {
-		return strings.TrimSpace(size)
-	}
-	return ""
-}
-
-func extractImageSizeFromContent(content string) string {
-	fields := strings.Fields(strings.ReplaceAll(content, ",", " "))
-	for i, field := range fields {
-		if strings.TrimSpace(field) == "大小" && i+1 < len(fields) {
-			return strings.TrimSpace(fields[i+1])
-		}
-	}
-	return ""
-}
-
-func generatedImageFileSize(value interface{}) string {
-	size := generatedImageNumber(value)
-	if size <= 0 {
-		return ""
-	}
-	if size >= 1024*1024 {
-		return fmt.Sprintf("%.1f MB", size/(1024*1024))
-	}
-	if size >= 1024 {
-		return fmt.Sprintf("%.1f KB", size/1024)
-	}
-	return fmt.Sprintf("%.0f B", size)
-}
-
-func generatedImageNumber(value interface{}) float64 {
-	switch v := value.(type) {
-	case float64:
-		return v
-	case float32:
-		return float64(v)
-	case int:
-		return float64(v)
-	case int64:
-		return float64(v)
-	case int32:
-		return float64(v)
-	case uint:
-		return float64(v)
-	case uint64:
-		return float64(v)
-	case uint32:
-		return float64(v)
-	default:
-		return 0
-	}
-}
-
-func firstGeneratedImageURL(other string) string {
-	otherMap, _ := common.StrToMap(other)
-	images, ok := otherMap["generated_images"].([]interface{})
-	if !ok {
-		return ""
-	}
-	for _, image := range images {
-		imageMap, ok := image.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		if url, ok := imageMap["url"].(string); ok && url != "" {
-			return url
-		}
-	}
-	return ""
-}
-
-func normalizeMidjourneyLogItems(items []*model.Midjourney) {
-	for i, midjourney := range items {
-		if midjourney == nil {
-			continue
-		}
-		if strings.TrimSpace(midjourney.ModelName) == "" {
-			midjourney.ModelName = strings.TrimSpace(midjourney.PromptEn)
-		}
-		if setting.MjForwardUrlEnabled {
-			midjourney.ImageUrl = midjourneyDisplayImageURL(midjourney.ImageUrl, midjourney.MjId)
-		}
-		items[i] = midjourney
-	}
-}
-
-func sortMidjourneyBySubmitTime(items []*model.Midjourney) {
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].SubmitTime == items[j].SubmitTime {
-			return items[i].Id > items[j].Id
-		}
-		return items[i].SubmitTime > items[j].SubmitTime
-	})
-}
-
-func sliceMidjourneyPage(items []*model.Midjourney, startIdx int, pageSize int) []*model.Midjourney {
-	if startIdx >= len(items) {
-		return []*model.Midjourney{}
-	}
-	endIdx := startIdx + pageSize
-	if endIdx > len(items) {
-		endIdx = len(items)
-	}
-	return items[startIdx:endIdx]
-}
-
-func midjourneyDisplayImageURL(imageURL string, mjID string) string {
-	if imageURL == "" {
-		return ""
-	}
-	if strings.HasPrefix(imageURL, "/generated-images/") {
-		return imageURL
-	}
-	return system_setting.ServerAddress + "/mj/image/" + mjID
 }

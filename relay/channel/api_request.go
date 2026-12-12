@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,29 +18,35 @@ import (
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
 
-// applyUpstreamContentLength populates req.ContentLength when the upstream
-// body is wrapped in a BodyStorage (see relay/common/outbound_body.go).
-//
-// net/http.NewRequest only auto-detects ContentLength for *bytes.Reader,
-// *bytes.Buffer and *strings.Reader. When the body is a type-erased io.Reader
-// (which is the case for ReaderOnly(BodyStorage)), the Content-Length header
-// would otherwise be omitted, forcing chunked transfer encoding and breaking
-// some upstreams that require an explicit Content-Length.
-func applyUpstreamContentLength(req *http.Request, info *common.RelayInfo) {
-	if info == nil {
+// ApplyUpstreamBodyMetadata restores metadata that net/http cannot infer from
+// a ReplayableBody. Callers must pass the original body because NewRequest
+// hides its dynamic type behind req.Body's io.ReadCloser wrapper.
+func ApplyUpstreamBodyMetadata(req *http.Request, body io.Reader) {
+	replayable, ok := body.(common2.ReplayableBody)
+	if !ok {
 		return
 	}
-	if info.UpstreamRequestBodySize > 0 && req.ContentLength <= 0 {
-		req.ContentLength = info.UpstreamRequestBodySize
+
+	// BodyStorage structurally satisfies ReplayableBody, but it also exposes
+	// io.Closer. If a caller passes the storage directly instead of using
+	// NewReplayableBodyReader, hide Close before the transport takes ownership
+	// of req.Body so the shared replay source remains available to GetBody.
+	if _, rawStorage := body.(common2.BodyStorage); rawStorage {
+		req.Body = io.NopCloser(body)
+	}
+
+	req.ContentLength = replayable.Size()
+	if req.GetBody == nil {
+		req.GetBody = replayable.NewReader
 	}
 }
 
@@ -50,9 +58,6 @@ func SetupApiRequestHeader(info *common.RelayInfo, c *gin.Context, req *http.Hea
 	} else {
 		req.Set("Content-Type", c.Request.Header.Get("Content-Type"))
 		req.Set("Accept", c.Request.Header.Get("Accept"))
-		if requestID := c.GetString(common2.RequestIdKey); requestID != "" {
-			req.Set(common2.RequestIdKey, requestID)
-		}
 		if info.IsStream && c.Request.Header.Get("Accept") == "" {
 			req.Set("Accept", "text/event-stream")
 		}
@@ -287,147 +292,11 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 
 		headerOverride[key] = value
 	}
-	mergeIncomingSessionHeaders(info, c, headerOverride)
-	injectNewAPIUserSessionHeader(info, headerOverride)
 	return headerOverride, nil
 }
 
 func ResolveHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]string, error) {
 	return processHeaderOverride(info, c)
-}
-
-func mergeIncomingSessionHeaders(info *common.RelayInfo, c *gin.Context, headers map[string]string) {
-	if info == nil || info.IsChannelTest || headers == nil {
-		return
-	}
-
-	sessionID, _ := extractIncomingSessionID(c, headers)
-	if sessionID == "" {
-		return
-	}
-
-	if strings.TrimSpace(headers["x-session-id"]) == "" {
-		headers["x-session-id"] = sessionID
-	}
-	if strings.TrimSpace(headers["session_id"]) == "" {
-		headers["session_id"] = sessionID
-	}
-	if strings.TrimSpace(headers["session-id"]) == "" {
-		headers["session-id"] = sessionID
-	}
-	if strings.TrimSpace(headers["x-codex-turn-metadata"]) == "" && c != nil && c.Request != nil {
-		if raw := strings.TrimSpace(c.Request.Header.Get("X-Codex-Turn-Metadata")); raw != "" {
-			headers["x-codex-turn-metadata"] = raw
-		}
-	}
-}
-
-func extractIncomingSessionID(c *gin.Context, headers map[string]string) (string, string) {
-	if headers != nil {
-		if sessionID := strings.TrimSpace(headers["x-session-id"]); sessionID != "" {
-			return sessionID, "x-session-id"
-		}
-		if sessionID := strings.TrimSpace(headers["session_id"]); sessionID != "" {
-			return sessionID, "session_id"
-		}
-		if sessionID := strings.TrimSpace(headers["session-id"]); sessionID != "" {
-			return sessionID, "session-id"
-		}
-		if raw := strings.TrimSpace(headers["x-codex-turn-metadata"]); raw != "" {
-			if sessionID := extractSessionIDFromCodexTurnMetadata(raw); sessionID != "" {
-				return sessionID, "x-codex-turn-metadata"
-			}
-		}
-	}
-
-	if c == nil || c.Request == nil {
-		return "", ""
-	}
-	if sessionID := strings.TrimSpace(c.Request.Header.Get("X-Session-ID")); sessionID != "" {
-		return sessionID, "x-session-id"
-	}
-	if sessionID := strings.TrimSpace(c.Request.Header.Get("Session_ID")); sessionID != "" {
-		return sessionID, "session_id"
-	}
-	if sessionID := strings.TrimSpace(c.Request.Header.Get("Session-ID")); sessionID != "" {
-		return sessionID, "session-id"
-	}
-	if raw := strings.TrimSpace(c.Request.Header.Get("X-Codex-Turn-Metadata")); raw != "" {
-		if sessionID := extractSessionIDFromCodexTurnMetadata(raw); sessionID != "" {
-			return sessionID, "x-codex-turn-metadata"
-		}
-	}
-	return "", ""
-}
-
-func extractSessionIDFromCodexTurnMetadata(raw string) string {
-	sessionID, ok := extractJSONStringField(raw, "session_id")
-	if ok {
-		return sessionID
-	}
-	sessionID, ok = extractJSONStringField(raw, "sessionId")
-	if ok {
-		return sessionID
-	}
-	sessionID, ok = extractJSONStringField(raw, "session")
-	if ok {
-		return sessionID
-	}
-	return ""
-}
-
-func extractJSONStringField(raw string, field string) (string, bool) {
-	quotedField := `"` + field + `"`
-	fieldIndex := strings.Index(raw, quotedField)
-	if fieldIndex < 0 {
-		return "", false
-	}
-	afterField := raw[fieldIndex+len(quotedField):]
-	colonIndex := strings.Index(afterField, ":")
-	if colonIndex < 0 {
-		return "", false
-	}
-	remainder := strings.TrimSpace(afterField[colonIndex+1:])
-	if !strings.HasPrefix(remainder, `"`) {
-		return "", false
-	}
-	remainder = remainder[1:]
-	var builder strings.Builder
-	escaped := false
-	for _, r := range remainder {
-		if escaped {
-			builder.WriteRune(r)
-			escaped = false
-			continue
-		}
-		if r == '\\' {
-			escaped = true
-			continue
-		}
-		if r == '"' {
-			value := strings.TrimSpace(builder.String())
-			return value, value != ""
-		}
-		builder.WriteRune(r)
-	}
-	return "", false
-}
-
-func injectNewAPIUserSessionHeader(info *common.RelayInfo, headers map[string]string) {
-	if info == nil || info.IsChannelTest || headers == nil {
-		return
-	}
-	if strings.TrimSpace(headers["x-session-id"]) != "" || strings.TrimSpace(headers["session_id"]) != "" || strings.TrimSpace(headers["session-id"]) != "" {
-		return
-	}
-	sessionID := strings.TrimSpace(info.Username)
-	if sessionID == "" && info.UserId > 0 {
-		sessionID = fmt.Sprintf("newapi-user-%d", info.UserId)
-	}
-	if sessionID == "" {
-		return
-	}
-	headers["x-session-id"] = sessionID
 }
 
 func applyHeaderOverrideToRequest(req *http.Request, headerOverride map[string]string) {
@@ -448,12 +317,12 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
-	logger.LogDebug(c, "fullRequestURL: %s", fullRequestURL)
-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
+	logger.LogDebug(c, "fullRequestURL: %s", common.SanitizeURLForLog(fullRequestURL))
+	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, fullRequestURL, requestBody)
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
-	applyUpstreamContentLength(req, info)
+	ApplyUpstreamBodyMetadata(req, requestBody)
 	headers := req.Header
 	err = a.SetupRequestHeader(c, &headers, info)
 	if err != nil {
@@ -478,12 +347,12 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
 	}
-	logger.LogDebug(c, "fullRequestURL: %s", fullRequestURL)
-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
+	logger.LogDebug(c, "fullRequestURL: %s", common.SanitizeURLForLog(fullRequestURL))
+	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, fullRequestURL, requestBody)
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
-	applyUpstreamContentLength(req, info)
+	ApplyUpstreamBodyMetadata(req, requestBody)
 	// set form data
 	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
 	headers := req.Header
@@ -527,7 +396,7 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
 	targetConn, _, err := websocket.DefaultDialer.Dial(fullRequestURL, targetHeader)
 	if err != nil {
-		return nil, fmt.Errorf("dial failed to %s: %w", fullRequestURL, err)
+		return nil, fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err)
 	}
 	// send request body
 	//all, err := io.ReadAll(requestBody)
@@ -535,10 +404,12 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	return targetConn, nil
 }
 
-func startPingKeepAlive(c *gin.Context, pingInterval time.Duration) context.CancelFunc {
+func startPingKeepAlive(c *gin.Context, pingInterval time.Duration) (context.CancelFunc, <-chan struct{}) {
 	pingerCtx, stopPinger := context.WithCancel(context.Background())
+	done := make(chan struct{})
 
 	gopool.Go(func() {
+		defer close(done)
 		defer func() {
 			// 增加panic恢复处理
 			if r := recover(); r != nil {
@@ -588,78 +459,197 @@ func startPingKeepAlive(c *gin.Context, pingInterval time.Duration) context.Canc
 		}
 	})
 
-	return stopPinger
+	return stopPinger, done
 }
 
 func sendPingData(c *gin.Context, mutex *sync.Mutex) error {
-	// 增加超时控制，防止锁死等待
-	done := make(chan error, 1)
-	go func() {
-		mutex.Lock()
-		defer mutex.Unlock()
+	mutex.Lock()
+	defer mutex.Unlock()
 
-		err := helper.PingData(c)
-		if err != nil {
-			logger.LogError(c, "SSE ping error: "+err.Error())
-			done <- err
-			return
-		}
-
-		logger.LogDebug(c, "SSE ping data sent")
-		done <- nil
-	}()
-
-	// 设置发送ping数据的超时时间
-	select {
-	case err := <-done:
+	// Bound the write so a slow client cannot block this goroutine forever;
+	// doRequest's defer waits for the pinger to exit before returning.
+	helper.ExtendWriteDeadline(c)
+	err := helper.PingData(c)
+	if err != nil {
+		logger.LogError(c, "SSE ping error: "+err.Error())
 		return err
-	case <-time.After(10 * time.Second):
-		return errors.New("SSE ping data send timeout")
-	case <-c.Request.Context().Done():
-		return errors.New("request context cancelled during ping")
 	}
+
+	logger.LogDebug(c, "SSE ping data sent")
+	return nil
 }
 
 func DoRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	return doRequest(c, req, info)
 }
+
+// keepUpstreamRedirectResponse stops net/http from following redirects while
+// returning the upstream 3xx response to the relay without an extra error.
+func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func getStreamingFirstByteTimeout(info *common.RelayInfo) time.Duration {
+	if info == nil {
+		return 25 * time.Second
+	}
+	channelID := info.GetChannelID()
+	model := info.GetUpstreamModelName()
+	if model == "" {
+		model = info.GetOriginModelName()
+	}
+	promptTokens := info.GetEstimatePromptTokens()
+	hasThinking := info.ReasoningEffort != "" || strings.Contains(strings.ToLower(model), "thinking")
+	return service.GetDynamicFirstByteTimeoutWithContext(channelID, model, promptTokens, hasThinking)
+}
+
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
-	var client *http.Client
-	var err error
-	if info.ChannelSetting.Proxy != "" {
-		client, err = service.NewProxyHttpClient(info.ChannelSetting.Proxy)
-		if err != nil {
-			return nil, fmt.Errorf("new proxy http client failed: %w", err)
+	client, err := service.GetHttpClientWithProxySettingsAndStream(info.ChannelSetting.Proxy, info.ChannelSetting, info.IsStream)
+	if err != nil {
+		return nil, fmt.Errorf("new proxy http client failed: %w", err)
+	}
+	// Clients are cached and shared across channels, so override redirect
+	// behavior on a shallow copy instead of mutating the cached client. This
+	// still reuses its transport and connection pools, including HTTP/2's
+	// transparent stream retries.
+	relayClient := *client
+	relayClient.CheckRedirect = keepUpstreamRedirectResponse
+	if common2.DebugEnabled && req != nil && req.URL != nil {
+		policy := service.NormalizeHTTPTransportPolicyWithStream(info.ChannelSetting, info.IsStream)
+		logger.LogDebug(c, fmt.Sprintf(
+			"http transport select: host=%s protocol=%s shards=%d stream=%t policy=%s",
+			req.URL.Host,
+			policy.Protocol,
+			policy.Shards,
+			policy.IsStream,
+			policy.String(),
+		))
+	}
+
+	var attemptCtx context.Context
+	var cancelAttempt context.CancelFunc
+	var firstByteTimer *time.Timer
+	var firstByteTimeout time.Duration
+	if info != nil && c != nil && c.Request != nil {
+		channelID := info.GetChannelID()
+		model := info.GetUpstreamModelName()
+		if model == "" {
+			model = info.GetOriginModelName()
 		}
-	} else {
-		client = service.GetHttpClient()
+
+		attemptCtx, cancelAttempt = context.WithCancel(c.Request.Context())
+		attemptStartedAt := time.Now()
+
+		var timerMu sync.Mutex
+		var timerStopped bool
+		disarmTimer := func() {
+			timerMu.Lock()
+			defer timerMu.Unlock()
+			if !timerStopped {
+				timerStopped = true
+				if firstByteTimer != nil {
+					firstByteTimer.Stop()
+				}
+				// 记录有效出字延迟 (TTFT) 供 P95 统计与健康追踪
+				if attemptCtx != nil && attemptCtx.Err() == nil {
+					elapsed := time.Since(attemptStartedAt)
+					service.RecordTTFT(channelID, model, elapsed)
+				}
+			}
+		}
+
+		info.DisarmFirstByteTimer = disarmTimer
+
+		// 默认关闭网关层首字/响应头截断定时器（根据用户要求关闭该功能，交由下游客户端自行控制超时）
+		enableFirstByteTimer := common2.GetEnvOrDefaultBool("ENABLE_STREAMING_FIRST_BYTE_TIMEOUT", false)
+		if override := os.Getenv("STREAMING_FIRST_BYTE_TIMEOUT_OVERRIDE"); override != "" {
+			if sec, err := strconv.Atoi(override); err == nil && sec > 0 {
+				enableFirstByteTimer = true
+			}
+		}
+
+		if enableFirstByteTimer {
+			firstByteTimeout = getStreamingFirstByteTimeout(info)
+			p95, p95Count := service.GetChannelModelP95(channelID, model)
+			if p95Count >= 5 {
+				logger.LogInfo(c, fmt.Sprintf("stream first-byte dynamic timeout armed for channel %d, model %s: %v (P95=%v, samples=%d)", channelID, model, firstByteTimeout, p95, p95Count))
+			} else {
+				logger.LogInfo(c, fmt.Sprintf("stream first-byte dynamic timeout armed for channel %d, model %s: %v (cold-start baseline)", channelID, model, firstByteTimeout))
+			}
+
+			firstByteTimer = time.AfterFunc(firstByteTimeout, func() {
+				timerMu.Lock()
+				defer timerMu.Unlock()
+				if timerStopped {
+					return
+				}
+				logger.LogWarn(c, fmt.Sprintf("upstream stream first-byte dynamic timeout after %v (channel %d, model %s), canceling attempt to trigger retry", firstByteTimeout, channelID, model))
+				cancelAttempt()
+			})
+		}
+		req = req.WithContext(attemptCtx)
 	}
 
 	var stopPinger context.CancelFunc
+	var pingerDone <-chan struct{}
 	if info.IsStream {
 		helper.SetEventStreamHeaders(c)
 		// 处理流式请求的 ping 保活
 		generalSettings := operation_setting.GetGeneralSetting()
 		if generalSettings.PingIntervalEnabled && !info.DisablePing {
 			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
-			stopPinger = startPingKeepAlive(c, pingInterval)
+			stopPinger, pingerDone = startPingKeepAlive(c, pingInterval)
 			// 使用defer确保在任何情况下都能停止ping goroutine
 			defer func() {
 				if stopPinger != nil {
 					stopPinger()
+					<-pingerDone
 					logger.LogDebug(c, "SSE ping goroutine stopped by defer")
 				}
 			}()
 		}
 	}
 
-	resp, err := client.Do(req)
+	resp, err := relayClient.Do(req)
 	if err != nil {
+		if info != nil && info.DisarmFirstByteTimer != nil {
+			info.DisarmFirstByteTimer()
+			info.DisarmFirstByteTimer = nil
+		}
+		if attemptCtx != nil && attemptCtx.Err() != nil && (c == nil || c.Request == nil || c.Request.Context().Err() == nil) {
+			logger.LogError(c, fmt.Sprintf("upstream stream first-byte timeout after %v: %v", firstByteTimeout, err))
+			return nil, types.NewErrorWithStatusCode(fmt.Errorf("upstream stream first-byte timeout after %v", firstByteTimeout), types.ErrorCodeBadResponse, http.StatusGatewayTimeout)
+		}
+		if service.IsClientCanceled(c, err) {
+			logger.LogWarn(c, "client canceled request: "+err.Error())
+			return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeDoRequestFailed, 499, types.ErrOptionWithSkipRetry(), types.ErrOptionWithHideErrMsg("client closed request"))
+		}
 		logger.LogError(c, "do request failed: "+err.Error())
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
 	if resp == nil {
+		if info != nil && info.DisarmFirstByteTimer != nil {
+			info.DisarmFirstByteTimer()
+			info.DisarmFirstByteTimer = nil
+		}
 		return nil, errors.New("resp is nil")
+	}
+
+	if info != nil && !info.IsStream && info.DisarmFirstByteTimer != nil {
+		info.DisarmFirstByteTimer()
+		info.DisarmFirstByteTimer = nil
+	}
+	if common2.DebugEnabled {
+		policy := service.NormalizeHTTPTransportPolicyWithStream(info.ChannelSetting, info.IsStream)
+		logger.LogDebug(c, fmt.Sprintf(
+			"http transport negotiated: host=%s protocol=%s shards=%d stream=%t policy=%s negotiated=%s",
+			req.URL.Host,
+			policy.Protocol,
+			policy.Shards,
+			policy.IsStream,
+			policy.String(),
+			resp.Proto,
+		))
 	}
 
 	if upID := resp.Header.Get(common2.RequestIdKey); upID != "" {
@@ -676,14 +666,19 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(c.Request.Method, fullRequestURL, requestBody)
+	req, err := newTaskAPIRequest(c, fullRequestURL, requestBody)
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
-	applyUpstreamContentLength(req, info)
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(requestBody), nil
-	}
+	ApplyUpstreamBodyMetadata(req, requestBody)
+	// Do NOT wrap requestBody in a GetBody closure here: returning the same
+	// (already consumed) reader would make any transport-level retry silently
+	// replay an empty body. http.NewRequest already derives a correct,
+	// snapshot-based GetBody for *bytes.Reader/Buffer/strings.Reader bodies
+	// (which most task adaptors pass in); ApplyUpstreamBodyMetadata wires the
+	// same contract for bodies that explicitly implement ReplayableBody.
+	// Otherwise GetBody stays nil so the transport fails the retry instead of
+	// sending a corrupted request.
 
 	err = a.BuildRequestHeader(c, req, info)
 	if err != nil {
@@ -694,4 +689,11 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 		return nil, fmt.Errorf("do request failed: %w", err)
 	}
 	return resp, nil
+}
+
+func newTaskAPIRequest(c *gin.Context, fullRequestURL string, requestBody io.Reader) (*http.Request, error) {
+	if c == nil || c.Request == nil {
+		return nil, errors.New("task client request is missing")
+	}
+	return http.NewRequestWithContext(c.Request.Context(), c.Request.Method, fullRequestURL, requestBody)
 }

@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 type StatusCodeRange struct {
@@ -14,7 +14,7 @@ type StatusCodeRange struct {
 	End   int
 }
 
-var AutomaticDisableStatusCodeRanges = []StatusCodeRange{{Start: 401, End: 401}, {Start: 500, End: 599}}
+var AutomaticDisableStatusCodeRanges = []StatusCodeRange{{Start: 401, End: 401}}
 
 // Default behavior matches legacy hardcoded retry rules in controller/relay.go shouldRetry:
 // retry for 1xx, 3xx, 4xx(except 400/408), 5xx(except 504/524), and no retry for 2xx.
@@ -34,14 +34,7 @@ var alwaysSkipRetryStatusCodes = map[int]struct{}{
 }
 
 var alwaysSkipRetryCodes = map[types.ErrorCode]struct{}{
-	types.ErrorCodeAccessDenied:           {},
-	types.ErrorCodeBadRequestBody:         {},
-	types.ErrorCodeBadResponseBody:        {},
-	types.ErrorCodeInsufficientUserQuota:  {},
-	types.ErrorCodeInvalidRequest:         {},
-	types.ErrorCodeModelNotFound:          {},
-	types.ErrorCodePromptBlocked:          {},
-	types.ErrorCodeSensitiveWordsDetected: {},
+	types.ErrorCodeBadResponseBody: {},
 }
 
 func AutomaticDisableStatusCodesToString() string {

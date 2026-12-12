@@ -8,12 +8,21 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	require.Equal(t, 3*time.Second, parseRetryAfter("3", now))
+	require.Equal(t, 30*time.Second, parseRetryAfter("600", now))
+	require.Equal(t, 5*time.Second, parseRetryAfter(now.Add(5*time.Second).Format(http.TimeFormat), now))
+	require.Zero(t, parseRetryAfter("invalid", now))
+}
 
 func TestResetStatusCode(t *testing.T) {
 	t.Parallel()
@@ -51,7 +60,6 @@ func TestResetStatusCode(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -158,52 +166,4 @@ func withDebugEnabled(t *testing.T, enabled bool) {
 	t.Cleanup(func() {
 		common.DebugEnabled = oldDebug
 	})
-}
-
-func TestRelayErrorHandlerNormalizesAuditRejectionTo451(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name       string
-		statusCode int
-		body       string
-	}{
-		{
-			name:       "status 451 with upstream message",
-			statusCode: 451,
-			body:       `{"error":{"message":"content policy violation","type":"content_refused"}}`,
-		},
-		{
-			name:       "status 500 with empty candidate parts",
-			statusCode: 500,
-			body:       `{"error":{"message":"upstream returned empty candidate parts (finish_reason: \"\")"}}`,
-		},
-		{
-			name:       "status 400 with PROHIBITED_CONTENT",
-			statusCode: 400,
-			body:       `{"error":{"message":"PROHIBITED_CONTENT: violated safety policy"}}`,
-		},
-		{
-			name:       "status 200 with 已被上游内容审核拒绝",
-			statusCode: 451,
-			body:       `提示词或参考图此前已被上游内容审核拒绝,请修改内容后重试。`,
-		},
-	}
-
-	for _, tc := range cases {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			resp := &http.Response{
-				StatusCode: tc.statusCode,
-				Body:       io.NopCloser(strings.NewReader(tc.body)),
-			}
-			newApiErr := RelayErrorHandler(context.Background(), resp, false)
-			require.NotNil(t, newApiErr)
-			require.Equal(t, 451, newApiErr.StatusCode)
-			require.Equal(t, types.ErrorCode("content_refused"), newApiErr.ToOpenAIError().Code)
-			require.Contains(t, newApiErr.Error(), "提示词或参考图此前已被上游内容审核拒绝,请修改内容后重试。")
-			require.True(t, types.IsSkipRetryError(newApiErr))
-		})
-	}
 }

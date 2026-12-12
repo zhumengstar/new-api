@@ -1,9 +1,11 @@
 package controller
 
 import (
+	"maps"
+
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -21,21 +23,29 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 	filtered := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
-		if common.StringsContains(item.EnableGroup, "all") {
-			filtered = append(filtered, item)
-			continue
-		}
+		hasAll := false
+		matchedGroups := make([]string, 0, len(item.EnableGroup))
 		for _, group := range item.EnableGroup {
+			if group == "all" {
+				hasAll = true
+				matchedGroups = append(matchedGroups, group)
+				continue
+			}
 			if _, ok := usableGroup[group]; ok {
-				filtered = append(filtered, item)
-				break
+				matchedGroups = append(matchedGroups, group)
 			}
 		}
+		if len(matchedGroups) == 0 && !hasAll {
+			continue
+		}
+		itemCopy := item
+		itemCopy.EnableGroup = matchedGroups
+		filtered = append(filtered, itemCopy)
 	}
 	return filtered
 }
 
-func applyUserModelPriceRules(pricing []model.Pricing, userSetting dto.UserSetting) []model.Pricing {
+func applyUserModelPriceRules(pricing []model.Pricing, userSetting dto.UserSetting, userGroup ...string) []model.Pricing {
 	if len(pricing) == 0 || (len(userSetting.UserModelPriceRules) == 0 && len(userSetting.UserModelPrices) == 0) {
 		return pricing
 	}
@@ -61,6 +71,7 @@ func applyUserModelPriceRules(pricing []model.Pricing, userSetting dto.UserSetti
 		item.QuotaType = 1
 		item.ModelRatio = 1
 		item.CompletionRatio = 1
+		item.ModelPrice = price
 	}
 
 	for _, rule := range userSetting.UserModelPriceRules {
@@ -76,18 +87,30 @@ func applyUserModelPriceRules(pricing []model.Pricing, userSetting dto.UserSetti
 			applyPrice(modelName, group, price)
 		}
 	}
+
+	targetGroup := ""
+	if len(userGroup) > 0 {
+		targetGroup = userGroup[0]
+	}
+	if targetGroup != "" {
+		for i := range result {
+			item := &result[i]
+			if len(item.UserGroupPrices) > 0 {
+				if p, ok := item.UserGroupPrices[targetGroup]; ok {
+					item.ModelPrice = p
+				}
+			}
+		}
+	}
 	return result
 }
 
 func GetPricing(c *gin.Context) {
 	pricing := model.GetPricing()
 	userId, exists := c.Get("id")
-	role := c.GetInt("role")
-	isAdmin := role >= common.RoleAdminUser
+	usableGroup := map[string]string{}
 	groupRatio := map[string]float64{}
-	for s, f := range ratio_setting.GetGroupRatioCopy() {
-		groupRatio[s] = f
-	}
+	maps.Copy(groupRatio, ratio_setting.GetGroupRatioCopy())
 	var group string
 	userSetting := dto.UserSetting{}
 	if exists {
@@ -99,27 +122,11 @@ func GetPricing(c *gin.Context) {
 				groupRatio[g] = service.GetUserGroupRatioWithSetting(userSetting, group, g)
 			}
 		}
-		if !isAdmin {
-			user, err := model.GetUserById(userId.(int), false)
-			if err == nil && user.Role >= common.RoleAdminUser {
-				isAdmin = true
-			}
-		}
 	}
-	pricing = applyUserModelPriceRules(pricing, userSetting)
 
-	usableGroup := map[string]string{}
-	if isAdmin {
-		for groupName := range ratio_setting.GetGroupRatioCopy() {
-			usableGroup[groupName] = setting.GetUsableGroupDescription(groupName)
-		}
-		for _, groupName := range service.ParseUserGroups(group) {
-			if _, ok := usableGroup[groupName]; !ok {
-				usableGroup[groupName] = setting.GetUsableGroupDescription(groupName)
-			}
-		}
-	} else {
-		usableGroup = service.GetUserUsableGroups(group)
+	isAdmin := c.GetInt("role") >= common.RoleAdminUser
+	if !isAdmin {
+		usableGroup = service.GetUserUsableGroupsWithSetting(userSetting, group)
 		pricing = filterPricingByUsableGroups(pricing, usableGroup)
 		// check groupRatio contains usableGroup
 		for group := range ratio_setting.GetGroupRatioCopy() {
@@ -127,7 +134,12 @@ func GetPricing(c *gin.Context) {
 				delete(groupRatio, group)
 			}
 		}
+	} else {
+		for group := range ratio_setting.GetGroupRatioCopy() {
+			usableGroup[group] = setting.GetUsableGroupDescription(group)
+		}
 	}
+	pricing = applyUserModelPriceRules(pricing, userSetting, group)
 
 	c.JSON(200, gin.H{
 		"success":            true,

@@ -8,7 +8,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -22,14 +21,14 @@ func CanvasTokenNameAuth() gin.HandlerFunc {
 			tokenName = strings.TrimSpace(c.GetHeader("X-New-Api-Token-Name"))
 		}
 		if tokenName == "" {
-			abortWithOpenAiMessage(c, http.StatusBadRequest, "missing X-NewAPI-Token-Name header", types.ErrorCodeInvalidRequest)
+			abortWithOpenAiMessage(c, http.StatusBadRequest, "missing X-NewAPI-Token-Name header")
 			return
 		}
 
 		token, err := model.GetUsableTokenByName(userId, tokenName)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				abortWithOpenAiMessage(c, http.StatusUnauthorized, "token name is invalid or unavailable", types.ErrorCodeInvalidRequest)
+				abortWithOpenAiMessage(c, http.StatusUnauthorized, "token name is invalid or unavailable")
 			} else {
 				common.SysLog("CanvasTokenNameAuth GetUsableTokenByName error: " + err.Error())
 				abortWithOpenAiMessage(c, http.StatusInternalServerError, common.TranslateMessage(c, i18n.MsgDatabaseError))

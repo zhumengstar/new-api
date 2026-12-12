@@ -4,15 +4,17 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -34,21 +36,105 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
+	countGeminiBillableFunctionCalls(info, &geminiResponse)
 
-	if len(geminiResponse.Candidates) == 0 && geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
-		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
-	}
+	isSafetyBlock := false
+	var blockReason string
+	var finishMsg *string
+	hasRealOutput := hasRealGeminiCandidateOutput(&geminiResponse)
 
-	if IsImageGenerationModel(info) {
-		images := collectGeminiInlineImages(&geminiResponse)
-		if len(images) == 0 {
-			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_native_image_empty_or_blocked")
-			return nil, NewImageModerationRejectError()
+	if geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil && IsGeminiBlockReason(*geminiResponse.PromptFeedback.BlockReason) {
+		isSafetyBlock = true
+		blockReason = *geminiResponse.PromptFeedback.BlockReason
+		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", blockReason))
+	} else {
+		for _, cand := range geminiResponse.Candidates {
+			if cand.FinishReason != nil && IsGeminiBlockReason(*cand.FinishReason) {
+				isSafetyBlock = true
+				blockReason = *cand.FinishReason
+				finishMsg = cand.FinishMessage
+				common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", blockReason))
+				break
+			}
 		}
 	}
 
-	// 计算使用量（基于 UsageMetadata）
-	usage := buildUsageFromGeminiMetadata(geminiResponse.UsageMetadata, info.GetEstimatePromptTokens())
+	if len(geminiResponse.Candidates) == 0 {
+		if isSafetyBlock {
+			refusalText := FormatGeminiBlockRefusalText(blockReason, finishMsg)
+			safetyReason := blockReason
+			geminiResponse.Candidates = []dto.GeminiChatCandidate{
+				{
+					Content: dto.GeminiChatContent{
+						Role: "model",
+						Parts: []dto.GeminiPart{
+							{Text: refusalText},
+						},
+					},
+					FinishReason: &safetyReason,
+				},
+			}
+			newBody, errMarshal := common.Marshal(&geminiResponse)
+			if errMarshal == nil {
+				responseBody = newBody
+			}
+			usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
+			zeroBillingUsageCompletion(&usage)
+			service.IOCopyBytesGracefully(c, resp, responseBody)
+			return &usage, nil
+		}
+		isClientTimeout := service.IsClientCanceled(c, nil) ||
+			(c.Request != nil && c.Request.Context().Err() != nil) ||
+			(info != nil && !info.StartTime.IsZero() && time.Since(info.StartTime) >= 150*time.Second)
+		if isClientTimeout {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "client_canceled")
+		} else {
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
+		}
+		service.IOCopyBytesGracefully(c, resp, responseBody)
+		return nil, nil
+	}
+
+	// 如果命中审查且 content 为空，回填明确拒绝文本，拒绝白屏空回
+	if isSafetyBlock {
+		modified := false
+		for i := range geminiResponse.Candidates {
+			cand := &geminiResponse.Candidates[i]
+			if len(cand.Content.Parts) == 0 && cand.FinishReason != nil && IsGeminiBlockReason(*cand.FinishReason) {
+				cand.Content.Role = "model"
+				cand.Content.Parts = []dto.GeminiPart{
+					{Text: FormatGeminiBlockRefusalText(*cand.FinishReason, cand.FinishMessage)},
+				}
+				modified = true
+			}
+		}
+		if modified {
+			newBody, errMarshal := common.Marshal(&geminiResponse)
+			if errMarshal == nil {
+				responseBody = newBody
+			}
+		}
+	}
+
+	// 如果上游返回了内联生成图片但漏算了图片档位基础 Token（如 nano-banana-2 仅上报思考 Token），自动补齐并同步回写响应体
+	if !isSafetyBlock && ensureGeminiInlineImageUsageMetadata(&geminiResponse) {
+		if newBody, errMarshal := common.Marshal(&geminiResponse); errMarshal == nil {
+			responseBody = newBody
+		}
+	}
+
+	// 计算使用量（优先上游 UsageMetadata，缺失时本地估算并保留 Gemini 计费语义）
+	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
+	if isSafetyBlock && !hasRealOutput {
+		zeroBillingUsageCompletion(&usage)
+	}
+
+	if usage.CompletionTokens == 0 {
+		logger.LogWarn(c, fmt.Sprintf("GEMINI_NATIVE_ZERO_TOKEN_DEBUG: req_id=%s, model=%s, candidates_count=%d, has_usage=%v, prompt_tok=%d, cand_tok=%d, body=%s",
+			c.GetString(common.RequestIdKey), info.UpstreamModelName, len(geminiResponse.Candidates),
+			geminiResponse.HasUsageMetadata, geminiResponse.UsageMetadata.PromptTokenCount, geminiResponse.UsageMetadata.CandidatesTokenCount,
+			string(responseBody)))
+	}
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
@@ -89,13 +175,25 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	helper.SetEventStreamHeaders(c)
 
-	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
 		err := helper.StringData(c, data)
 		if err != nil {
 			logger.LogError(c, "failed to write stream data: "+err.Error())
 			return false
 		}
 		info.SendResponseCount++
+		info.MarkStreamContentSent()
 		return true
 	})
+	if err != nil {
+		return usage, err
+	}
+	if !info.HasStreamContentSent() && strings.Contains(common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason), "gemini_block_reason=") {
+		return usage, types.NewOpenAIError(
+			fmt.Errorf("gemini safety block: %s", common.GetContextKeyString(c, constant.ContextKeyAdminRejectReason)),
+			types.ErrorCodePromptBlocked,
+			http.StatusBadRequest,
+		)
+	}
+	return usage, nil
 }

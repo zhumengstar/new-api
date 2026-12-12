@@ -1,93 +1,18 @@
 package service
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/types"
 )
 
 func formatNotifyType(channelId int, status int) string {
 	return fmt.Sprintf("%s_%d_%d", dto.NotifyTypeChannelUpdate, channelId, status)
-}
-
-const (
-	channelConsecutiveErrorCountKey = "consecutive_error_count"
-	channelConsecutiveErrorLastKey  = "consecutive_error_last"
-	channelConsecutiveErrorLimit    = 3
-)
-
-func getChannelConsecutiveErrorCount(otherInfo map[string]interface{}) int {
-	if otherInfo == nil {
-		return 0
-	}
-	switch v := otherInfo[channelConsecutiveErrorCountKey].(type) {
-	case int:
-		return v
-	case int64:
-		return int(v)
-	case float64:
-		return int(v)
-	case json.Number:
-		count, _ := v.Int64()
-		return int(count)
-	default:
-		return 0
-	}
-}
-
-func RecordChannelFailureAndMaybeDisable(channelError types.ChannelError, err *types.NewAPIError) bool {
-	if !channelError.AutoBan || !ShouldDisableChannel(err) {
-		return false
-	}
-
-	channel, getErr := model.GetChannelById(channelError.ChannelId, true)
-	if getErr != nil {
-		common.SysLog(fmt.Sprintf("failed to record channel consecutive error: channel_id=%d, error=%v", channelError.ChannelId, getErr))
-		return false
-	}
-
-	info := channel.GetOtherInfo()
-	count := getChannelConsecutiveErrorCount(info) + 1
-	info[channelConsecutiveErrorCountKey] = count
-	info[channelConsecutiveErrorLastKey] = err.ErrorWithStatusCode()
-	channel.SetOtherInfo(info)
-	if saveErr := channel.SaveWithoutKey(); saveErr != nil {
-		common.SysLog(fmt.Sprintf("failed to save channel consecutive error count: channel_id=%d, count=%d, error=%v", channelError.ChannelId, count, saveErr))
-		return false
-	}
-
-	if count < channelConsecutiveErrorLimit {
-		common.SysLog(fmt.Sprintf("通道「%s」（#%d）连续错误 %d/%d，暂不禁用，原因：%s", channelError.ChannelName, channelError.ChannelId, count, channelConsecutiveErrorLimit, err.ErrorWithStatusCode()))
-		return false
-	}
-
-	DisableChannel(channelError, fmt.Sprintf("连续错误 %d 次，最后错误：%s", count, err.ErrorWithStatusCode()))
-	return true
-}
-
-func ClearChannelConsecutiveErrors(channelId int) {
-	channel, err := model.GetChannelById(channelId, true)
-	if err != nil {
-		return
-	}
-	info := channel.GetOtherInfo()
-	if _, ok := info[channelConsecutiveErrorCountKey]; !ok {
-		if _, ok := info[channelConsecutiveErrorLastKey]; !ok {
-			return
-		}
-	}
-	delete(info, channelConsecutiveErrorCountKey)
-	delete(info, channelConsecutiveErrorLastKey)
-	channel.SetOtherInfo(info)
-	if saveErr := channel.SaveWithoutKey(); saveErr != nil {
-		common.SysLog(fmt.Sprintf("failed to clear channel consecutive error count: channel_id=%d, error=%v", channelId, saveErr))
-	}
 }
 
 // disable & notify
@@ -124,11 +49,17 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	if err.IsLocalUserQuotaError() {
+		return false
+	}
 	if types.IsChannelError(err) {
 		return true
 	}
 	if types.IsSkipRetryError(err) {
 		return false
+	}
+	if err.GetErrorCode() == types.ErrorCodeInsufficientUserQuota || types.IsChannelBalanceExhaustedMessage(err.Error()) {
+		return true
 	}
 	if operation_setting.ShouldDisableByStatusCode(err.StatusCode) {
 		return true
@@ -137,6 +68,36 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	lowerMessage := strings.ToLower(err.Error())
 	search, _ := AcSearch(lowerMessage, operation_setting.AutomaticDisableKeywords, true)
 	return search
+}
+
+// IsFastCircuitError identifies failures that should not consume the rolling
+// threshold: credentials and explicit quota/auth failures are deterministic.
+func IsFastCircuitError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	if err.IsLocalUserQuotaError() {
+		return false
+	}
+	if err.GetErrorCode() == types.ErrorCodeChannelInvalidKey || err.GetErrorCode() == types.ErrorCodeInsufficientUserQuota || err.StatusCode == 402 {
+		return true
+	}
+	if types.IsChannelBalanceExhaustedMessage(err.Error()) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"invalid api key", "invalid token", "authentication failed", "unauthorized",
+		"insufficient quota", "insufficient balance", "余额不足", "额度不足",
+		"proxy_generation_disabled", "generatecontent is not supported", "streamgeneratecontent is not supported",
+		"proxyunarycall", "proxystreamcall",
+		"已达到总请求数限制", "总请求数限制", "最多请求",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func ShouldEnableChannel(newAPIError *types.NewAPIError, status int) bool {
@@ -151,3 +112,78 @@ func ShouldEnableChannel(newAPIError *types.NewAPIError, status int) bool {
 	}
 	return true
 }
+
+// IsChannelWithCost 判定渠道是否为带成本的渠道（即外采/付费商业 API，非本地部署的自有零成本自建号池）
+func IsChannelWithCost(channel *model.Channel, group string, modelName string) bool {
+	if channel == nil {
+		return false
+	}
+
+	baseURL := strings.ToLower(strings.TrimSpace(channel.GetBaseURL()))
+	channelName := strings.ToLower(strings.TrimSpace(channel.Name))
+
+	// 1. 显式渠道成本与价格配置
+	if channel.InputPrice > 0 || channel.OutputPrice > 0 || channel.CostTier > 0 {
+		return true
+	}
+	if channel.ChannelRatio != nil && *channel.ChannelRatio > 0 {
+		return true
+	}
+
+	// 2. 本地自建自有号池特征判定（CLIProxyAPI / GPM 自建号池无外采成本，需重点保护防封号）
+	isSelfHosted := strings.Contains(baseURL, "147.124.216.251") ||
+		strings.Contains(baseURL, "127.0.0.1") ||
+		strings.Contains(baseURL, "localhost") ||
+		strings.Contains(baseURL, "::1") ||
+		strings.Contains(channelName, "自有") ||
+		strings.Contains(channelName, "自己")
+
+	// 3. 关联的来源成本档案 (upstream_sources)
+	profiles := model.GetCachedUpstreamSourceProfiles()
+	if len(profiles) > 0 && baseURL != "" {
+		cleanKey := model.ExtractCanonicalSiteKey(baseURL, "")
+		if prof, ok := profiles[cleanKey]; ok {
+			// 渠道专属倍率
+			if r, exists := prof.ChannelCostRatios[channel.Id]; exists && r > 0 {
+				return true
+			}
+			// 分组专属倍率
+			if group != "" {
+				if r, exists := prof.GroupCostRatios[group]; exists && r > 0 {
+					return true
+				}
+				chGroupKey := fmt.Sprintf("ch#%d-%s", channel.Id, group)
+				if r, exists := prof.GroupCostRatios[chGroupKey]; exists && r > 0 {
+					return true
+				}
+			}
+			// 模型专属规则
+			for _, rule := range prof.ModelCostRules {
+				if (rule.Group == "*" || rule.Group == group) && (rule.CostRatio > 0 || rule.Price > 0 || rule.InputPrice > 0) {
+					for _, m := range rule.Models {
+						if m == "*" || strings.EqualFold(m, modelName) {
+							return true
+						}
+					}
+				}
+			}
+			// 默认成本倍率
+			if prof.DefaultCostRatio > 0 {
+				return true
+			}
+		}
+	}
+
+	// 若判定为自有号池且无任何上述显式正向成本配置，则为不带成本
+	if isSelfHosted {
+		return false
+	}
+
+	// 否则，任何非本机自建的外采第三方商业 API（有独立的外部公网商业域名，如 api.terrakinc.com, aiwenxiu.xyz 等），均属于带成本渠道
+	if baseURL != "" && strings.HasPrefix(baseURL, "http") {
+		return true
+	}
+
+	return false
+}
+

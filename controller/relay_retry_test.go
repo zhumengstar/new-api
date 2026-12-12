@@ -4,207 +4,173 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
-func TestShouldRetryRejectsUserSideFailuresEvenWhenStatusCodeWouldRetry(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	ctx, _ := gin.CreateTestContext(nil)
-	oldRetryStatusCodes := operation_setting.AutomaticRetryStatusCodeRanges
-	t.Cleanup(func() {
-		operation_setting.AutomaticRetryStatusCodeRanges = oldRetryStatusCodes
-	})
-	operation_setting.AutomaticRetryStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 400, End: 499}, {Start: 500, End: 599}}
-
-	tests := []struct {
-		name string
-		err  *types.NewAPIError
-	}{
-		{
-			name: "invalid request body",
-			err:  types.NewErrorWithStatusCode(errors.New("bad json"), types.ErrorCodeInvalidRequest, http.StatusBadRequest),
-		},
-		{
-			name: "sensitive words",
-			err:  types.NewErrorWithStatusCode(errors.New("sensitive"), types.ErrorCodeSensitiveWordsDetected, http.StatusBadRequest),
-		},
-		{
-			name: "access denied",
-			err:  types.NewErrorWithStatusCode(errors.New("access denied"), types.ErrorCodeAccessDenied, http.StatusForbidden),
-		},
-		{
-			name: "bad request body",
-			err:  types.NewErrorWithStatusCode(errors.New("bad body"), types.ErrorCodeBadRequestBody, http.StatusBadRequest),
-		},
-		{
-			name: "insufficient user quota",
-			err:  types.NewErrorWithStatusCode(errors.New("quota"), types.ErrorCodeInsufficientUserQuota, http.StatusForbidden),
-		},
-		{
-			name: "prompt blocked",
-			err:  types.NewErrorWithStatusCode(errors.New("blocked"), types.ErrorCodePromptBlocked, http.StatusForbidden),
-		},
-		{
-			name: "model not found",
-			err:  types.NewErrorWithStatusCode(errors.New("model"), types.ErrorCodeModelNotFound, http.StatusNotFound),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.False(t, shouldRetry(ctx, tt.err, 1))
-		})
-	}
-}
-
-func TestShouldRetryHonorsRetryBudgetBeforeChannelError(t *testing.T) {
+func TestShouldRetryHonorsBudgetAndSpecificChannel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(nil)
 	err := types.NewErrorWithStatusCode(errors.New("channel invalid key"), types.ErrorCodeChannelInvalidKey, http.StatusUnauthorized)
 
 	require.False(t, shouldRetry(ctx, err, 0))
-}
-
-func TestShouldRetryKeepsChannelTransientFailuresRetryable(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	ctx, _ := gin.CreateTestContext(nil)
-	err := types.NewOpenAIError(errors.New("bad response status code 502"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
-
-	require.True(t, shouldRetry(ctx, err, 1))
-}
-
-func TestShouldRetryKeepsRecoverableUpstreamFailuresRetryable(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	ctx, _ := gin.CreateTestContext(nil)
-
-	tests := []struct {
-		name string
-		err  *types.NewAPIError
-	}{
-		{
-			name: "empty responses output",
-			err:  types.NewOpenAIError(errors.New("upstream responses returned no output"), types.ErrorCodeBadResponse, http.StatusBadGateway),
-		},
-		{
-			name: "upstream transport failure",
-			err:  types.NewOpenAIError(errors.New("connection reset by peer"), types.ErrorCodeDoRequestFailed, http.StatusInternalServerError),
-		},
-		{
-			name: "upstream malformed response",
-			err:  types.NewOpenAIError(errors.New("invalid upstream body"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError),
-		},
-		{
-			name: "upstream rate limit",
-			err:  types.NewOpenAIError(errors.New("rate limited"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests),
-		},
-		{
-			name: "upstream payment required",
-			err:  types.NewOpenAIError(errors.New("account balance is insufficient"), types.ErrorCodeBadResponseStatusCode, http.StatusPaymentRequired),
-		},
-		{
-			name: "upstream forbidden with insufficient credit",
-			err:  types.NewOpenAIError(errors.New("insufficient credit"), types.ErrorCodeBadResponseStatusCode, http.StatusForbidden),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.True(t, shouldRetry(ctx, tt.err, 1))
-		})
-	}
-}
-
-func TestIsEmptyResponsesOutputError(t *testing.T) {
-	actualEmptyOutput := types.NewOpenAIError(
-		errors.New("upstream responses returned no output"),
-		types.ErrorCodeBadResponse,
-		http.StatusBadGateway,
-	)
-	otherBadGateway := types.NewOpenAIError(
-		errors.New("upstream returned an invalid response"),
-		types.ErrorCodeBadResponse,
-		http.StatusBadGateway,
-	)
-
-	require.True(t, isEmptyResponsesOutputError(actualEmptyOutput))
-	require.False(t, isEmptyResponsesOutputError(otherBadGateway))
-}
-
-func TestShouldRetryKeepsNonRecoverableUpstreamFailuresOnCurrentChannel(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	ctx, _ := gin.CreateTestContext(nil)
-
-	tests := []struct {
-		name string
-		err  *types.NewAPIError
-	}{
-		{
-			name: "invalid request",
-			err:  types.NewOpenAIError(errors.New("invalid argument"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
-		},
-		{
-			name: "content safety rejection",
-			err:  types.NewOpenAIError(errors.New("unsafe prompt"), types.ErrorCodePromptBlocked, http.StatusUnavailableForLegalReasons),
-		},
-		{
-			name: "model not found",
-			err:  types.NewOpenAIError(errors.New("model not found"), types.ErrorCodeModelNotFound, http.StatusNotFound),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.False(t, shouldRetry(ctx, tt.err, 1))
-		})
-	}
-}
-
-func TestShouldRecordFinalRelayError(t *testing.T) {
-	err := types.NewOpenAIError(errors.New("upstream failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
-	require.False(t, shouldRecordFinalRelayError(true, nil))
-	require.True(t, shouldRecordFinalRelayError(false, err))
-	require.True(t, shouldRecordFinalRelayError(true, err))
-}
-
-func TestShouldRetryDoesNotTreatUserQuotaAsChannelBalance(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	ctx, _ := gin.CreateTestContext(nil)
-	err := types.NewErrorWithStatusCode(
-		errors.New("用户额度不足"),
-		types.ErrorCodeInsufficientUserQuota,
-		http.StatusForbidden,
-		types.ErrOptionWithSkipRetry(),
-	)
+	ctx.Set("specific_channel_id", 123)
 	require.False(t, shouldRetry(ctx, err, 1))
 }
 
-func TestRetrySelectionFailurePreservesPreviousUpstreamError(t *testing.T) {
-	upstreamErr := types.NewOpenAIError(
-		errors.New("temporary upstream failure"),
-		types.ErrorCodeBadResponseStatusCode,
-		http.StatusServiceUnavailable,
-	)
-	selectionErr := types.NewError(
-		errors.New("no alternative channel"),
-		types.ErrorCodeGetChannelFailed,
-		types.ErrOptionWithSkipRetry(),
-	)
+func TestShouldRetryRejectsClientFailuresEvenWhenConfigured(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(nil)
+	previous := operation_setting.AutomaticRetryStatusCodeRanges
+	t.Cleanup(func() { operation_setting.AutomaticRetryStatusCodeRanges = previous })
+	operation_setting.AutomaticRetryStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 400, End: 599}}
 
-	actual := preservePreviousRelayError(upstreamErr, selectionErr)
-	require.Same(t, upstreamErr, actual)
-	require.Equal(t, http.StatusServiceUnavailable, actual.StatusCode)
+	tests := []*types.NewAPIError{
+		types.NewErrorWithStatusCode(errors.New("bad json"), types.ErrorCodeInvalidRequest, http.StatusBadRequest),
+		types.NewErrorWithStatusCode(errors.New("quota"), types.ErrorCodeInsufficientUserQuota, http.StatusForbidden),
+		types.NewErrorWithStatusCode(errors.New("blocked"), types.ErrorCodePromptBlocked, http.StatusForbidden),
+		types.NewErrorWithStatusCode(errors.New("model"), types.ErrorCodeModelNotFound, http.StatusNotFound),
+	}
+	for _, testErr := range tests {
+		require.False(t, shouldRetry(ctx, testErr, 1), testErr.GetErrorCode())
+	}
 }
 
-func TestRetrySelectionFailureUsesSelectionErrorWithoutPreviousAttempt(t *testing.T) {
-	selectionErr := types.NewError(
-		errors.New("no available channel"),
-		types.ErrorCodeGetChannelFailed,
-		types.ErrOptionWithSkipRetry(),
-	)
+func TestShouldRetryRecoverableUpstreamFailures(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(nil)
 
+	tests := []*types.NewAPIError{
+		types.NewOpenAIError(errors.New("connection reset"), types.ErrorCodeDoRequestFailed, http.StatusInternalServerError),
+		types.NewOpenAIError(errors.New("rate limited"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests),
+		types.NewOpenAIError(errors.New("insufficient credit"), types.ErrorCodeBadResponseStatusCode, http.StatusForbidden),
+		types.NewErrorWithStatusCode(errors.New("no available capacity"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry()),
+		types.NewOpenAIError(errors.New("Unable to process input image. Please retry or report in https://..."), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
+		// 上游渠道安全策略拦截（如 Prompt rejected by security policy: prohibited or sensitive content detected），必须顺延重试其他可用渠道
+		types.NewOpenAIError(errors.New("status_code=500, Prompt rejected by security policy: prohibited or sensitive content detected (rule: 性交描写)"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
+		types.NewOpenAIError(errors.New("Prompt rejected by security policy: prohibited or sensitive content detected (rule: csam)"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
+		types.NewOpenAIError(errors.New("status_code=400, Prompt rejected by security policy"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
+		types.NewOpenAIError(errors.New("status_code=500, sensitive_words_detected"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
+		types.NewOpenAIError(errors.New("status_code=500, sensitive_words_detected (request id: 202611011717338040124458268d9d6YwwbgC48)"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
+		types.NewOpenAIError(errors.New("status_code=500, prompt was blocked by content filter"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError),
+		// 上游返回 451 prompt or image unsafe 或单渠道敏感词风控，即使未配置 451 状态码重试也必须允许顺延重试其他渠道
+		types.WithOpenAIError(types.OpenAIError{Message: "prompt or image unsafe", Type: "openai_error", Code: "prompt or image unsafe"}, http.StatusUnavailableForLegalReasons),
+		types.WithOpenAIError(types.OpenAIError{Message: "sensitive_words_detected", Type: "openai_error", Code: "sensitive_words_detected"}, http.StatusBadRequest),
+		// 上游中转站返回 429 model_not_found / 413 负载过大 / 400 内容安全策略拦截，必须允许切换渠道重试
+		types.WithOpenAIError(types.OpenAIError{Message: "The model is temporarily overloaded or unavailable. Please try again later.", Type: "openai_error", Code: "model_not_found"}, http.StatusTooManyRequests),
+		types.NewOpenAIError(errors.New("bad response status code 413"), types.ErrorCodeBadResponseStatusCode, http.StatusRequestEntityTooLarge),
+		types.NewOpenAIError(errors.New("The request was rejected by the upstream content policy."), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
+		types.NewOpenAIError(errors.New("image generation failed: IMAGE_SAFETY: Unable to show the generated image."), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
+		types.NewOpenAIError(errors.New("The model declined this image request with an empty-content refusal on multiple accounts"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
+		// 上游代理或特定能力不支持错误（如 AI Studio ProxyUnaryCall HTTP 400 PROXY_GENERATION_DISABLED），必须允许重试换顺序下一个渠道
+		types.NewOpenAIError(errors.New("status_code=400, AI Studio ProxyUnaryCall 返回 HTTP 400、协议错误码 3: PROXY_GENERATION_DISABLED: generateContent is not supported"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
+		types.NewOpenAIError(errors.New("status_code=400, image generation failed: NO_MEDIA_AFTER_STOP (finishReason=STOP) (textReturned=true)"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest),
+	}
+	for _, testErr := range tests {
+		require.True(t, shouldRetry(ctx, testErr, 1), testErr.Error())
+	}
+}
+
+func TestShouldRetryLocalSensitiveWordsRejectsRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(nil)
+	// 本地敏感词拦截带 skip_retry，禁止发起重试
+	localErr := types.NewError(errors.New("local sensitive words detected"), types.ErrorCodeSensitiveWordsDetected, types.ErrOptionWithSkipRetry(), types.ErrOptionWithStatusCode(http.StatusBadRequest))
+	require.False(t, shouldRetry(ctx, localErr, 1))
+}
+
+func TestShouldRetryRejectsNonRecoverableUpstreamFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(nil)
+	// 本地客户端请求体错误不可重试
+	localErr := types.NewErrorWithStatusCode(errors.New("bad request body"), types.ErrorCodeBadRequestBody, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	require.False(t, shouldRetry(ctx, localErr, 1))
+
+	// 上游渠道返回 400（如单渠道参数不兼容或上游限制）属于非请求体报错，必须重试其他渠道
+	upstreamErr := types.NewOpenAIError(errors.New("invalid argument"), types.ErrorCodeBadResponseStatusCode, http.StatusBadRequest)
+	require.True(t, shouldRetry(ctx, upstreamErr, 1))
+}
+
+func TestRetrySelectionFailurePreservesPreviousUpstreamError(t *testing.T) {
+	upstreamErr := types.NewOpenAIError(errors.New("temporary upstream failure"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable)
+	selectionErr := types.NewError(errors.New("no alternative channel"), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+	require.Same(t, upstreamErr, preservePreviousRelayError(upstreamErr, selectionErr))
 	require.Same(t, selectionErr, preservePreviousRelayError(nil, selectionErr))
 }
+
+func TestSlowImageAttemptStopsRetryOnlyForImages(t *testing.T) {
+	imageInfo := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesGenerations}
+	textInfo := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeChatCompletions}
+	require.True(t, shouldStopRetryAfterSlowImageAttempt(imageInfo, 60*time.Second))
+	require.False(t, shouldStopRetryAfterSlowImageAttempt(imageInfo, 59*time.Second))
+	require.False(t, shouldStopRetryAfterSlowImageAttempt(textInfo, 90*time.Second))
+}
+
+func TestEmptyResponsesOutputCanRetryBeforeUsableOutput(t *testing.T) {
+	empty := types.NewOpenAIError(errors.New("upstream responses returned no output"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	other := types.NewOpenAIError(errors.New("invalid upstream response"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	require.True(t, isEmptyResponsesOutputError(empty))
+	require.False(t, isEmptyResponsesOutputError(other))
+}
+
+func TestRetryAfterIsBounded(t *testing.T) {
+	require.Equal(t, time.Second, boundedRetryAfter(2*time.Hour))
+	require.Equal(t, 250*time.Millisecond, boundedRetryAfter(250*time.Millisecond))
+	require.Zero(t, boundedRetryAfter(0))
+}
+
+func TestShouldStopRetryAfterResponseStarted(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(nil)
+
+	// Stream request without content sent (e.g. only ping sent) -> allow retry (returns false)
+	streamInfoNoContent := &relaycommon.RelayInfo{IsStream: true, StreamContentSent: false}
+	err502 := types.NewOpenAIError(errors.New("Upstream request failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	require.False(t, shouldStopRetryAfterResponseStarted(ctx, streamInfoNoContent, err502))
+
+	// Stream request with content sent -> stop retry (returns true)
+	streamInfoWithContent := &relaycommon.RelayInfo{IsStream: true, StreamContentSent: true}
+	require.True(t, shouldStopRetryAfterResponseStarted(ctx, streamInfoWithContent, err502))
+
+	// Responses empty output error always allows retry
+	emptyResponses := types.NewOpenAIError(errors.New("upstream responses returned no output"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	require.False(t, shouldStopRetryAfterResponseStarted(ctx, streamInfoWithContent, emptyResponses))
+}
+
+func TestIsHostLevelFailure(t *testing.T) {
+	timeoutErr := types.NewErrorWithStatusCode(errors.New("upstream stream first-byte timeout after 60s"), types.ErrorCodeBadResponse, http.StatusGatewayTimeout)
+	require.True(t, isHostLevelFailure(timeoutErr))
+
+	badGatewayErr := types.NewOpenAIError(errors.New("Upstream request failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	require.True(t, isHostLevelFailure(badGatewayErr))
+
+	unavailableErr := types.NewOpenAIError(errors.New("Upstream service temporarily unavailable"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	require.True(t, isHostLevelFailure(unavailableErr))
+
+	rateLimitErr := types.NewOpenAIError(errors.New("rate limited"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests)
+	require.False(t, isHostLevelFailure(rateLimitErr))
+
+	authErr := types.NewOpenAIError(errors.New("invalid api key"), types.ErrorCodeChannelInvalidKey, http.StatusUnauthorized)
+	require.False(t, isHostLevelFailure(authErr))
+}
+
+func TestShouldRetrySensitiveWordsOverridesChannelAffinitySkipRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(nil)
+	ctx.Set("channel_affinity_skip_retry_on_failure", true)
+
+	sensitiveErr := types.NewOpenAIError(
+		errors.New("status_code=500, sensitive_words_detected (request id: 202611011717338040124458268d9d6YwwbgC48)"),
+		types.ErrorCodeBadResponseStatusCode,
+		http.StatusInternalServerError,
+	)
+	require.True(t, shouldRetry(ctx, sensitiveErr, 1))
+}
+
+

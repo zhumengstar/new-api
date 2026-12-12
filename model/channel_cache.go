@@ -13,22 +13,37 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
 var group2model2channels map[string]map[string][]int // enabled channel
 var channelsIDM map[int]*Channel                     // all channels include disabled
+// group2userRestricted tracks whether a user has designated/restricted channels in group.
+// group -> userId -> bool
+var group2userRestricted map[string]map[int]bool
+// group2userAllowedChannels tracks which channels a restricted user is allowed to access in group.
+// group -> userId -> map[channelId]bool
+var group2userAllowedChannels map[string]map[int]map[int]bool
+// group2userModel2channels tracks dedicated model channels for restricted users in group (regardless of channel status).
+// group -> userId -> model -> sorted []channelId
+var group2userModel2channels map[string]map[int]map[string][]int
+// groupRestrictedChannels tracks all channel IDs in group that have AllowedUserIds configured.
+// group -> map[channelId]bool
+var groupRestrictedChannels map[string]map[int]bool
 // channel2advancedCustomConfig caches parsed Advanced Custom (type 58) configs so
 // path-aware selection avoids re-parsing JSON per request. Refreshed on full sync.
-var channel2advancedCustomConfig map[int]*dto.AdvancedCustomConfig
+var channel2advancedCustomConfig map[int]*kitdto.AdvancedCustomConfig
 var channelSyncLock sync.RWMutex
 
 func InitChannelCache() {
 	if !common.MemoryCacheEnabled {
+		InvalidatePricingCache()
+		rebuildTaskAliasView()
 		return
 	}
 	newChannelId2channel := make(map[int]*Channel)
-	newChannel2advancedCustomConfig := make(map[int]*dto.AdvancedCustomConfig)
+	newChannel2advancedCustomConfig := make(map[int]*kitdto.AdvancedCustomConfig)
 	var channels []*Channel
 	DB.Find(&channels)
 	for _, channel := range channels {
@@ -46,37 +61,143 @@ func InitChannelCache() {
 		groups[ability.Group] = true
 	}
 	newGroup2model2channels := make(map[string]map[string][]int)
+	newGroup2userRestricted := make(map[string]map[int]bool)
+	newGroup2userAllowedChannels := make(map[string]map[int]map[int]bool)
+	newGroup2userModel2channels := make(map[string]map[int]map[string][]int)
+	newGroupRestrictedChannels := make(map[string]map[int]bool)
+	newGroup2userAllowPublic := make(map[string]map[int]bool)
 	for group := range groups {
 		newGroup2model2channels[group] = make(map[string][]int)
+		newGroup2userRestricted[group] = make(map[int]bool)
+		newGroup2userAllowedChannels[group] = make(map[int]map[int]bool)
+		newGroup2userModel2channels[group] = make(map[int]map[string][]int)
+		newGroupRestrictedChannels[group] = make(map[int]bool)
+		newGroup2userAllowPublic[group] = make(map[int]bool)
 	}
 	for _, channel := range channels {
-		if channel.Status != common.ChannelStatusEnabled {
-			continue // skip disabled channels
-		}
-		groups := strings.Split(channel.Group, ",")
-		for _, group := range groups {
-			models := strings.Split(channel.Models, ",")
-			for _, model := range models {
-				if _, ok := newGroup2model2channels[group][model]; !ok {
-					newGroup2model2channels[group][model] = make([]int, 0)
+		otherSettings := channel.GetOtherSettings()
+		allowedUsers := otherSettings.AllowedUserIds
+		allowBindUsersOtherChannels := otherSettings.AllowBindUsersOtherChannels
+		allowOtherUsers := otherSettings.AllowOtherUsers
+		groups := strings.SplitSeq(channel.Group, ",")
+		for group := range groups {
+			group = strings.TrimSpace(group)
+			if group == "" {
+				continue
+			}
+			// 1. 公共渠道池：未配置专属客户的启用渠道，或显式开启了 AllowOtherUsers（允许其他用户请求本渠道）的启用渠道进入公共池
+			if channel.Status == common.ChannelStatusEnabled && (len(allowedUsers) == 0 || allowOtherUsers) {
+				if newGroup2model2channels[group] == nil {
+					newGroup2model2channels[group] = make(map[string][]int)
 				}
-				newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channel.Id)
+				models := channel.GetRoutableModels()
+				for _, model := range models {
+					if _, ok := newGroup2model2channels[group][model]; !ok {
+						newGroup2model2channels[group][model] = make([]int, 0)
+					}
+					newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channel.Id)
+				}
+			}
+
+			// 2. 指定受限用户池：配置了专属指定用户的渠道
+			if len(allowedUsers) > 0 {
+				if newGroup2userRestricted[group] == nil {
+					newGroup2userRestricted[group] = make(map[int]bool)
+					newGroup2userAllowedChannels[group] = make(map[int]map[int]bool)
+					newGroup2userModel2channels[group] = make(map[int]map[string][]int)
+					newGroupRestrictedChannels[group] = make(map[int]bool)
+				}
+				if newGroup2userAllowPublic[group] == nil {
+					newGroup2userAllowPublic[group] = make(map[int]bool)
+				}
+				if !allowOtherUsers {
+					newGroupRestrictedChannels[group][channel.Id] = true
+				}
+				models := channel.GetRoutableModels()
+				for _, uid := range allowedUsers {
+					if uid > 0 {
+						newGroup2userRestricted[group][uid] = true
+						if allowBindUsersOtherChannels {
+							newGroup2userAllowPublic[group][uid] = true
+						}
+						if newGroup2userAllowedChannels[group][uid] == nil {
+							newGroup2userAllowedChannels[group][uid] = make(map[int]bool)
+							newGroup2userModel2channels[group][uid] = make(map[string][]int)
+						}
+						// 若开启了 allowBindUsersOtherChannels（允许绑定客户同时请求其他公共渠道并按优先级调度），则仅当本渠道启用时才加入候选；
+						// 若关闭了 allowBindUsersOtherChannels（仅锁死本专属渠道），则无论是否禁用均加入候选
+						if !allowBindUsersOtherChannels || channel.Status == common.ChannelStatusEnabled {
+							newGroup2userAllowedChannels[group][uid][channel.Id] = true
+							for _, model := range models {
+								newGroup2userModel2channels[group][uid][model] = append(newGroup2userModel2channels[group][uid][model], channel.Id)
+							}
+						}
+					}
+				}
 			}
 		}
 	}
 
-	// sort by priority
+	// 若专属客户开启了 allowOtherChannels，则将该分组下所有启用的公共渠道合并进其候选池，后续统一按优先级从高到低排序
+	for group, userAllowPublicMap := range newGroup2userAllowPublic {
+		publicModel2Channels := newGroup2model2channels[group]
+		if len(publicModel2Channels) == 0 {
+			continue
+		}
+		for uid, allowPublic := range userAllowPublicMap {
+			if !allowPublic {
+				continue
+			}
+			if newGroup2userAllowedChannels[group][uid] == nil {
+				newGroup2userAllowedChannels[group][uid] = make(map[int]bool)
+			}
+			if newGroup2userModel2channels[group][uid] == nil {
+				newGroup2userModel2channels[group][uid] = make(map[string][]int)
+			}
+			for model, pubChIDs := range publicModel2Channels {
+				existing := make(map[int]bool, len(newGroup2userModel2channels[group][uid][model]))
+				for _, cid := range newGroup2userModel2channels[group][uid][model] {
+					existing[cid] = true
+				}
+				for _, pubCid := range pubChIDs {
+					newGroup2userAllowedChannels[group][uid][pubCid] = true
+					if !existing[pubCid] {
+						newGroup2userModel2channels[group][uid][model] = append(newGroup2userModel2channels[group][uid][model], pubCid)
+						existing[pubCid] = true
+					}
+				}
+			}
+		}
+	}
+
+	// sort public channels by routing priority
 	for group, model2channels := range newGroup2model2channels {
 		for model, channels := range model2channels {
 			sort.Slice(channels, func(i, j int) bool {
-				return newChannelId2channel[channels[i]].GetPriority() > newChannelId2channel[channels[j]].GetPriority()
+				return newChannelId2channel[channels[i]].GetRoutingPriority() > newChannelId2channel[channels[j]].GetRoutingPriority()
 			})
 			newGroup2model2channels[group][model] = channels
 		}
 	}
 
+	// sort restricted user channels by routing priority
+	for group, user2model2channels := range newGroup2userModel2channels {
+		for uid, model2channels := range user2model2channels {
+			for model, channels := range model2channels {
+				sort.Slice(channels, func(i, j int) bool {
+					return newChannelId2channel[channels[i]].GetRoutingPriority() > newChannelId2channel[channels[j]].GetRoutingPriority()
+				})
+				newGroup2userModel2channels[group][uid][model] = channels
+			}
+		}
+	}
+
 	channelSyncLock.Lock()
 	group2model2channels = newGroup2model2channels
+	group2userRestricted = newGroup2userRestricted
+	group2userAllowedChannels = newGroup2userAllowedChannels
+	group2userModel2channels = newGroup2userModel2channels
+	groupRestrictedChannels = newGroupRestrictedChannels
 	//channelsIDM = newChannelId2channel
 	for i, channel := range newChannelId2channel {
 		if channel.ChannelInfo.IsMultiKey {
@@ -94,6 +215,12 @@ func InitChannelCache() {
 	channelsIDM = newChannelId2channel
 	channel2advancedCustomConfig = newChannel2advancedCustomConfig
 	channelSyncLock.Unlock()
+	// Lock ordering: InvalidatePricingCache acquires updatePricingLock, and
+	// GetPricing (holding updatePricingLock) nests channelSyncLock.RLock via
+	// loadPricingAdvancedCustomConfigs. channelSyncLock MUST be released before
+	// invalidating the pricing cache, otherwise the reversed order deadlocks.
+	InvalidatePricingCache()
+	rebuildTaskAliasView()
 	common.SysLog("channels synced from database")
 }
 
@@ -105,31 +232,666 @@ func SyncChannelCache(frequency int) {
 	}
 }
 
-func GetRandomSatisfiedChannel(group string, model string, retry int, requestPath ...string) (*Channel, error) {
-	path := ""
-	if len(requestPath) > 0 {
-		path = requestPath[0]
+// IsUserRestrictedInGroup returns true if userId is configured on any channels in group.
+func IsUserRestrictedInGroup(group string, userId int) bool {
+	if userId <= 0 {
+		return false
 	}
-	return GetRandomSatisfiedChannelExcluding(group, model, retry, path, nil)
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	if group2userRestricted == nil || group2userRestricted[group] == nil {
+		return false
+	}
+	return group2userRestricted[group][userId]
 }
 
-func GetRandomSatisfiedChannelExcluding(group string, model string, retry int, requestPath string, excludedChannelIds map[int]bool) (*Channel, error) {
+// GetUserAllowedChannelsInGroup returns a map of channel IDs allowed for userId in group.
+func GetUserAllowedChannelsInGroup(group string, userId int) map[int]bool {
+	if userId <= 0 {
+		return nil
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	if group2userAllowedChannels == nil || group2userAllowedChannels[group] == nil {
+		return nil
+	}
+	userMap := group2userAllowedChannels[group][userId]
+	if len(userMap) == 0 {
+		return nil
+	}
+	res := make(map[int]bool, len(userMap))
+	for k, v := range userMap {
+		res[k] = v
+	}
+	return res
+}
+
+
+// IsUserAllowedChannelInGroup returns true if channelId is in userId's allowed channel set in group.
+func IsUserAllowedChannelInGroup(group string, userId int, channelId int) bool {
+	if userId <= 0 || channelId <= 0 {
+		return false
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	if group2userAllowedChannels == nil || group2userAllowedChannels[group] == nil || group2userAllowedChannels[group][userId] == nil {
+		return false
+	}
+	return group2userAllowedChannels[group][userId][channelId]
+}
+
+// IsChannelRestrictedInGroup returns true if the channel has AllowedUserIds configured in group.
+func IsChannelRestrictedInGroup(group string, channelId int) bool {
+	if channelId <= 0 {
+		return false
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	if groupRestrictedChannels == nil || groupRestrictedChannels[group] == nil {
+		return false
+	}
+	return groupRestrictedChannels[group][channelId]
+}
+
+func GetRandomSatisfiedChannel(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+) (*Channel, error) {
+	return GetRandomSatisfiedChannelForUserExcluding(group, model, 0, retry, filters, nil)
+}
+
+// GetRandomSatisfiedChannelExcluding is the cache-backed counterpart of
+// GetChannelExcluding. It keeps priority and weight selection consistent for
+// retries while removing channels already attempted by this request.
+func GetRandomSatisfiedChannelExcluding(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+	excludedChannelIds map[int]bool,
+) (*Channel, error) {
+	return GetRandomSatisfiedChannelForUserExcluding(group, model, 0, retry, filters, excludedChannelIds)
+}
+
+func ResolveChannelModelCostRule(ch *Channel, group string, modelName string) *SourceModelCostRule {
+	if ch == nil {
+		return nil
+	}
+	profiles := GetCachedUpstreamSourceProfiles()
+	if len(profiles) == 0 {
+		return nil
+	}
+	cleanURL := func(raw string) string {
+		u := strings.ToLower(strings.TrimSpace(raw))
+		u = strings.TrimPrefix(u, "http://")
+		u = strings.TrimPrefix(u, "https://")
+		return strings.TrimRight(u, "/")
+	}
+	var prof SourceCostProfile
+	found := false
+	if ch.BaseURL != nil && strings.TrimSpace(*ch.BaseURL) != "" {
+		cu := cleanURL(*ch.BaseURL)
+		for k, p := range profiles {
+			if cleanURL(k) == cu {
+				prof = p
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		key := fmt.Sprintf("channel-type-%d", ch.Type)
+		if p, ok := profiles[key]; ok {
+			prof = p
+			found = true
+		}
+	}
+	if !found || len(prof.ModelCostRules) == 0 {
+		return nil
+	}
+	return matchSourceModelCostRule(prof.ModelCostRules, ch.Id, group, modelName)
+}
+
+func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName string) (int, bool, bool) {
+	rule := ResolveChannelModelCostRule(ch, group, modelName)
+	if rule != nil && rule.Mode == "per_call" && rule.MinInputTokens > 0 {
+		return rule.MinInputTokens, rule.StrictMinInput, true
+	}
+	return 0, false, false
+}
+
+func estimateModelRatioCostUSD(modelName string, estIn int, avgOut int, costRatio float64) float64 {
+	if costRatio <= 0 {
+		return 0
+	}
+	modelRatio, _, _ := ratio_setting.GetModelRatio(modelName)
+	if modelRatio <= 0 {
+		modelRatio = 1.0
+	}
+	compRatio := ratio_setting.GetCompletionRatio(modelName)
+	if compRatio <= 0 {
+		compRatio = 1.0
+	}
+	inPricePer1M := modelRatio * 2.0
+	outPricePer1M := inPricePer1M * compRatio
+	return ((float64(estIn)*inPricePer1M + float64(avgOut)*outPricePer1M) / 1_000_000.0) * costRatio
+}
+
+func resolveChannelEffectiveCostRatio(ch *Channel, group string) float64 {
+	if ch == nil {
+		return 1.0
+	}
+	if ch.ChannelRatio != nil && *ch.ChannelRatio >= 0 {
+		return *ch.ChannelRatio
+	}
+	profiles := GetCachedUpstreamSourceProfiles()
+	if len(profiles) > 0 {
+		cleanURL := func(raw string) string {
+			u := strings.ToLower(strings.TrimSpace(raw))
+			u = strings.TrimPrefix(u, "http://")
+			u = strings.TrimPrefix(u, "https://")
+			return strings.TrimRight(u, "/")
+		}
+		var prof SourceCostProfile
+		found := false
+		if ch.BaseURL != nil && strings.TrimSpace(*ch.BaseURL) != "" {
+			cu := cleanURL(*ch.BaseURL)
+			for k, p := range profiles {
+				if cleanURL(k) == cu {
+					prof = p
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			key := fmt.Sprintf("channel-type-%d", ch.Type)
+			if p, ok := profiles[key]; ok {
+				prof = p
+				found = true
+			}
+		}
+		if found {
+			if prof.ChannelCostRatios != nil {
+				if cr, ok := prof.ChannelCostRatios[ch.Id]; ok && cr >= 0 {
+					return cr
+				}
+			}
+			if prof.GroupCostRatios != nil && group != "" {
+				if cr, ok := prof.GroupCostRatios[group]; ok && cr >= 0 {
+					return cr
+				}
+			}
+			if prof.DefaultCostRatio > 0 {
+				return prof.DefaultCostRatio
+			}
+		}
+	}
+	return 1.0
+}
+
+// defaultPerCallThresholdBaseRatio 定义按次 min_input_tokens 与用户级 user_per_call_thresholds 的基准按量倍率。
+// 当剩余最便宜可用按量渠道倍率变化（如接入 0.10x 或 0.20x 故障后只剩 0.25x）时，
+// 有效阈值自动按 baseRatio / minNormalRatio 阶梯动态缩放。
+const defaultPerCallThresholdBaseRatio = 0.20
+
+func computeMultiStageThreshold(baseMinTokens int, minNormalRatio float64) int {
+	if baseMinTokens <= 0 {
+		return 0
+	}
+	if minNormalRatio <= 0 {
+		// 存在 0x 自建免成本按量渠道时，始终优先免费按量渠道
+		return 1 << 30
+	}
+	scaled := int(float64(baseMinTokens) * (defaultPerCallThresholdBaseRatio / minNormalRatio))
+	if scaled < 1000 {
+		return 1000
+	}
+	return scaled
+}
+
+type channelRelayHealth struct {
+	consecutiveFails int
+	demotedUntil     int64
+	lastProbeAt      int64
+}
+
+var (
+	channelRelayHealthMu  sync.RWMutex
+	channelRelayHealthMap = make(map[int]*channelRelayHealth)
+)
+
+// RecordChannelRelayOutcome 记录渠道在内存中继成功/失败结果，连续失败5次后临时后置90秒，成功1次立即恢复
+func RecordChannelRelayOutcome(channelId int, success bool) {
+	if channelId <= 0 {
+		return
+	}
+	now := time.Now().Unix()
+	channelRelayHealthMu.Lock()
+	defer channelRelayHealthMu.Unlock()
+	st, ok := channelRelayHealthMap[channelId]
+	if !ok {
+		if success {
+			return
+		}
+		st = &channelRelayHealth{}
+		channelRelayHealthMap[channelId] = st
+	}
+	if success {
+		st.consecutiveFails = 0
+		st.demotedUntil = 0
+		st.lastProbeAt = 0
+		return
+	}
+	st.consecutiveFails++
+	if st.consecutiveFails >= 5 {
+		st.demotedUntil = now + 90
+	}
+}
+
+// IsChannelTemporarilyDemoted 判断渠道是否处于短期故障后置期（每30秒放行1次探活以支持自动恢复）
+func IsChannelTemporarilyDemoted(channelId int) bool {
+	if channelId <= 0 {
+		return false
+	}
+	now := time.Now().Unix()
+	channelRelayHealthMu.RLock()
+	st, ok := channelRelayHealthMap[channelId]
+	if !ok || st.demotedUntil <= now {
+		channelRelayHealthMu.RUnlock()
+		return false
+	}
+	needProbe := now-st.lastProbeAt >= 30
+	channelRelayHealthMu.RUnlock()
+	if needProbe {
+		channelRelayHealthMu.Lock()
+		st, ok = channelRelayHealthMap[channelId]
+		if ok && st.demotedUntil > now && now-st.lastProbeAt >= 30 {
+			st.lastProbeAt = now
+			channelRelayHealthMu.Unlock()
+			return false
+		}
+		channelRelayHealthMu.Unlock()
+	}
+	return true
+}
+
+// IsGeminiPooledGroup 通用判断所有 Gemini 系列分组（忽略大小写），统一复用 Gemini组 调度池与最低成本路由，不改变用户实际计费与前端展示分组
+func IsGeminiPooledGroup(group string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(group)), "gemini")
+}
+
+func ResolveUserPerCallMinInputTokens(userId int, modelName string) (int, bool) {
+	if userId <= 0 {
+		return 0, false
+	}
+	u, err := GetUserCache(userId)
+	if err != nil || u == nil {
+		return 0, false
+	}
+	setting := u.GetSetting()
+	if len(setting.UserPerCallThresholds) == 0 {
+		return 0, false
+	}
+	targetModel := strings.TrimSpace(modelName)
+	normTarget := strings.TrimSpace(ratio_setting.RoutingMatchModelName(targetModel))
+	wildcardFound := false
+	wildcardVal := 0
+	for _, rule := range setting.UserPerCallThresholds {
+		if rule.MinInputTokens < 0 || len(rule.Models) == 0 {
+			continue
+		}
+		for _, m := range rule.Models {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
+			if m == "*" {
+				wildcardFound = true
+				wildcardVal = rule.MinInputTokens
+				continue
+			}
+			if strings.EqualFold(m, targetModel) || (normTarget != "" && strings.EqualFold(m, normTarget)) {
+				return rule.MinInputTokens, true
+			}
+		}
+	}
+	if wildcardFound {
+		return wildcardVal, true
+	}
+	return 0, false
+}
+
+func applyEstimatedInputTokensRouting(channels []int, group string, modelName string, filters []dto.ChannelFilter) []int {
+	if len(channels) == 0 {
+		return channels
+	}
+	estimatedInputTokens := 0
+	userId := 0
+	for _, f := range filters {
+		if f.Kind == dto.FilterEstimatedInputTokens {
+			if f.EstimatedInputTokens > 0 {
+				estimatedInputTokens = f.EstimatedInputTokens
+			}
+			if f.UserId > 0 {
+				userId = f.UserId
+			}
+		}
+	}
+	userThreshold, hasUserThreshold := ResolveUserPerCallMinInputTokens(userId, modelName)
+
+	type perCallCandidate struct {
+		chId          int
+		baseMinTokens int
+		strict        bool
+	}
+	var perCallCandidates []perCallCandidate
+	var normalChannels []int
+	minNormalRatio := -1.0
+
+	for _, chId := range channels {
+		ch, ok := channelsIDM[chId]
+		if !ok {
+			normalChannels = append(normalChannels, chId)
+			continue
+		}
+		if minTokens, strict, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule {
+			perCallCandidates = append(perCallCandidates, perCallCandidate{
+				chId:          chId,
+				baseMinTokens: minTokens,
+				strict:        strict,
+			})
+		} else {
+			normalChannels = append(normalChannels, chId)
+			cr := resolveChannelEffectiveCostRatio(ch, group)
+			if minNormalRatio < 0 || cr < minNormalRatio {
+				minNormalRatio = cr
+			}
+		}
+	}
+
+	if len(perCallCandidates) == 0 {
+		return channels
+	}
+
+	// 若未获取到输入估算（<=0），严格限制的按次渠道绝不参与路由，仅保留非严格渠道与普通渠道
+	if estimatedInputTokens <= 0 {
+		out := make([]int, 0, len(channels))
+		out = append(out, normalChannels...)
+		for _, c := range perCallCandidates {
+			if !c.strict {
+				out = append(out, c.chId)
+			}
+		}
+		return out
+	}
+
+	// Gemini组 及所有其他 Gemini 分组统一启用实时最低美元成本路由器：把按次、按量与按倍率渠道统一折算为单笔预估成本，选成本最低者（失败重试时自动顺延次低成本）
+	if IsGeminiPooledGroup(group) {
+		avgOut := GetUserOrModelAvgOutputTokens(userId, modelName)
+		type costCandidate struct {
+			chId int
+			cost float64
+		}
+		var allowed []costCandidate
+		var nonStrictPerCallFallback []int
+		for _, chId := range channels {
+			ch, ok := channelsIDM[chId]
+			if !ok {
+				continue
+			}
+			rule := ResolveChannelModelCostRule(ch, group, modelName)
+			var estCost float64
+			if rule != nil {
+				switch rule.Mode {
+				case "per_call":
+					effUserThresh := userThreshold
+					if hasUserThreshold && minNormalRatio >= 0 {
+						effUserThresh = computeMultiStageThreshold(userThreshold, minNormalRatio)
+					}
+					if rule.MinInputTokens > 0 && rule.StrictMinInput {
+						effThresh := rule.MinInputTokens
+						if minNormalRatio >= 0 {
+							effThresh = computeMultiStageThreshold(rule.MinInputTokens, minNormalRatio)
+						}
+						if hasUserThreshold && effUserThresh > effThresh {
+							effThresh = effUserThresh
+						}
+						if estimatedInputTokens < effThresh {
+							continue
+						}
+					} else if hasUserThreshold && estimatedInputTokens < effUserThresh {
+						nonStrictPerCallFallback = append(nonStrictPerCallFallback, chId)
+						continue
+					}
+					estCost = rule.Price
+				case "per_token":
+					estCost = (float64(estimatedInputTokens)*rule.InputPrice + float64(avgOut)*rule.OutputPrice) / 1_000_000.0
+				case "ratio":
+					estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, rule.CostRatio)
+				default:
+					estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, resolveChannelEffectiveCostRatio(ch, group))
+				}
+			} else {
+				estCost = estimateModelRatioCostUSD(modelName, estimatedInputTokens, avgOut, resolveChannelEffectiveCostRatio(ch, group))
+			}
+			allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
+		}
+		if len(allowed) > 0 {
+			healthy := make([]costCandidate, 0, len(allowed))
+			demoted := make([]costCandidate, 0, len(allowed))
+			for _, item := range allowed {
+				if IsChannelTemporarilyDemoted(item.chId) {
+					demoted = append(demoted, item)
+				} else {
+					healthy = append(healthy, item)
+				}
+			}
+			poolToPick := healthy
+			if len(poolToPick) == 0 {
+				poolToPick = demoted
+			}
+			poolMinCost := poolToPick[0].cost
+			for _, item := range poolToPick[1:] {
+				if item.cost < poolMinCost {
+					poolMinCost = item.cost
+				}
+			}
+			const costTieBandUSD = 0.0005
+			out := make([]int, 0, len(poolToPick))
+			for _, item := range poolToPick {
+				if item.cost <= poolMinCost+costTieBandUSD {
+					out = append(out, item.chId)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+		if len(nonStrictPerCallFallback) > 0 {
+			return nonStrictPerCallFallback
+		}
+	}
+
+	var preferredPerCall []int
+	var nonStrictFallback []int
+	for _, c := range perCallCandidates {
+		effectiveThreshold := c.baseMinTokens
+		if minNormalRatio >= 0 {
+			effectiveThreshold = computeMultiStageThreshold(c.baseMinTokens, minNormalRatio)
+		}
+		if hasUserThreshold {
+			effUserThresh := userThreshold
+			if minNormalRatio >= 0 {
+				effUserThresh = computeMultiStageThreshold(userThreshold, minNormalRatio)
+			}
+			if c.strict {
+				if effUserThresh > effectiveThreshold {
+					effectiveThreshold = effUserThresh
+				}
+			} else {
+				effectiveThreshold = effUserThresh
+			}
+		}
+		if estimatedInputTokens >= effectiveThreshold {
+			preferredPerCall = append(preferredPerCall, c.chId)
+		} else if !c.strict {
+			nonStrictFallback = append(nonStrictFallback, c.chId)
+		}
+	}
+
+	// 大输入请求 (>= 当前剩余最便宜按量渠道的多阶段阈值)：忽略常规优先级，直接优先路由到按次渠道
+	if len(preferredPerCall) > 0 {
+		return preferredPerCall
+	}
+	// 小输入请求：优先走按量渠道，避开按次渠道
+	if len(normalChannels) > 0 {
+		return normalChannels
+	}
+	// 无可用按量渠道时：仅允许非 strict 的按次渠道兜底，strict_min_input=true 的渠道绝不承接小请求
+	return nonStrictFallback
+}
+
+func HasMatchingPerCallChannelForInput(group string, modelName string, userId int, estimatedInputTokens int) bool {
+	if !common.MemoryCacheEnabled || estimatedInputTokens <= 0 {
+		return false
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+
+	var pool []int
+	routingGroup := group
+	isRestricted := userId > 0 && group2userRestricted != nil && group2userRestricted[group] != nil && group2userRestricted[group][userId]
+	if isRestricted {
+		if group2userModel2channels != nil && group2userModel2channels[group] != nil && group2userModel2channels[group][userId] != nil {
+			pool = group2userModel2channels[group][userId][modelName]
+			if len(pool) == 0 {
+				if norm := ratio_setting.RoutingMatchModelName(modelName); norm != "" && norm != modelName {
+					pool = group2userModel2channels[group][userId][norm]
+				}
+			}
+		}
+	} else {
+		if IsGeminiPooledGroup(group) {
+			routingGroup = "Gemini组"
+		}
+		if group2model2channels != nil && group2model2channels[routingGroup] != nil {
+			pool = group2model2channels[routingGroup][modelName]
+			if len(pool) == 0 {
+				if norm := ratio_setting.RoutingMatchModelName(modelName); norm != "" && norm != modelName {
+					pool = group2model2channels[routingGroup][norm]
+				}
+			}
+		}
+	}
+
+	minNormalRatio := -1.0
+	var perCallMinTokens []int
+	for _, chId := range pool {
+		ch, ok := channelsIDM[chId]
+		if !ok || ch.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		if minTokens, _, hasRule := ResolveChannelPerCallMinInputTokens(ch, group, modelName); hasRule {
+			perCallMinTokens = append(perCallMinTokens, minTokens)
+		} else {
+			cr := resolveChannelEffectiveCostRatio(ch, group)
+			if minNormalRatio < 0 || cr < minNormalRatio {
+				minNormalRatio = cr
+			}
+		}
+	}
+	if len(perCallMinTokens) == 0 {
+		return false
+	}
+	if minNormalRatio < 0 {
+		return true
+	}
+	userThreshold, hasUserThreshold := ResolveUserPerCallMinInputTokens(userId, modelName)
+	for _, baseMin := range perCallMinTokens {
+		eff := computeMultiStageThreshold(baseMin, minNormalRatio)
+		if hasUserThreshold {
+			eff = computeMultiStageThreshold(userThreshold, minNormalRatio)
+		}
+		if estimatedInputTokens >= eff {
+			return true
+		}
+	}
+	return false
+}
+
+// GetRandomSatisfiedChannelForUserExcluding selects a channel considering user restriction:
+// - Restricted users ONLY pick from their dedicated channel pool (even if disabled).
+// - Unrestricted users ONLY pick from the public enabled pool (never touching dedicated channels).
+func GetRandomSatisfiedChannelForUserExcluding(
+	group string,
+	model string,
+	userId int,
+	retry int,
+	filters []dto.ChannelFilter,
+	excludedChannelIds map[int]bool,
+) (*Channel, error) {
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
-		return GetChannelExcluding(group, model, retry, requestPath, excludedChannelIds)
+		return GetChannelExcluding(group, model, retry, filters, excludedChannelIds)
 	}
 
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
-	// First, try to find channels with the exact model name.
-	channels := filterChannelsByExcludedChannelIds(filterChannelsByRequestPath(group2model2channels[group][model], requestPath), excludedChannelIds)
+	var candidatePool []int
+	routingGroup := group
+	isRestricted := userId > 0 && group2userRestricted != nil && group2userRestricted[group] != nil && group2userRestricted[group][userId]
 
-	// If no channels found, try to find channels with the normalized model name.
-	if len(channels) == 0 {
-		normalizedModel := ratio_setting.FormatMatchingModelName(model)
-		channels = filterChannelsByExcludedChannelIds(filterChannelsByRequestPath(group2model2channels[group][normalizedModel], requestPath), excludedChannelIds)
+	if isRestricted {
+		if group2userModel2channels != nil && group2userModel2channels[group] != nil && group2userModel2channels[group][userId] != nil {
+			candidatePool = group2userModel2channels[group][userId][model]
+			if len(candidatePool) == 0 {
+				normalizedModel := ratio_setting.RoutingMatchModelName(model)
+				if normalizedModel != "" && normalizedModel != model {
+					candidatePool = group2userModel2channels[group][userId][normalizedModel]
+				}
+			}
+		}
+		// 严禁逃逸：受限用户若专属池无该模型，绝对不走公共渠道，直接返回 nil
+		if len(candidatePool) == 0 {
+			return nil, nil
+		}
+	} else {
+		if IsGeminiPooledGroup(group) {
+			routingGroup = "Gemini组"
+		}
+		if group2model2channels != nil && group2model2channels[routingGroup] != nil {
+			candidatePool = group2model2channels[routingGroup][model]
+			if len(candidatePool) == 0 {
+				normalizedModel := ratio_setting.RoutingMatchModelName(model)
+				if normalizedModel != "" && normalizedModel != model {
+					candidatePool = group2model2channels[routingGroup][normalizedModel]
+				}
+			}
+		}
+		if len(candidatePool) == 0 && routingGroup != group && group2model2channels != nil && group2model2channels[group] != nil {
+			// 若 Gemini组 暂无该模型，平滑回退到原分组自身的渠道池
+			routingGroup = group
+			candidatePool = group2model2channels[group][model]
+			if len(candidatePool) == 0 {
+				normalizedModel := ratio_setting.RoutingMatchModelName(model)
+				if normalizedModel != "" && normalizedModel != model {
+					candidatePool = group2model2channels[group][normalizedModel]
+				}
+			}
+		}
+		if len(candidatePool) == 0 {
+			return nil, nil
+		}
 	}
+
+	// First, filter candidates by constraints
+	channels, _ := filterCandidateIDs(candidatePool, model, filters)
+	channels = filterChannelsByExcludedChannelIds(channels, excludedChannelIds)
+	channels = applyEstimatedInputTokensRouting(channels, routingGroup, model, filters)
 
 	if len(channels) == 0 {
 		return nil, nil
@@ -145,7 +907,7 @@ func GetRandomSatisfiedChannelExcluding(group string, model string, retry int, r
 	uniquePriorities := make(map[int]bool)
 	for _, channelId := range channels {
 		if channel, ok := channelsIDM[channelId]; ok {
-			uniquePriorities[int(channel.GetPriority())] = true
+			uniquePriorities[int(channel.GetRoutingPriority())] = true
 		} else {
 			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
 		}
@@ -156,6 +918,9 @@ func GetRandomSatisfiedChannelExcluding(group string, model string, retry int, r
 	}
 	sort.Sort(sort.Reverse(sort.IntSlice(sortedUniquePriorities)))
 
+	if len(excludedChannelIds) > 0 || retry < 0 {
+		retry = 0
+	}
 	if retry >= len(uniquePriorities) {
 		retry = len(uniquePriorities) - 1
 	}
@@ -166,7 +931,7 @@ func GetRandomSatisfiedChannelExcluding(group string, model string, retry int, r
 	var targetChannels []*Channel
 	for _, channelId := range channels {
 		if channel, ok := channelsIDM[channelId]; ok {
-			if channel.GetPriority() == targetPriority {
+			if channel.GetRoutingPriority() == targetPriority {
 				sumWeight += channel.GetWeight()
 				targetChannels = append(targetChannels, channel)
 			}
@@ -178,30 +943,34 @@ func GetRandomSatisfiedChannelExcluding(group string, model string, retry int, r
 	if len(targetChannels) == 0 {
 		return nil, errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
 	}
-
-	// smoothing factor and adjustment
-	smoothingFactor := 1
-	smoothingAdjustment := 0
-
-	if sumWeight == 0 {
-		// when all channels have weight 0, set sumWeight to the number of channels and set smoothing adjustment to 100
-		// each channel's effective weight = 100
-		sumWeight = len(targetChannels) * 100
-		smoothingAdjustment = 100
-	} else if sumWeight/len(targetChannels) < 10 {
-		// when the average weight is less than 10, set smoothing factor to 100
-		smoothingFactor = 100
+	if len(excludedChannelIds) > 0 {
+		// A retry must be predictable: after excluding failed channels, try
+		// the highest remaining enabled weight in the current priority.
+		// Keep the first request on the existing weighted-random path.
+		sort.SliceStable(targetChannels, func(i, j int) bool {
+			if targetChannels[i].GetWeight() != targetChannels[j].GetWeight() {
+				return targetChannels[i].GetWeight() > targetChannels[j].GetWeight()
+			}
+			return targetChannels[i].Id < targetChannels[j].Id
+		})
+		return targetChannels[0], nil
 	}
 
-	// Calculate the total weight of all channels up to endIdx
-	totalWeight := sumWeight * smoothingFactor
+	allZeroWeights := sumWeight == 0
+	if allZeroWeights {
+		// All-zero weights retain the historical equal-share behavior.
+		sumWeight = len(targetChannels)
+	}
 
-	// Generate a random value in the range [0, totalWeight)
-	randomWeight := rand.Intn(totalWeight)
+	randomWeight := rand.Intn(sumWeight)
 
 	// Find a channel based on its weight
 	for _, channel := range targetChannels {
-		randomWeight -= channel.GetWeight()*smoothingFactor + smoothingAdjustment
+		weight := channel.GetWeight()
+		if allZeroWeights {
+			weight = 1
+		}
+		randomWeight -= weight
 		if randomWeight < 0 {
 			return channel, nil
 		}
@@ -210,46 +979,60 @@ func GetRandomSatisfiedChannelExcluding(group string, model string, retry int, r
 	return nil, errors.New("channel not found")
 }
 
-func filterChannelsByExcludedChannelIds(channels []int, excludedChannelIds map[int]bool) []int {
-	if len(channels) == 0 || len(excludedChannelIds) == 0 {
-		return channels
+func filterChannelsByExcludedChannelIds(channelIds []int, excludedChannelIds map[int]bool) []int {
+	if len(excludedChannelIds) == 0 {
+		return channelIds
 	}
-	filtered := make([]int, 0, len(channels))
-	for _, channelId := range channels {
-		if excludedChannelIds[channelId] {
-			continue
+	filtered := make([]int, 0, len(channelIds))
+	for _, channelId := range channelIds {
+		if !excludedChannelIds[channelId] {
+			filtered = append(filtered, channelId)
 		}
-		filtered = append(filtered, channelId)
 	}
 	return filtered
 }
 
-// filterChannelsByRequestPath restricts candidates by request path. Only Advanced
-// Custom (type 58) channels are path-checked: they are kept only when one of their
-// configured routes matches requestPath. All other channel types always pass.
-// When requestPath is empty (non-relay callers) filtering is skipped.
-// Caller must hold channelSyncLock (read lock). The cached slice is never mutated.
-func filterChannelsByRequestPath(channels []int, requestPath string) []int {
-	if requestPath == "" || len(channels) == 0 {
-		return channels
+// BuildEffectiveRetryExcludedChannelIds 根据渠道已尝试次数与硬排除列表计算当前重试应排除的渠道集合：
+// 严格遵守【一次请求，一个渠道只能请求一次】原则，任何已尝试过的渠道（triedCounts[id] > 0）及硬排除渠道均直接排除，
+// 坚决避免同渠道被多次重试，确保下游严格按【优先级从高到低 -> 权重从高到低】依次遍历所有不同候选渠道；
+// 分组内所有不同渠道尝试完毕后即刻停止重试，绝不开启回环重复请求。
+func BuildEffectiveRetryExcludedChannelIds(
+	group string,
+	modelName string,
+	userId int,
+	filters []dto.ChannelFilter,
+	hardExcluded map[int]bool,
+	triedCounts map[int]int,
+	lastTriedId int,
+	allowMultiPass bool,
+	allowFullWrap bool,
+) map[int]bool {
+	if len(hardExcluded) == 0 && len(triedCounts) == 0 {
+		return nil
 	}
-	filtered := make([]int, 0, len(channels))
-	for _, channelId := range channels {
-		channel, ok := channelsIDM[channelId]
-		if !ok {
-			// keep it so the downstream consistency error is raised as before
-			filtered = append(filtered, channelId)
-			continue
-		}
-		if channel.Type != constant.ChannelTypeAdvancedCustom {
-			filtered = append(filtered, channelId)
-			continue
-		}
-		if config := channel2advancedCustomConfig[channelId]; config != nil && config.SupportsPath(requestPath) {
-			filtered = append(filtered, channelId)
+	res := make(map[int]bool, len(hardExcluded)+len(triedCounts))
+	for id, v := range hardExcluded {
+		if v {
+			res[id] = true
 		}
 	}
-	return filtered
+	for id, cnt := range triedCounts {
+		maxAttempts := 1
+		if common.MemoryCacheEnabled && IsGeminiPooledGroup(group) {
+			channelSyncLock.RLock()
+			if ch, ok := channelsIDM[id]; ok && ch != nil {
+				if rule := ResolveChannelModelCostRule(ch, group, modelName); rule != nil && rule.Mode == "per_call" {
+					// 按次低价渠道遇到偶发非硬错误时，允许二次重试（最多尝试 2 次），避免大请求过早掉入高价按量渠道
+					maxAttempts = 2
+				}
+			}
+			channelSyncLock.RUnlock()
+		}
+		if cnt >= maxAttempts {
+			res[id] = true
+		}
+	}
+	return res
 }
 
 func CacheGetChannel(id int) (*Channel, error) {
@@ -290,11 +1073,9 @@ func CacheUpdateChannelStatus(id int, status int) {
 	}
 	channelSyncLock.Lock()
 	defer channelSyncLock.Unlock()
-	channel, ok := channelsIDM[id]
-	if !ok {
-		return
+	if channel, ok := channelsIDM[id]; ok {
+		channel.Status = status
 	}
-	channel.Status = status
 	if status != common.ChannelStatusEnabled {
 		// delete the channel from group2model2channels
 		for group, model2channels := range group2model2channels {
@@ -308,44 +1089,6 @@ func CacheUpdateChannelStatus(id int, status int) {
 				}
 			}
 		}
-		return
-	}
-
-	if group2model2channels == nil {
-		group2model2channels = make(map[string]map[string][]int)
-	}
-	groups := strings.Split(channel.Group, ",")
-	models := strings.Split(channel.Models, ",")
-	for _, group := range groups {
-		group = strings.TrimSpace(group)
-		if group == "" {
-			continue
-		}
-		if group2model2channels[group] == nil {
-			group2model2channels[group] = make(map[string][]int)
-		}
-		for _, model := range models {
-			model = strings.TrimSpace(model)
-			if model == "" {
-				continue
-			}
-			channels := group2model2channels[group][model]
-			exists := false
-			for _, channelId := range channels {
-				if channelId == id {
-					exists = true
-					break
-				}
-			}
-			if exists {
-				continue
-			}
-			channels = append(channels, id)
-			sort.Slice(channels, func(i, j int) bool {
-				return channelsIDM[channels[i]].GetPriority() > channelsIDM[channels[j]].GetPriority()
-			})
-			group2model2channels[group][model] = channels
-		}
 	}
 }
 
@@ -354,8 +1097,8 @@ func CacheUpdateChannel(channel *Channel) {
 		return
 	}
 	channelSyncLock.Lock()
-	defer channelSyncLock.Unlock()
 	if channel == nil {
+		channelSyncLock.Unlock()
 		return
 	}
 
@@ -366,5 +1109,179 @@ func CacheUpdateChannel(channel *Channel) {
 		logger.LogDebug(nil, "CacheUpdateChannel before: id=%d, name=%s, status=%d, polling_index=%d", channel.Id, channel.Name, channel.Status, oldChannel.ChannelInfo.MultiKeyPollingIndex)
 	}
 	channelsIDM[channel.Id] = channel
+	if channel2advancedCustomConfig == nil {
+		channel2advancedCustomConfig = make(map[int]*kitdto.AdvancedCustomConfig)
+	}
+	delete(channel2advancedCustomConfig, channel.Id)
+	if channel.Type == constant.ChannelTypeAdvancedCustom {
+		if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
+			channel2advancedCustomConfig[channel.Id] = config
+		}
+	}
 	logger.LogDebug(nil, "CacheUpdateChannel after: id=%d, name=%s, status=%d, polling_index=%d", channel.Id, channel.Name, channel.Status, channel.ChannelInfo.MultiKeyPollingIndex)
+	// Lock ordering: do NOT hold channelSyncLock while calling
+	// InvalidatePricingCache. GetPricing acquires updatePricingLock first and then
+	// channelSyncLock.RLock (via loadPricingAdvancedCustomConfigs); acquiring
+	// updatePricingLock while holding channelSyncLock would be an AB-BA deadlock.
+	channelSyncLock.Unlock()
+	InvalidatePricingCache()
+}
+
+// DisableChannelModel 当某个渠道明确返回某模型不存在/不支持（如 404_not_found / not supported by any configured account）时，
+// 立即从内存路由缓存（公共池与专属用户池）及数据库 channels.models / abilities 中移除该渠道对该模型的绑定，
+// 彻底防止没有该模型的渠道继续被调度请求并报错。
+func DisableChannelModel(channelId int, modelNames ...string) {
+	if channelId <= 0 || len(modelNames) == 0 {
+		return
+	}
+	targetSet := make(map[string]bool, len(modelNames))
+	for _, m := range modelNames {
+		m = strings.TrimSpace(m)
+		if m != "" {
+			targetSet[m] = true
+		}
+	}
+	if len(targetSet) == 0 {
+		return
+	}
+
+	if common.MemoryCacheEnabled {
+		channelSyncLock.Lock()
+		for group, model2channels := range group2model2channels {
+			for m := range targetSet {
+				if chs, ok := model2channels[m]; ok && len(chs) > 0 {
+					filtered := make([]int, 0, len(chs))
+					for _, cid := range chs {
+						if cid != channelId {
+							filtered = append(filtered, cid)
+						}
+					}
+					group2model2channels[group][m] = filtered
+				}
+			}
+		}
+		for group, userMap := range group2userModel2channels {
+			for uid, model2channels := range userMap {
+				for m := range targetSet {
+					if chs, ok := model2channels[m]; ok && len(chs) > 0 {
+						filtered := make([]int, 0, len(chs))
+						for _, cid := range chs {
+							if cid != channelId {
+								filtered = append(filtered, cid)
+							}
+						}
+						group2userModel2channels[group][uid][m] = filtered
+					}
+				}
+			}
+		}
+		if ch, ok := channelsIDM[channelId]; ok && ch != nil {
+			oldModels := ch.GetModels()
+			kept := make([]string, 0, len(oldModels))
+			for _, om := range oldModels {
+				om = strings.TrimSpace(om)
+				if om != "" && !targetSet[om] {
+					kept = append(kept, om)
+				}
+			}
+			ch.Models = strings.Join(kept, ",")
+			mappingStr := strings.TrimSpace(ch.GetModelMapping())
+			if mappingStr != "" && mappingStr != "{}" {
+				var mappingMap map[string]string
+				if err := common.Unmarshal([]byte(mappingStr), &mappingMap); err == nil && len(mappingMap) > 0 {
+					mappingModified := false
+					for m := range targetSet {
+						if _, exists := mappingMap[m]; exists {
+							delete(mappingMap, m)
+							mappingModified = true
+						}
+					}
+					if mappingModified {
+						if newMappingBytes, err := common.Marshal(mappingMap); err == nil {
+							newMappingStr := string(newMappingBytes)
+							ch.ModelMapping = &newMappingStr
+						}
+					}
+				}
+			}
+		}
+		channelSyncLock.Unlock()
+	}
+
+	if DB == nil {
+		return
+	}
+	go func() {
+		var ch Channel
+		if err := DB.Select("id", "models", "model_mapping").Where("id = ?", channelId).First(&ch).Error; err != nil {
+			return
+		}
+		oldModels := strings.Split(ch.Models, ",")
+		kept := make([]string, 0, len(oldModels))
+		removed := make([]string, 0, len(targetSet))
+		for _, om := range oldModels {
+			om = strings.TrimSpace(om)
+			if om == "" {
+				continue
+			}
+			if targetSet[om] {
+				removed = append(removed, om)
+				continue
+			}
+			kept = append(kept, om)
+		}
+		mappingStr := strings.TrimSpace(ch.GetModelMapping())
+		var mappingMap map[string]string
+		mappingModified := false
+		if mappingStr != "" && mappingStr != "{}" {
+			if err := common.Unmarshal([]byte(mappingStr), &mappingMap); err == nil && len(mappingMap) > 0 {
+				for m := range targetSet {
+					if _, exists := mappingMap[m]; exists {
+						delete(mappingMap, m)
+						removed = append(removed, m)
+						mappingModified = true
+					}
+				}
+			}
+		}
+		if len(removed) == 0 {
+			return
+		}
+		updates := map[string]any{
+			"models": strings.Join(kept, ","),
+		}
+		if mappingModified {
+			if newMappingBytes, err := common.Marshal(mappingMap); err == nil {
+				updates["model_mapping"] = string(newMappingBytes)
+			}
+		}
+		_ = DB.Model(&Channel{}).Where("id = ?", channelId).Updates(updates).Error
+		_ = DB.Where("channel_id = ? AND model IN ?", channelId, removed).Delete(&Ability{}).Error
+		common.SysLog(fmt.Sprintf("渠道 #%d 因上游返回模型不存在(404/unsupported)，已自动移除不支持的模型: %s", channelId, strings.Join(removed, ", ")))
+	}()
+}
+
+var (
+	channelModel404StreakMu sync.Mutex
+	channelModel404Streak   = make(map[string]int)
+)
+
+func RecordChannelModelSuccess(channelId int, modelNames ...string) {
+	if channelId <= 0 || len(modelNames) == 0 {
+		return
+	}
+	channelModel404StreakMu.Lock()
+	for _, m := range modelNames {
+		m = strings.TrimSpace(m)
+		if m != "" {
+			delete(channelModel404Streak, fmt.Sprintf("%d:%s", channelId, m))
+		}
+	}
+	channelModel404StreakMu.Unlock()
+}
+
+// RecordChannelModelUnsupportedFailure 已禁用永久删模型逻辑：不再调用 DisableChannelModel 从 channels.models/model_mapping/abilities 删除模型，
+// 单请求内由重试机制直接排除当前渠道并顺延后续渠道，长期不可用由 10 分钟全报错爆红 + 3 分钟测活机制统一管理。
+func RecordChannelModelUnsupportedFailure(channelId int, immediate bool, modelNames ...string) {
+	return
 }

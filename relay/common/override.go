@@ -1,16 +1,22 @@
 package common
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -30,6 +36,11 @@ var paramOverrideSensitivePathPrefixes = []string{
 	"model",
 	"original_model",
 	"upstream_model",
+	"reasoning",
+	"reasoning_effort",
+	"output_config",
+	"generationConfig.thinkingConfig",
+	"generation_config.thinking_config",
 	"service_tier",
 	"inference_geo",
 	"speed",
@@ -47,22 +58,23 @@ type paramOverrideAuditRecorder struct {
 }
 
 type ConditionOperation struct {
-	Path           string      `json:"path"`             // JSON路径
-	Mode           string      `json:"mode"`             // full, prefix, suffix, contains, gt, gte, lt, lte
-	Value          interface{} `json:"value"`            // 匹配的值
-	Invert         bool        `json:"invert"`           // 反选功能，true表示取反结果
-	PassMissingKey bool        `json:"pass_missing_key"` // 未获取到json key时的行为
+	Path           string `json:"path"`             // JSON路径
+	Mode           string `json:"mode"`             // full, prefix, suffix, contains, gt, gte, lt, lte
+	Value          any    `json:"value"`            // 匹配的值
+	Invert         bool   `json:"invert"`           // 反选功能，true表示取反结果
+	PassMissingKey bool   `json:"pass_missing_key"` // 未获取到json key时的行为
 }
 
 type ParamOperation struct {
 	Path       string               `json:"path"`
-	Mode       string               `json:"mode"` // delete, set, move, copy, prepend, append, trim_prefix, trim_suffix, ensure_prefix, ensure_suffix, trim_space, to_lower, to_upper, replace, regex_replace, return_error, prune_objects, set_header, delete_header, copy_header, move_header, pass_headers, sync_fields
-	Value      interface{}          `json:"value"`
+	Mode       string               `json:"mode"` // delete, set, move, copy, prepend, append, trim_prefix, trim_suffix, ensure_prefix, ensure_suffix, trim_space, to_lower, to_upper, replace, regex_replace, return_error, prune_objects, ensure_tool_ids, set_header, delete_header, copy_header, move_header, pass_headers, sync_fields
+	Value      any                  `json:"value"`
 	KeepOrigin bool                 `json:"keep_origin"`
 	From       string               `json:"from,omitempty"`
 	To         string               `json:"to,omitempty"`
 	Conditions []ConditionOperation `json:"conditions,omitempty"` // 条件列表
 	Logic      string               `json:"logic,omitempty"`      // AND, OR (默认OR)
+	Recursive  bool                 `json:"recursive,omitempty"`  // 支持递归匹配/删除
 }
 
 type ParamOverrideReturnError struct {
@@ -135,7 +147,7 @@ func NewAPIErrorFromParamOverride(err *ParamOverrideReturnError) *types.NewAPIEr
 	}, statusCode, opts...)
 }
 
-func ApplyParamOverride(jsonData []byte, paramOverride map[string]interface{}, conditionContext map[string]interface{}) ([]byte, error) {
+func ApplyParamOverride(jsonData []byte, paramOverride map[string]any, conditionContext map[string]any) ([]byte, error) {
 	if len(paramOverride) == 0 {
 		return jsonData, nil
 	}
@@ -161,11 +173,11 @@ func ApplyParamOverride(jsonData []byte, paramOverride map[string]interface{}, c
 	return applyOperationsLegacy(jsonData, paramOverride, auditRecorder)
 }
 
-func buildLegacyParamOverride(paramOverride map[string]interface{}) map[string]interface{} {
+func buildLegacyParamOverride(paramOverride map[string]any) map[string]any {
 	if len(paramOverride) == 0 {
 		return nil
 	}
-	legacy := make(map[string]interface{}, len(paramOverride))
+	legacy := make(map[string]any, len(paramOverride))
 	for key, value := range paramOverride {
 		if strings.EqualFold(strings.TrimSpace(key), "operations") {
 			continue
@@ -191,6 +203,7 @@ func ApplyParamOverrideWithRelayInfo(jsonData []byte, info *RelayInfo) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
+	syncReasoningEffortAfterParamOverride(info, jsonData, result)
 	syncRuntimeHeaderOverrideFromContext(info, overrideCtx)
 	if info != nil {
 		if recorder != nil {
@@ -202,7 +215,122 @@ func ApplyParamOverrideWithRelayInfo(jsonData []byte, info *RelayInfo) ([]byte, 
 	return result, nil
 }
 
-func shouldEnableParamOverrideAudit(paramOverride map[string]interface{}) bool {
+func syncReasoningEffortAfterParamOverride(info *RelayInfo, before, after []byte) {
+	if info == nil {
+		return
+	}
+	_, existedBefore := extractReasoningEffortFromJSON(info.GetFinalRequestRelayFormat(), before)
+	effort, existsAfter := extractReasoningEffortFromJSON(info.GetFinalRequestRelayFormat(), after)
+	if existsAfter {
+		info.SetReasoningEffort(effort)
+		return
+	}
+	if existedBefore {
+		info.SetReasoningEffort("")
+	}
+}
+
+func extractReasoningEffortFromJSON(format types.RelayFormat, data []byte) (string, bool) {
+	switch format {
+	case types.RelayFormatOpenAI:
+		if effort, exists := firstStringValue(data, "reasoning_effort"); exists && effort != "" {
+			return effort, true
+		}
+		if enabled := gjson.GetBytes(data, "reasoning.enabled"); enabled.Exists() {
+			if enabled.Type != gjson.True && enabled.Type != gjson.False {
+				return "", true
+			}
+			if !enabled.Bool() {
+				return string(kitreasoning.EffortNone), true
+			}
+			if effort, exists := firstStringValue(data, "reasoning.effort"); exists && effort != "" {
+				return effort, true
+			}
+			if budget := gjson.GetBytes(data, "reasoning.max_tokens"); budget.Exists() {
+				return reasoningEffortFromBudgetValue(budget)
+			}
+			return string(kitreasoning.EffortHigh), true
+		}
+		if effort, exists := firstStringValue(data, "reasoning.effort"); exists && effort != "" {
+			return effort, true
+		}
+		if budget := gjson.GetBytes(data, "reasoning.max_tokens"); budget.Exists() {
+			return reasoningEffortFromBudgetValue(budget)
+		}
+		return "", false
+	case types.RelayFormatOpenAIResponses:
+		return firstStringValue(data, "reasoning.effort")
+	case types.RelayFormatClaude:
+		if effort, exists := firstStringValue(data, "output_config.effort"); exists && effort != "" {
+			return effort, true
+		}
+		thinkingType, hasThinkingType := firstStringValue(data, "thinking.type")
+		if thinkingType == "disabled" {
+			return string(kitreasoning.EffortNone), true
+		}
+		if budget := gjson.GetBytes(data, "thinking.budget_tokens"); budget.Exists() {
+			return reasoningEffortFromBudgetValue(budget)
+		}
+		if thinkingType == "enabled" || thinkingType == "adaptive" {
+			return string(kitreasoning.EffortHigh), true
+		}
+		return "", hasThinkingType
+	case types.RelayFormatGemini:
+		level, hasLevel := firstStringValue(data,
+			"generationConfig.thinkingConfig.thinkingLevel",
+			"generation_config.thinking_config.thinking_level",
+		)
+		if level != "" {
+			return level, true
+		}
+		for _, path := range []string{
+			"generationConfig.thinkingConfig.thinkingBudget",
+			"generation_config.thinking_config.thinking_budget",
+		} {
+			if budget := gjson.GetBytes(data, path); budget.Exists() {
+				return reasoningEffortFromBudgetValue(budget)
+			}
+		}
+		return "", hasLevel
+	default:
+		return "", false
+	}
+}
+
+func firstStringValue(data []byte, paths ...string) (string, bool) {
+	for _, path := range paths {
+		value := gjson.GetBytes(data, path)
+		if !value.Exists() {
+			continue
+		}
+		if value.Type != gjson.String {
+			return "", true
+		}
+		return strings.TrimSpace(value.String()), true
+	}
+	return "", false
+}
+
+func reasoningEffortFromBudgetValue(value gjson.Result) (string, bool) {
+	if value.Type != gjson.Number {
+		return "", true
+	}
+	budget := value.Float()
+	switch {
+	case budget == 0:
+		return string(kitreasoning.EffortNone), true
+	case budget < 0:
+		return string(kitreasoning.EffortHigh), true
+	case budget <= 1024:
+		return string(kitreasoning.EffortLow), true
+	case budget <= 8192:
+		return string(kitreasoning.EffortMedium), true
+	default:
+		return string(kitreasoning.EffortHigh), true
+	}
+}
+
+func shouldEnableParamOverrideAudit(paramOverride map[string]any) bool {
 	if common.DebugEnabled {
 		return true
 	}
@@ -232,7 +360,7 @@ func shouldEnableParamOverrideAudit(paramOverride map[string]interface{}) bool {
 	return false
 }
 
-func getParamOverrideAuditRecorder(context map[string]interface{}) *paramOverrideAuditRecorder {
+func getParamOverrideAuditRecorder(context map[string]any) *paramOverrideAuditRecorder {
 	if context == nil {
 		return nil
 	}
@@ -240,7 +368,7 @@ func getParamOverrideAuditRecorder(context map[string]interface{}) *paramOverrid
 	return recorder
 }
 
-func (r *paramOverrideAuditRecorder) recordOperation(mode, path, from, to string, value interface{}) {
+func (r *paramOverrideAuditRecorder) recordOperation(mode, path, from, to string, value any) {
 	if r == nil {
 		return
 	}
@@ -274,15 +402,10 @@ func shouldAuditOperation(mode, path, from, to string) bool {
 	if common.DebugEnabled {
 		return true
 	}
-	for _, candidate := range []string{path, from, to} {
-		if shouldAuditParamPath(candidate) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc([]string{path, from, to}, shouldAuditParamPath)
 }
 
-func formatParamOverrideAuditValue(value interface{}) string {
+func formatParamOverrideAuditValue(value any) string {
 	switch typed := value.(type) {
 	case nil:
 		return "<empty>"
@@ -293,7 +416,7 @@ func formatParamOverrideAuditValue(value interface{}) string {
 	}
 }
 
-func buildParamOverrideAuditLine(mode, path, from, to string, value interface{}) string {
+func buildParamOverrideAuditLine(mode, path, from, to string, value any) string {
 	mode = strings.TrimSpace(mode)
 	path = strings.TrimSpace(path)
 	from = strings.TrimSpace(from)
@@ -381,25 +504,25 @@ func buildParamOverrideAuditLine(mode, path, from, to string, value interface{})
 	}
 }
 
-func getParamOverrideMap(info *RelayInfo) map[string]interface{} {
+func getParamOverrideMap(info *RelayInfo) map[string]any {
 	if info == nil || info.ChannelMeta == nil {
 		return nil
 	}
 	return info.ChannelMeta.ParamOverride
 }
 
-func getHeaderOverrideMap(info *RelayInfo) map[string]interface{} {
+func getHeaderOverrideMap(info *RelayInfo) map[string]any {
 	if info == nil || info.ChannelMeta == nil {
 		return nil
 	}
 	return info.ChannelMeta.HeadersOverride
 }
 
-func sanitizeHeaderOverrideMap(source map[string]interface{}) map[string]interface{} {
+func sanitizeHeaderOverrideMap(source map[string]any) map[string]any {
 	if len(source) == 0 {
-		return map[string]interface{}{}
+		return map[string]any{}
 	}
-	target := make(map[string]interface{}, len(source))
+	target := make(map[string]any, len(source))
 	for key, value := range source {
 		normalizedKey := normalizeHeaderContextKey(key)
 		if normalizedKey == "" {
@@ -428,9 +551,9 @@ func isHeaderPassthroughRuleKeyForOverride(key string) bool {
 	return strings.HasPrefix(key, "re:") || strings.HasPrefix(key, "regex:")
 }
 
-func GetEffectiveHeaderOverride(info *RelayInfo) map[string]interface{} {
+func GetEffectiveHeaderOverride(info *RelayInfo) map[string]any {
 	if info == nil {
-		return map[string]interface{}{}
+		return map[string]any{}
 	}
 	if info.UseRuntimeHeadersOverride {
 		return sanitizeHeaderOverrideMap(info.RuntimeHeadersOverride)
@@ -438,25 +561,25 @@ func GetEffectiveHeaderOverride(info *RelayInfo) map[string]interface{} {
 	return sanitizeHeaderOverrideMap(getHeaderOverrideMap(info))
 }
 
-func tryParseOperations(paramOverride map[string]interface{}) ([]ParamOperation, bool) {
+func tryParseOperations(paramOverride map[string]any) ([]ParamOperation, bool) {
 	// 检查是否包含 "operations" 字段
 	opsValue, exists := paramOverride["operations"]
 	if !exists {
 		return nil, false
 	}
 
-	var opMaps []map[string]interface{}
+	var opMaps []map[string]any
 	switch ops := opsValue.(type) {
-	case []interface{}:
-		opMaps = make([]map[string]interface{}, 0, len(ops))
+	case []any:
+		opMaps = make([]map[string]any, 0, len(ops))
 		for _, op := range ops {
-			opMap, ok := op.(map[string]interface{})
+			opMap, ok := op.(map[string]any)
 			if !ok {
 				return nil, false
 			}
 			opMaps = append(opMaps, opMap)
 		}
-	case []map[string]interface{}:
+	case []map[string]any:
 		opMaps = ops
 	default:
 		return nil, false
@@ -482,6 +605,9 @@ func tryParseOperations(paramOverride map[string]interface{}) ([]ParamOperation,
 		}
 		if keepOrigin, ok := opMap["keep_origin"].(bool); ok {
 			operation.KeepOrigin = keepOrigin
+		}
+		if recursive, ok := opMap["recursive"].(bool); ok {
+			operation.Recursive = recursive
 		}
 		if from, ok := opMap["from"].(string); ok {
 			operation.From = from
@@ -677,7 +803,7 @@ func compareNumeric(jsonValue, targetValue gjson.Result, operator string) (bool,
 // 语义保持：每个 paramOverride 顶层 key 视为字面 key（不解析点号路径），
 // 与旧的 reqMap[key] = value 一致。包含 `.` `*` `?` `\` 的 key 会被转义，
 // 防止被 sjson 当作嵌套路径或通配符。
-func applyOperationsLegacy(jsonData []byte, paramOverride map[string]interface{}, auditRecorder *paramOverrideAuditRecorder) ([]byte, error) {
+func applyOperationsLegacy(jsonData []byte, paramOverride map[string]any, auditRecorder *paramOverrideAuditRecorder) ([]byte, error) {
 	if len(paramOverride) == 0 {
 		return jsonData, nil
 	}
@@ -722,7 +848,7 @@ func escapeSjsonLiteralKey(key string) string {
 // payload 来说每次重试都额外多花 2 倍 body 体积的临时内存。
 // 这里改成全程在 []byte 上工作，sjson.SetBytes / gjson.GetBytes 都是
 // 直接读写 []byte，每个操作只会产生一份新 buffer。
-func applyOperations(jsonData []byte, operations []ParamOperation, conditionContext map[string]interface{}) ([]byte, error) {
+func applyOperations(jsonData []byte, operations []ParamOperation, conditionContext map[string]any) ([]byte, error) {
 	context := ensureContextMap(conditionContext)
 	auditRecorder := getParamOverrideAuditRecorder(context)
 	contextJSON, err := marshalContextJSON(context)
@@ -744,17 +870,33 @@ func applyOperations(jsonData []byte, operations []ParamOperation, conditionCont
 		opPath := processNegativeIndex(result, op.Path)
 		var opPaths []string
 		if isPathBasedOperation(op.Mode) {
-			opPaths, err = resolveOperationPaths(result, opPath)
-			if err != nil {
-				return nil, err
-			}
-			if len(opPaths) == 0 {
-				continue
+			if op.Mode == "delete" && (op.Recursive || strings.HasPrefix(op.Path, "**.") || strings.HasPrefix(op.Path, "**")) {
+				opPaths = []string{op.Path}
+			} else {
+				opPaths, err = resolveOperationPaths(result, opPath)
+				if err != nil {
+					return nil, err
+				}
+				if len(opPaths) == 0 {
+					continue
+				}
 			}
 		}
 
 		switch op.Mode {
 		case "delete":
+			if op.Recursive || strings.HasPrefix(op.Path, "**.") || strings.HasPrefix(op.Path, "**") {
+				targetKey := strings.TrimPrefix(op.Path, "**.")
+				targetKey = strings.TrimPrefix(targetKey, "**")
+				targetKey = strings.TrimSpace(targetKey)
+				if targetKey != "" {
+					result, err = deleteKeyRecursively(result, targetKey)
+					if err == nil {
+						auditRecorder.recordOperation("delete", op.Path, "", "", nil)
+					}
+					break
+				}
+			}
 			for _, path := range opPaths {
 				result, err = deleteValue(result, path)
 				if err != nil {
@@ -892,6 +1034,14 @@ func applyOperations(jsonData []byte, operations []ParamOperation, conditionCont
 					break
 				}
 			}
+		case "ensure_tool_ids", "fix_tool_ids":
+			for _, path := range opPaths {
+				result, err = ensureToolIDs(result, path)
+				if err != nil {
+					break
+				}
+				auditRecorder.recordOperation("ensure_tool_ids", path, "", "", nil)
+			}
 		case "set_header":
 			err = setHeaderOverrideInContext(context, op.Path, op.Value, op.KeepOrigin)
 			if err == nil {
@@ -972,7 +1122,7 @@ func applyOperations(jsonData []byte, operations []ParamOperation, conditionCont
 	return result, nil
 }
 
-func parseParamOverrideReturnError(value interface{}) (*ParamOverrideReturnError, error) {
+func parseParamOverrideReturnError(value any) (*ParamOverrideReturnError, error) {
 	result := &ParamOverrideReturnError{
 		StatusCode: http.StatusBadRequest,
 		Code:       string(types.ErrorCodeInvalidRequest),
@@ -985,7 +1135,7 @@ func parseParamOverrideReturnError(value interface{}) (*ParamOverrideReturnError
 		return nil, fmt.Errorf("return_error value is required")
 	case string:
 		result.Message = strings.TrimSpace(raw)
-	case map[string]interface{}:
+	case map[string]any:
 		if message, ok := raw["message"].(string); ok {
 			result.Message = strings.TrimSpace(message)
 		}
@@ -1038,7 +1188,7 @@ func parseParamOverrideReturnError(value interface{}) (*ParamOverrideReturnError
 	return result, nil
 }
 
-func parseOverrideInt(v interface{}) (int, bool) {
+func parseOverrideInt(v any) (int, bool) {
 	switch value := v.(type) {
 	case int:
 		return value, true
@@ -1052,14 +1202,14 @@ func parseOverrideInt(v interface{}) (int, bool) {
 	}
 }
 
-func ensureContextMap(conditionContext map[string]interface{}) map[string]interface{} {
+func ensureContextMap(conditionContext map[string]any) map[string]any {
 	if conditionContext != nil {
 		return conditionContext
 	}
-	return make(map[string]interface{})
+	return make(map[string]any)
 }
 
-func marshalContextJSON(context map[string]interface{}) (string, error) {
+func marshalContextJSON(context map[string]any) (string, error) {
 	if context == nil || len(context) == 0 {
 		return "", nil
 	}
@@ -1070,7 +1220,7 @@ func marshalContextJSON(context map[string]interface{}) (string, error) {
 	return string(ctxBytes), nil
 }
 
-func setHeaderOverrideInContext(context map[string]interface{}, headerName string, value interface{}, keepOrigin bool) error {
+func setHeaderOverrideInContext(context map[string]any, headerName string, value any, keepOrigin bool) error {
 	headerName = normalizeHeaderContextKey(headerName)
 	if headerName == "" {
 		return fmt.Errorf("header name is required")
@@ -1099,16 +1249,16 @@ func setHeaderOverrideInContext(context map[string]interface{}, headerName strin
 	return nil
 }
 
-func resolveHeaderOverrideValue(context map[string]interface{}, headerName string, value interface{}) (string, bool, error) {
+func resolveHeaderOverrideValue(context map[string]any, headerName string, value any) (string, bool, error) {
 	if value == nil {
 		return "", false, fmt.Errorf("header value is required")
 	}
 
-	if mapping, ok := value.(map[string]interface{}); ok {
+	if mapping, ok := value.(map[string]any); ok {
 		return resolveHeaderOverrideValueByMapping(context, headerName, mapping)
 	}
 	if mapping, ok := value.(map[string]string); ok {
-		converted := make(map[string]interface{}, len(mapping))
+		converted := make(map[string]any, len(mapping))
 		for key, item := range mapping {
 			converted[key] = item
 		}
@@ -1122,7 +1272,7 @@ func resolveHeaderOverrideValue(context map[string]interface{}, headerName strin
 	return headerValue, true, nil
 }
 
-func resolveHeaderOverrideValueByMapping(context map[string]interface{}, headerName string, mapping map[string]interface{}) (string, bool, error) {
+func resolveHeaderOverrideValueByMapping(context map[string]any, headerName string, mapping map[string]any) (string, bool, error) {
 	if len(mapping) == 0 {
 		return "", false, fmt.Errorf("header value mapping cannot be empty")
 	}
@@ -1169,7 +1319,7 @@ func resolveHeaderOverrideValueByMapping(context map[string]interface{}, headerN
 	return strings.Join(resultTokens, ","), true, nil
 }
 
-func parseHeaderAppendTokens(mapping map[string]interface{}) ([]string, error) {
+func parseHeaderAppendTokens(mapping map[string]any) ([]string, error) {
 	appendRaw, ok := mapping["$append"]
 	if !ok {
 		return nil, nil
@@ -1177,7 +1327,7 @@ func parseHeaderAppendTokens(mapping map[string]interface{}) ([]string, error) {
 	return parseHeaderReplacementTokens(appendRaw)
 }
 
-func parseHeaderKeepOnlyDeclared(mapping map[string]interface{}) bool {
+func parseHeaderKeepOnlyDeclared(mapping map[string]any) bool {
 	keepOnlyDeclaredRaw, ok := mapping["$keep_only_declared"]
 	if !ok {
 		return false
@@ -1189,7 +1339,7 @@ func parseHeaderKeepOnlyDeclared(mapping map[string]interface{}) bool {
 	return keepOnlyDeclared
 }
 
-func parseHeaderReplacementTokens(value interface{}) ([]string, error) {
+func parseHeaderReplacementTokens(value any) ([]string, error) {
 	switch raw := value.(type) {
 	case nil:
 		return nil, nil
@@ -1201,7 +1351,7 @@ func parseHeaderReplacementTokens(value interface{}) ([]string, error) {
 			tokens = append(tokens, splitHeaderListValue(item)...)
 		}
 		return lo.Uniq(tokens), nil
-	case []interface{}:
+	case []any:
 		tokens := make([]string, 0, len(raw))
 		for _, item := range raw {
 			itemTokens, err := parseHeaderReplacementTokens(item)
@@ -1211,7 +1361,7 @@ func parseHeaderReplacementTokens(value interface{}) ([]string, error) {
 			tokens = append(tokens, itemTokens...)
 		}
 		return lo.Uniq(tokens), nil
-	case map[string]interface{}, map[string]string:
+	case map[string]any, map[string]string:
 		return nil, fmt.Errorf("header replacement value must be string, array or null")
 	default:
 		token := strings.TrimSpace(fmt.Sprintf("%v", raw))
@@ -1233,7 +1383,7 @@ func splitHeaderListValue(raw string) []string {
 	})
 }
 
-func copyHeaderInContext(context map[string]interface{}, fromHeader, toHeader string, keepOrigin bool) error {
+func copyHeaderInContext(context map[string]any, fromHeader, toHeader string, keepOrigin bool) error {
 	fromHeader = normalizeHeaderContextKey(fromHeader)
 	toHeader = normalizeHeaderContextKey(toHeader)
 	if fromHeader == "" || toHeader == "" {
@@ -1246,7 +1396,7 @@ func copyHeaderInContext(context map[string]interface{}, fromHeader, toHeader st
 	return setHeaderOverrideInContext(context, toHeader, value, keepOrigin)
 }
 
-func moveHeaderInContext(context map[string]interface{}, fromHeader, toHeader string, keepOrigin bool) error {
+func moveHeaderInContext(context map[string]any, fromHeader, toHeader string, keepOrigin bool) error {
 	fromHeader = normalizeHeaderContextKey(fromHeader)
 	toHeader = normalizeHeaderContextKey(toHeader)
 	if fromHeader == "" || toHeader == "" {
@@ -1261,7 +1411,7 @@ func moveHeaderInContext(context map[string]interface{}, fromHeader, toHeader st
 	return deleteHeaderOverrideInContext(context, fromHeader)
 }
 
-func deleteHeaderOverrideInContext(context map[string]interface{}, headerName string) error {
+func deleteHeaderOverrideInContext(context map[string]any, headerName string) error {
 	headerName = normalizeHeaderContextKey(headerName)
 	if headerName == "" {
 		return fmt.Errorf("header name is required")
@@ -1271,7 +1421,7 @@ func deleteHeaderOverrideInContext(context map[string]interface{}, headerName st
 	return nil
 }
 
-func parseHeaderPassThroughNames(value interface{}) ([]string, error) {
+func parseHeaderPassThroughNames(value any) ([]string, error) {
 	normalizeNames := func(values []string) []string {
 		names := lo.FilterMap(values, func(item string, _ int) (string, bool) {
 			headerName := normalizeHeaderContextKey(item)
@@ -1292,7 +1442,7 @@ func parseHeaderPassThroughNames(value interface{}) ([]string, error) {
 			return nil, fmt.Errorf("pass_headers value is required")
 		}
 		if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
-			var parsed interface{}
+			var parsed any
 			if err := common.UnmarshalJsonStr(trimmed, &parsed); err == nil {
 				return parseHeaderPassThroughNames(parsed)
 			}
@@ -1302,8 +1452,8 @@ func parseHeaderPassThroughNames(value interface{}) ([]string, error) {
 			return nil, fmt.Errorf("pass_headers value is invalid")
 		}
 		return names, nil
-	case []interface{}:
-		names := lo.FilterMap(raw, func(item interface{}, _ int) (string, bool) {
+	case []any:
+		names := lo.FilterMap(raw, func(item any, _ int) (string, bool) {
 			headerName := normalizeHeaderContextKey(fmt.Sprintf("%v", item))
 			if headerName == "" {
 				return "", false
@@ -1328,7 +1478,7 @@ func parseHeaderPassThroughNames(value interface{}) ([]string, error) {
 			return nil, fmt.Errorf("pass_headers value is invalid")
 		}
 		return names, nil
-	case map[string]interface{}:
+	case map[string]any:
 		candidates := make([]string, 0, 8)
 		if headersRaw, ok := raw["headers"]; ok {
 			names, err := parseHeaderPassThroughNames(headersRaw)
@@ -1369,8 +1519,8 @@ func parseSyncTarget(spec string) (syncTarget, error) {
 		return syncTarget{}, fmt.Errorf("sync_fields target is required")
 	}
 
-	idx := strings.Index(raw, ":")
-	if idx < 0 {
+	before, after, ok := strings.Cut(raw, ":")
+	if !ok {
 		// Backward compatibility: treat bare value as JSON path.
 		return syncTarget{
 			kind: "json",
@@ -1378,8 +1528,8 @@ func parseSyncTarget(spec string) (syncTarget, error) {
 		}, nil
 	}
 
-	kind := strings.ToLower(strings.TrimSpace(raw[:idx]))
-	key := strings.TrimSpace(raw[idx+1:])
+	kind := strings.ToLower(strings.TrimSpace(before))
+	key := strings.TrimSpace(after)
 	if key == "" {
 		return syncTarget{}, fmt.Errorf("sync_fields target key is required: %s", raw)
 	}
@@ -1400,7 +1550,7 @@ func parseSyncTarget(spec string) (syncTarget, error) {
 	}
 }
 
-func readSyncTargetValue(data []byte, context map[string]interface{}, target syncTarget) (interface{}, bool, error) {
+func readSyncTargetValue(data []byte, context map[string]any, target syncTarget) (any, bool, error) {
 	switch target.kind {
 	case "json":
 		path := processNegativeIndex(data, target.key)
@@ -1423,7 +1573,7 @@ func readSyncTargetValue(data []byte, context map[string]interface{}, target syn
 	}
 }
 
-func writeSyncTargetValue(data []byte, context map[string]interface{}, target syncTarget, value interface{}) ([]byte, error) {
+func writeSyncTargetValue(data []byte, context map[string]any, target syncTarget, value any) ([]byte, error) {
 	switch target.kind {
 	case "json":
 		path := processNegativeIndex(data, target.key)
@@ -1442,7 +1592,7 @@ func writeSyncTargetValue(data []byte, context map[string]interface{}, target sy
 	}
 }
 
-func syncFieldsBetweenTargets(data []byte, context map[string]interface{}, fromSpec string, toSpec string) ([]byte, error) {
+func syncFieldsBetweenTargets(data []byte, context map[string]any, fromSpec string, toSpec string) ([]byte, error) {
 	fromTarget, err := parseSyncTarget(fromSpec)
 	if err != nil {
 		return nil, err
@@ -1471,21 +1621,21 @@ func syncFieldsBetweenTargets(data []byte, context map[string]interface{}, fromS
 	return data, nil
 }
 
-func ensureMapKeyInContext(context map[string]interface{}, key string) map[string]interface{} {
+func ensureMapKeyInContext(context map[string]any, key string) map[string]any {
 	if context == nil {
-		return map[string]interface{}{}
+		return map[string]any{}
 	}
 	if existing, ok := context[key]; ok {
-		if mapVal, ok := existing.(map[string]interface{}); ok {
+		if mapVal, ok := existing.(map[string]any); ok {
 			return mapVal
 		}
 	}
-	result := make(map[string]interface{})
+	result := make(map[string]any)
 	context[key] = result
 	return result
 }
 
-func getHeaderValueFromContext(context map[string]interface{}, headerName string) (string, bool) {
+func getHeaderValueFromContext(context map[string]any, headerName string) (string, bool) {
 	headerName = normalizeHeaderContextKey(headerName)
 	if headerName == "" {
 		return "", false
@@ -1508,9 +1658,9 @@ func normalizeHeaderContextKey(key string) string {
 	return strings.TrimSpace(strings.ToLower(key))
 }
 
-func buildRequestHeadersContext(headers map[string]string) map[string]interface{} {
+func buildRequestHeadersContext(headers map[string]string) map[string]any {
 	if len(headers) == 0 {
-		return map[string]interface{}{}
+		return map[string]any{}
 	}
 	entries := lo.Entries(headers)
 	normalizedEntries := lo.FilterMap(entries, func(item lo.Entry[string, string], _ int) (lo.Entry[string, string], bool) {
@@ -1521,12 +1671,12 @@ func buildRequestHeadersContext(headers map[string]string) map[string]interface{
 		}
 		return lo.Entry[string, string]{Key: normalized, Value: value}, true
 	})
-	return lo.SliceToMap(normalizedEntries, func(item lo.Entry[string, string]) (string, interface{}) {
+	return lo.SliceToMap(normalizedEntries, func(item lo.Entry[string, string]) (string, any) {
 		return item.Key, item.Value
 	})
 }
 
-func syncRuntimeHeaderOverrideFromContext(info *RelayInfo, context map[string]interface{}) {
+func syncRuntimeHeaderOverrideFromContext(info *RelayInfo, context map[string]any) {
 	if info == nil || context == nil {
 		return
 	}
@@ -1534,7 +1684,7 @@ func syncRuntimeHeaderOverrideFromContext(info *RelayInfo, context map[string]in
 	if !exists {
 		return
 	}
-	rawMap, ok := raw.(map[string]interface{})
+	rawMap, ok := raw.(map[string]any)
 	if !ok {
 		return
 	}
@@ -1564,7 +1714,7 @@ func copyValue(data []byte, fromPath, toPath string) ([]byte, error) {
 
 func isPathBasedOperation(mode string) bool {
 	switch mode {
-	case "delete", "set", "prepend", "append", "trim_prefix", "trim_suffix", "ensure_prefix", "ensure_suffix", "trim_space", "to_lower", "to_upper", "replace", "regex_replace", "prune_objects":
+	case "delete", "set", "prepend", "append", "trim_prefix", "trim_suffix", "ensure_prefix", "ensure_suffix", "trim_space", "to_lower", "to_upper", "replace", "regex_replace", "prune_objects", "ensure_tool_ids", "fix_tool_ids":
 		return true
 	default:
 		return false
@@ -1579,7 +1729,7 @@ func resolveOperationPaths(data []byte, path string) ([]string, error) {
 }
 
 func expandWildcardPaths(data []byte, path string) ([]string, error) {
-	var root interface{}
+	var root any
 	if err := common.Unmarshal(data, &root); err != nil {
 		return nil, err
 	}
@@ -1589,7 +1739,7 @@ func expandWildcardPaths(data []byte, path string) ([]string, error) {
 	return lo.Uniq(paths), nil
 }
 
-func collectWildcardPaths(node interface{}, segments []string, prefix []string) []string {
+func collectWildcardPaths(node any, segments []string, prefix []string) []string {
 	if len(segments) == 0 {
 		return []string{strings.Join(prefix, ".")}
 	}
@@ -1602,13 +1752,13 @@ func collectWildcardPaths(node interface{}, segments []string, prefix []string) 
 
 	if segment == "*" {
 		switch typed := node.(type) {
-		case map[string]interface{}:
+		case map[string]any:
 			keys := lo.Keys(typed)
 			sort.Strings(keys)
 			return lo.FlatMap(keys, func(key string, _ int) []string {
 				return collectWildcardPaths(typed[key], segments[1:], append(prefix, key))
 			})
-		case []interface{}:
+		case []any:
 			return lo.FlatMap(lo.Range(len(typed)), func(index int, _ int) []string {
 				return collectWildcardPaths(typed[index], segments[1:], append(prefix, strconv.Itoa(index)))
 			})
@@ -1618,7 +1768,7 @@ func collectWildcardPaths(node interface{}, segments []string, prefix []string) 
 	}
 
 	switch typed := node.(type) {
-	case map[string]interface{}:
+	case map[string]any:
 		if isLast {
 			return []string{strings.Join(append(prefix, segment), ".")}
 		}
@@ -1627,7 +1777,7 @@ func collectWildcardPaths(node interface{}, segments []string, prefix []string) 
 			return nil
 		}
 		return collectWildcardPaths(next, segments[1:], append(prefix, segment))
-	case []interface{}:
+	case []any:
 		index, err := strconv.Atoi(segment)
 		if err != nil || index < 0 || index >= len(typed) {
 			return nil
@@ -1648,7 +1798,52 @@ func deleteValue(data []byte, path string) ([]byte, error) {
 	return sjson.DeleteBytes(data, path)
 }
 
-func modifyValue(data []byte, path string, value interface{}, keepOrigin, isPrepend bool) ([]byte, error) {
+func deleteKeyRecursively(data []byte, targetKey string) ([]byte, error) {
+	if len(data) == 0 || targetKey == "" {
+		return data, nil
+	}
+	var root any
+	if err := common.Unmarshal(data, &root); err != nil {
+		return data, err
+	}
+	cleaned, modified := removeKeyInJSONNode(root, targetKey)
+	if !modified {
+		return data, nil
+	}
+	return common.Marshal(cleaned)
+}
+
+func removeKeyInJSONNode(node any, targetKey string) (any, bool) {
+	modified := false
+	switch val := node.(type) {
+	case map[string]any:
+		if _, exists := val[targetKey]; exists {
+			delete(val, targetKey)
+			modified = true
+		}
+		for k, child := range val {
+			cleaned, m := removeKeyInJSONNode(child, targetKey)
+			if m {
+				val[k] = cleaned
+				modified = true
+			}
+		}
+		return val, modified
+	case []any:
+		for i, item := range val {
+			cleaned, m := removeKeyInJSONNode(item, targetKey)
+			if m {
+				val[i] = cleaned
+				modified = true
+			}
+		}
+		return val, modified
+	default:
+		return node, false
+	}
+}
+
+func modifyValue(data []byte, path string, value any, keepOrigin, isPrepend bool) ([]byte, error) {
 	current := gjson.GetBytes(data, path)
 	switch {
 	case current.IsArray():
@@ -1661,12 +1856,12 @@ func modifyValue(data []byte, path string, value interface{}, keepOrigin, isPrep
 	return data, fmt.Errorf("operation not supported for type: %v", current.Type)
 }
 
-func modifyArray(data []byte, path string, value interface{}, isPrepend bool) ([]byte, error) {
+func modifyArray(data []byte, path string, value any, isPrepend bool) ([]byte, error) {
 	current := gjson.GetBytes(data, path)
-	var newArray []interface{}
+	var newArray []any
 	// 添加新值
 	addValue := func() {
-		if arr, ok := value.([]interface{}); ok {
+		if arr, ok := value.([]any); ok {
 			newArray = append(newArray, arr...)
 		} else {
 			newArray = append(newArray, value)
@@ -1689,7 +1884,7 @@ func modifyArray(data []byte, path string, value interface{}, isPrepend bool) ([
 	return sjson.SetBytes(data, path, newArray)
 }
 
-func modifyString(data []byte, path string, value interface{}, isPrepend bool) ([]byte, error) {
+func modifyString(data []byte, path string, value any, isPrepend bool) ([]byte, error) {
 	current := gjson.GetBytes(data, path)
 	valueStr := fmt.Sprintf("%v", value)
 	var newStr string
@@ -1701,7 +1896,7 @@ func modifyString(data []byte, path string, value interface{}, isPrepend bool) (
 	return sjson.SetBytes(data, path, newStr)
 }
 
-func trimStringValue(data []byte, path string, value interface{}, isPrefix bool) ([]byte, error) {
+func trimStringValue(data []byte, path string, value any, isPrefix bool) ([]byte, error) {
 	current := gjson.GetBytes(data, path)
 	if current.Type != gjson.String {
 		return data, fmt.Errorf("operation not supported for type: %v", current.Type)
@@ -1721,7 +1916,7 @@ func trimStringValue(data []byte, path string, value interface{}, isPrefix bool)
 	return sjson.SetBytes(data, path, newStr)
 }
 
-func ensureStringAffix(data []byte, path string, value interface{}, isPrefix bool) ([]byte, error) {
+func ensureStringAffix(data []byte, path string, value any, isPrefix bool) ([]byte, error) {
 	current := gjson.GetBytes(data, path)
 	if current.Type != gjson.String {
 		return data, fmt.Errorf("operation not supported for type: %v", current.Type)
@@ -1789,14 +1984,14 @@ type pruneObjectsOptions struct {
 	recursive  bool
 }
 
-func pruneObjects(data []byte, path, contextJSON string, value interface{}) ([]byte, error) {
+func pruneObjects(data []byte, path, contextJSON string, value any) ([]byte, error) {
 	options, err := parsePruneObjectsOptions(value)
 	if err != nil {
 		return nil, err
 	}
 
 	if path == "" {
-		var root interface{}
+		var root any
 		if err := common.Unmarshal(data, &root); err != nil {
 			return nil, err
 		}
@@ -1812,7 +2007,7 @@ func pruneObjects(data []byte, path, contextJSON string, value interface{}) ([]b
 		return data, nil
 	}
 
-	var targetNode interface{}
+	var targetNode any
 	if target.Type == gjson.JSON {
 		if err := common.UnmarshalJsonStr(target.Raw, &targetNode); err != nil {
 			return nil, err
@@ -1832,7 +2027,7 @@ func pruneObjects(data []byte, path, contextJSON string, value interface{}) ([]b
 	return sjson.SetRawBytes(data, path, cleanedBytes)
 }
 
-func parsePruneObjectsOptions(value interface{}) (pruneObjectsOptions, error) {
+func parsePruneObjectsOptions(value any) (pruneObjectsOptions, error) {
 	opts := pruneObjectsOptions{
 		logic:     "AND",
 		recursive: true,
@@ -1853,7 +2048,7 @@ func parsePruneObjectsOptions(value interface{}) (pruneObjectsOptions, error) {
 				Value: v,
 			},
 		}
-	case map[string]interface{}:
+	case map[string]any:
 		if logic, ok := raw["logic"].(string); ok && strings.TrimSpace(logic) != "" {
 			opts.logic = logic
 		}
@@ -1870,7 +2065,7 @@ func parsePruneObjectsOptions(value interface{}) (pruneObjectsOptions, error) {
 		}
 
 		if whereRaw, exists := raw["where"]; exists {
-			whereMap, ok := whereRaw.(map[string]interface{})
+			whereMap, ok := whereRaw.(map[string]any)
 			if !ok {
 				return opts, fmt.Errorf("prune_objects where must be object")
 			}
@@ -1904,11 +2099,11 @@ func parsePruneObjectsOptions(value interface{}) (pruneObjectsOptions, error) {
 	return opts, nil
 }
 
-func parseConditionOperations(raw interface{}) ([]ConditionOperation, error) {
+func parseConditionOperations(raw any) ([]ConditionOperation, error) {
 	switch typed := raw.(type) {
-	case map[string]interface{}:
+	case map[string]any:
 		entries := lo.Entries(typed)
-		conditions := lo.FilterMap(entries, func(item lo.Entry[string, interface{}], _ int) (ConditionOperation, bool) {
+		conditions := lo.FilterMap(entries, func(item lo.Entry[string, any], _ int) (ConditionOperation, bool) {
 			path := strings.TrimSpace(item.Key)
 			if path == "" {
 				return ConditionOperation{}, false
@@ -1923,11 +2118,11 @@ func parseConditionOperations(raw interface{}) ([]ConditionOperation, error) {
 			return nil, fmt.Errorf("conditions object must contain at least one key")
 		}
 		return conditions, nil
-	case []interface{}:
+	case []any:
 		items := typed
 		result := make([]ConditionOperation, 0, len(items))
 		for _, item := range items {
-			itemMap, ok := item.(map[string]interface{})
+			itemMap, ok := item.(map[string]any)
 			if !ok {
 				return nil, fmt.Errorf("condition must be object")
 			}
@@ -1957,10 +2152,10 @@ func parseConditionOperations(raw interface{}) ([]ConditionOperation, error) {
 	}
 }
 
-func pruneObjectsNode(node interface{}, options pruneObjectsOptions, contextJSON string, isRoot bool) (interface{}, bool, error) {
+func pruneObjectsNode(node any, options pruneObjectsOptions, contextJSON string, isRoot bool) (any, bool, error) {
 	switch value := node.(type) {
-	case []interface{}:
-		result := make([]interface{}, 0, len(value))
+	case []any:
+		result := make([]any, 0, len(value))
 		for _, item := range value {
 			next, drop, err := pruneObjectsNode(item, options, contextJSON, false)
 			if err != nil {
@@ -1972,7 +2167,7 @@ func pruneObjectsNode(node interface{}, options pruneObjectsOptions, contextJSON
 			result = append(result, next)
 		}
 		return result, false, nil
-	case map[string]interface{}:
+	case map[string]any:
 		shouldDrop, err := shouldPruneObject(value, options, contextJSON)
 		if err != nil {
 			return nil, false, err
@@ -2000,7 +2195,7 @@ func pruneObjectsNode(node interface{}, options pruneObjectsOptions, contextJSON
 	}
 }
 
-func shouldPruneObject(node map[string]interface{}, options pruneObjectsOptions, contextJSON string) (bool, error) {
+func shouldPruneObject(node map[string]any, options pruneObjectsOptions, contextJSON string) (bool, error) {
 	nodeBytes, err := common.Marshal(node)
 	if err != nil {
 		return false, err
@@ -2008,9 +2203,9 @@ func shouldPruneObject(node map[string]interface{}, options pruneObjectsOptions,
 	return checkConditions(nodeBytes, contextJSON, options.conditions, options.logic)
 }
 
-func mergeObjects(data []byte, path string, value interface{}, keepOrigin bool) ([]byte, error) {
+func mergeObjects(data []byte, path string, value any, keepOrigin bool) ([]byte, error) {
 	current := gjson.GetBytes(data, path)
-	var currentMap, newMap map[string]interface{}
+	var currentMap, newMap map[string]any
 
 	// 解析当前值（current.Raw 是 data 的子串，避免再分配一份）
 	if err := common.UnmarshalJsonStr(current.Raw, &currentMap); err != nil {
@@ -2018,7 +2213,7 @@ func mergeObjects(data []byte, path string, value interface{}, keepOrigin bool) 
 	}
 	// 解析新值
 	switch v := value.(type) {
-	case map[string]interface{}:
+	case map[string]any:
 		newMap = v
 	default:
 		jsonBytes, _ := common.Marshal(v)
@@ -2027,10 +2222,8 @@ func mergeObjects(data []byte, path string, value interface{}, keepOrigin bool) 
 		}
 	}
 	// 合并
-	result := make(map[string]interface{})
-	for k, v := range currentMap {
-		result[k] = v
-	}
+	result := make(map[string]any)
+	maps.Copy(result, currentMap)
 	for k, v := range newMap {
 		if !keepOrigin || result[k] == nil {
 			result[k] = v
@@ -2043,14 +2236,22 @@ func mergeObjects(data []byte, path string, value interface{}, keepOrigin bool) 
 // 目前内置以下字段：
 //   - upstream_model/model：始终为通道映射后的上游模型名。
 //   - original_model：请求最初指定的模型名。
+//   - user_id：已认证用户 ID。
+//   - user_group：用户所属分组。
+//   - token_group：令牌指定的分组；未指定时回退为用户分组。
+//   - using_group：当前实际使用的分组，自动跨分组重试时可能变化。
 //   - request_path：请求路径
 //   - is_channel_test：是否为渠道测试请求（同 is_test）。
-func BuildParamOverrideContext(info *RelayInfo) map[string]interface{} {
+func BuildParamOverrideContext(info *RelayInfo) map[string]any {
 	if info == nil {
 		return nil
 	}
 
-	ctx := make(map[string]interface{})
+	ctx := make(map[string]any)
+	ctx["user_id"] = info.UserId
+	ctx["user_group"] = info.UserGroup
+	ctx["token_group"] = info.TokenGroup
+	ctx["using_group"] = info.UsingGroup
 	if info.ChannelMeta != nil && info.ChannelMeta.UpstreamModelName != "" {
 		ctx["model"] = info.ChannelMeta.UpstreamModelName
 		ctx["upstream_model"] = info.ChannelMeta.UpstreamModelName
@@ -2076,7 +2277,7 @@ func BuildParamOverrideContext(info *RelayInfo) map[string]interface{} {
 
 	ctx["retry_index"] = info.RetryIndex
 	ctx["is_retry"] = info.RetryIndex > 0
-	ctx["retry"] = map[string]interface{}{
+	ctx["retry"] = map[string]any{
 		"index":    info.RetryIndex,
 		"is_retry": info.RetryIndex > 0,
 	}
@@ -2084,7 +2285,7 @@ func BuildParamOverrideContext(info *RelayInfo) map[string]interface{} {
 	if info.LastError != nil {
 		code := string(info.LastError.GetErrorCode())
 		errorType := string(info.LastError.GetErrorType())
-		lastError := map[string]interface{}{
+		lastError := map[string]any{
 			"status_code": info.LastError.StatusCode,
 			"message":     info.LastError.Error(),
 			"code":        code,
@@ -2103,3 +2304,1763 @@ func BuildParamOverrideContext(info *RelayInfo) map[string]interface{} {
 	ctx["is_channel_test"] = info.IsChannelTest
 	return ctx
 }
+
+func EnsureClaudeToolIDs(data []byte) ([]byte, error) {
+	var err error
+	data, err = ensureToolIDs(data, "messages")
+	if err != nil {
+		return data, err
+	}
+	if gjson.GetBytes(data, "contents").Exists() {
+		data, err = ensureToolIDs(data, "contents")
+		if err != nil {
+			return data, err
+		}
+		if cleaned, cerr := EnsureGeminiSchemaCleanliness(data); cerr == nil && len(cleaned) > 0 {
+			data = cleaned
+		}
+	}
+	if gjson.GetBytes(data, "tools").Exists() {
+		data, err = ensureToolIDs(data, "tools")
+		if err != nil {
+			return data, err
+		}
+	}
+	if cleaned, cerr := EnsureClaudeRequestCleanliness(data); cerr == nil && len(cleaned) > 0 {
+		data = cleaned
+	}
+	return data, nil
+}
+
+func ensureToolIDs(data []byte, path string) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		path = "messages"
+	}
+	target := gjson.GetBytes(data, path)
+	if !target.Exists() {
+		return data, nil
+	}
+	var targetNode any
+	if err := common.UnmarshalJsonStr(target.Raw, &targetNode); err != nil {
+		targetNode = target.Value()
+	}
+
+	repaired, modified := repairToolIDsInNode(targetNode)
+	if !modified {
+		return data, nil
+	}
+	repairedBytes, err := common.Marshal(repaired)
+	if err != nil {
+		return nil, err
+	}
+	return sjson.SetRawBytes(data, path, repairedBytes)
+}
+
+func repairToolIDsInNode(node any) (any, bool) {
+	modified := false
+	switch val := node.(type) {
+	case []any:
+		if reconcileGeminiFunctionCallsAndResponses(val, nil, true) {
+			modified = true
+		}
+		if reconcileMessagesToolCallsAndResults(val) {
+			modified = true
+		}
+		for i, item := range val {
+			repaired, m := repairToolIDsInNode(item)
+			if m {
+				val[i] = repaired
+				modified = true
+			}
+		}
+		return val, modified
+	case map[string]any:
+		// 0. 剔除 LangChain 等框架注入的非标准字段 (例如 returnDirect, return_direct)
+		if _, has := val["returnDirect"]; has {
+			delete(val, "returnDirect")
+			modified = true
+		}
+		if _, has := val["return_direct"]; has {
+			delete(val, "return_direct")
+			modified = true
+		}
+
+		// 1. 检查 Claude 协议的 tool_use block
+		if blockType, ok := val["type"].(string); ok && strings.EqualFold(strings.TrimSpace(blockType), "tool_use") {
+			curID := strings.TrimSpace(fmt.Sprintf("%v", val["id"]))
+			if val["id"] == nil || curID == "" || curID == "<nil>" || curID == "null" {
+				val["id"] = "toolu_" + common.GetUUID()[:24]
+				modified = true
+			}
+		}
+		// 1.1 检查嵌套的 tool_use 对象 (例如 messages.X.content.Y.tool_use.id)
+		if tu, ok := val["tool_use"].(map[string]any); ok {
+			curID := strings.TrimSpace(fmt.Sprintf("%v", tu["id"]))
+			if tu["id"] == nil || curID == "" || curID == "<nil>" || curID == "null" {
+				tu["id"] = "toolu_" + common.GetUUID()[:24]
+				modified = true
+			}
+		}
+		// 1.2 检查 Claude 协议的 tool_result block (解决 tool_result.tool_use_id: Field required)
+		if blockType, ok := val["type"].(string); ok && strings.EqualFold(strings.TrimSpace(blockType), "tool_result") {
+			curID := strings.TrimSpace(fmt.Sprintf("%v", val["tool_use_id"]))
+			if val["tool_use_id"] == nil || curID == "" || curID == "<nil>" || curID == "null" {
+				val["tool_use_id"] = "toolu_" + common.GetUUID()[:24]
+				modified = true
+			}
+		}
+		// 1.3 检查嵌套的 tool_result 对象 (例如 messages.X.content.Y.tool_result.tool_use_id)
+		if tr, ok := val["tool_result"].(map[string]any); ok {
+			curID := strings.TrimSpace(fmt.Sprintf("%v", tr["tool_use_id"]))
+			if tr["tool_use_id"] == nil || curID == "" || curID == "<nil>" || curID == "null" {
+				tr["tool_use_id"] = "toolu_" + common.GetUUID()[:24]
+				modified = true
+			}
+		}
+		// 1.4 检查 Gemini 协议的 functionCall
+		if fc, ok := val["functionCall"].(map[string]any); ok {
+			curID := strings.TrimSpace(fmt.Sprintf("%v", fc["id"]))
+			if fc["id"] == nil || curID == "" || curID == "<nil>" || curID == "null" {
+				if pmID := strings.TrimSpace(fmt.Sprintf("%v", val["id"])); pmID != "" && pmID != "<nil>" && pmID != "null" {
+					curID = pmID
+				} else {
+					curID = "toolu_" + common.GetUUID()[:24]
+				}
+				fc["id"] = curID
+				modified = true
+			}
+			// Gemini Part 顶层绝对不能包含 id 字段，否则触发上游 400 Unknown name "id" at 'request.contents[X].parts[Y]'
+			if _, hasID := val["id"]; hasID {
+				delete(val, "id")
+				modified = true
+			}
+		}
+		// 1.5 检查 Gemini 协议的 functionResponse
+		if fr, ok := val["functionResponse"].(map[string]any); ok {
+			curID := strings.TrimSpace(fmt.Sprintf("%v", fr["id"]))
+			if fr["id"] == nil || curID == "" || curID == "<nil>" || curID == "null" {
+				if frName := strings.TrimSpace(fmt.Sprintf("%v", fr["name"])); frName != "" && (strings.HasPrefix(frName, "toolu_") || strings.HasPrefix(frName, "call_")) {
+					curID = frName
+				} else if pmID := strings.TrimSpace(fmt.Sprintf("%v", val["id"])); pmID != "" && pmID != "<nil>" && pmID != "null" {
+					curID = pmID
+				} else {
+					curID = "toolu_" + common.GetUUID()[:24]
+				}
+				fr["id"] = curID
+				modified = true
+			}
+			// Gemini Part 顶层绝对不能包含 id 字段，否则触发上游 400 Unknown name "id" at 'request.contents[X].parts[Y]'
+			if _, hasID := val["id"]; hasID {
+				delete(val, "id")
+				modified = true
+			}
+		}
+		// 2. 检查 OpenAI 协议的 tool_calls 列表
+		if rawCalls, ok := val["tool_calls"].([]any); ok {
+			for _, rc := range rawCalls {
+				if callMap, ok := rc.(map[string]any); ok {
+					curID := strings.TrimSpace(fmt.Sprintf("%v", callMap["id"]))
+					if callMap["id"] == nil || curID == "" || curID == "<nil>" || curID == "null" {
+						callMap["id"] = "call_" + common.GetUUID()[:24]
+						modified = true
+					}
+				}
+			}
+		}
+		// 3. 递归遍历所有子字段
+		for k, child := range val {
+			repaired, m := repairToolIDsInNode(child)
+			if m {
+				val[k] = repaired
+				modified = true
+			}
+		}
+		return val, modified
+	default:
+		return node, false
+	}
+}
+
+// IsToolUseIDError 识别上游返回的缺少 tool_use.id / tool_result.tool_use_id / functionCall.id / functionResponse.name 等报错
+func IsToolUseIDError(errMsg string) bool {
+	if errMsg == "" {
+		return false
+	}
+	s := strings.ToLower(errMsg)
+	return strings.Contains(s, "tool_use.id") ||
+		strings.Contains(s, "tool_use_id") ||
+		strings.Contains(s, "tool_result.tool_use_id") ||
+		strings.Contains(s, "缺少名称且无法唯一关联调用") ||
+		(strings.Contains(s, "function result") && strings.Contains(s, "缺少名称")) ||
+		(strings.Contains(s, "tool_use") && strings.Contains(s, "field required")) ||
+		(strings.Contains(s, "tool_result") && strings.Contains(s, "field required")) ||
+		(strings.Contains(s, "tool_use") && strings.Contains(s, "id: required")) ||
+		(strings.Contains(s, "tool_use") && strings.Contains(s, "missing"))
+}
+
+type geminiFuncCallRef struct {
+	id      string
+	name    string
+	matched bool
+	fcMap   map[string]any
+}
+
+func cleanMetaStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	s := strings.TrimSpace(fmt.Sprintf("%v", v))
+	if s == "" || s == "<nil>" || strings.EqualFold(s, "null") || strings.EqualFold(s, "undefined") {
+		return ""
+	}
+	return s
+}
+
+func extractGeminiDeclaredToolNames(rootMap map[string]any) []string {
+	if rootMap == nil {
+		return nil
+	}
+	rawTools, ok := rootMap["tools"].([]any)
+	if !ok || len(rawTools) == 0 {
+		return nil
+	}
+	var names []string
+	seen := make(map[string]struct{})
+	for _, tItem := range rawTools {
+		tMap, isMap := tItem.(map[string]any)
+		if !isMap || tMap == nil {
+			continue
+		}
+		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+			decls, dOk := tMap[declKey].([]any)
+			if !dOk {
+				continue
+			}
+			for _, dItem := range decls {
+				dMap, dIsMap := dItem.(map[string]any)
+				if !dIsMap || dMap == nil {
+					continue
+				}
+				if name := cleanMetaStr(dMap["name"]); name != "" {
+					if _, exists := seen[name]; !exists {
+						seen[name] = struct{}{}
+						names = append(names, name)
+					}
+				}
+			}
+		}
+	}
+	return names
+}
+
+// reconcileMessagesToolCallsAndResults 跨轮次扫描 OpenAI/Claude messages 数组，
+// 将上一轮 assistant 的 tool_use.id / tool_calls[].id 与下一轮缺失 ID 的 tool_result.tool_use_id / tool.tool_call_id 按序严格对齐。
+func reconcileMessagesToolCallsAndResults(messages []any) bool {
+	if len(messages) == 0 {
+		return false
+	}
+	cleanID := func(v any) string {
+		if v == nil {
+			return ""
+		}
+		s := strings.TrimSpace(fmt.Sprintf("%v", v))
+		if s == "" || s == "<nil>" || s == "null" {
+			return ""
+		}
+		return s
+	}
+
+	modified := false
+	var pendingIDs []string
+	pendingIdx := 0
+
+	for _, rawMsg := range messages {
+		msgMap, ok := rawMsg.(map[string]any)
+		if !ok || msgMap == nil {
+			continue
+		}
+		role := strings.ToLower(cleanID(msgMap["role"]))
+
+		// 收集本条消息中的 tool_calls (OpenAI) 或 tool_use (Claude)
+		var turnCallIDs []string
+		if rawCalls, ok := msgMap["tool_calls"].([]any); ok {
+			for _, rc := range rawCalls {
+				callMap, isMap := rc.(map[string]any)
+				if !isMap || callMap == nil {
+					continue
+				}
+				id := cleanID(callMap["id"])
+				if id == "" {
+					id = "call_" + common.GetUUID()[:24]
+					callMap["id"] = id
+					modified = true
+				}
+				turnCallIDs = append(turnCallIDs, id)
+			}
+		}
+
+		if contentBlocks, ok := msgMap["content"].([]any); ok {
+			for _, rawBlock := range contentBlocks {
+				bMap, isMap := rawBlock.(map[string]any)
+				if !isMap || bMap == nil {
+					continue
+				}
+				bType := strings.ToLower(cleanID(bMap["type"]))
+				if bType == "tool_use" {
+					id := cleanID(bMap["id"])
+					if id == "" {
+						id = "toolu_" + common.GetUUID()[:24]
+						bMap["id"] = id
+						modified = true
+					}
+					turnCallIDs = append(turnCallIDs, id)
+				} else if tu, ok := bMap["tool_use"].(map[string]any); ok {
+					id := cleanID(tu["id"])
+					if id == "" {
+						id = "toolu_" + common.GetUUID()[:24]
+						tu["id"] = id
+						modified = true
+					}
+					turnCallIDs = append(turnCallIDs, id)
+				}
+			}
+		}
+
+		if len(turnCallIDs) > 0 {
+			pendingIDs = turnCallIDs
+			pendingIdx = 0
+		}
+
+		// 回填缺失的 OpenAI role="tool" 的 tool_call_id
+		if role == "tool" {
+			if cleanID(msgMap["tool_call_id"]) == "" && pendingIdx < len(pendingIDs) {
+				msgMap["tool_call_id"] = pendingIDs[pendingIdx]
+				pendingIdx++
+				modified = true
+			} else if cleanID(msgMap["tool_call_id"]) != "" && pendingIdx < len(pendingIDs) {
+				pendingIdx++
+			}
+		}
+
+		// 回填缺失的 Claude tool_result.tool_use_id
+		if contentBlocks, ok := msgMap["content"].([]any); ok {
+			for _, rawBlock := range contentBlocks {
+				bMap, isMap := rawBlock.(map[string]any)
+				if !isMap || bMap == nil {
+					continue
+				}
+				bType := strings.ToLower(cleanID(bMap["type"]))
+				if bType == "tool_result" {
+					if cleanID(bMap["tool_use_id"]) == "" && pendingIdx < len(pendingIDs) {
+						bMap["tool_use_id"] = pendingIDs[pendingIdx]
+						pendingIdx++
+						modified = true
+					} else if cleanID(bMap["tool_use_id"]) != "" && pendingIdx < len(pendingIDs) {
+						pendingIdx++
+					}
+				} else if tr, ok := bMap["tool_result"].(map[string]any); ok {
+					if cleanID(tr["tool_use_id"]) == "" && pendingIdx < len(pendingIDs) {
+						tr["tool_use_id"] = pendingIDs[pendingIdx]
+						pendingIdx++
+						modified = true
+					} else if cleanID(tr["tool_use_id"]) != "" && pendingIdx < len(pendingIDs) {
+						pendingIdx++
+					}
+				}
+			}
+		}
+	}
+
+	return modified
+}
+
+// reconcileGeminiFunctionCallsAndResponses 跨轮次扫描 Gemini contents，完成：
+// 1. 规范化 snake_case (function_call / function_response / functionResult / function_result) 到标准 camelCase
+// 2. 自动为缺少 name 的 functionResponse 从前序 functionCall（按 id、同轮次序号、最近未匹配调用或声明工具列表）回填函数名，
+//    彻底解决上游 AI Studio / Sub2API 报 "编码 content X: part Y: function result 缺少名称且无法唯一关联调用"
+// 3. 将配对的 functionCall.id 与 functionResponse.id 严格对齐（避免独立随机生成导致 id 失配）
+func reconcileGeminiFunctionCallsAndResponses(contents []any, declaredToolNames []string, ensureIDs bool) bool {
+	if len(contents) == 0 {
+		return false
+	}
+	modified := false
+	allCalls := make([]*geminiFuncCallRef, 0)
+	currentBatchCalls := make([]*geminiFuncCallRef, 0)
+	callsByID := make(map[string]*geminiFuncCallRef)
+	lastTurnHadResponse := false
+
+	for _, item := range contents {
+		cMap, ok := item.(map[string]any)
+		if !ok || cMap == nil {
+			continue
+		}
+		parts, pOk := cMap["parts"].([]any)
+		if !pOk || len(parts) == 0 {
+			continue
+		}
+
+		turnHasCall := false
+		for _, p := range parts {
+			partMap, isMap := p.(map[string]any)
+			if !isMap || partMap == nil {
+				continue
+			}
+			if fcSnake, hasSnake := partMap["function_call"].(map[string]any); hasSnake {
+				if _, hasCamel := partMap["functionCall"].(map[string]any); !hasCamel {
+					partMap["functionCall"] = fcSnake
+				}
+				delete(partMap, "function_call")
+				modified = true
+			}
+			fc, hasFC := partMap["functionCall"].(map[string]any)
+			if !hasFC || fc == nil {
+				continue
+			}
+			if lastTurnHadResponse && !turnHasCall {
+				currentBatchCalls = nil
+				lastTurnHadResponse = false
+			}
+			turnHasCall = true
+
+			fcName := cleanMetaStr(fc["name"])
+			if fcName == "" {
+				for _, altKey := range []string{"function_name", "tool_name"} {
+					if alt := cleanMetaStr(fc[altKey]); alt != "" {
+						fcName = alt
+						delete(fc, altKey)
+						modified = true
+						break
+					}
+				}
+			}
+			if fcName == "" {
+				if len(declaredToolNames) > 0 {
+					fcName = declaredToolNames[0]
+				} else {
+					fcName = "tool_call"
+				}
+				fc["name"] = fcName
+				modified = true
+			}
+
+			fcID := cleanMetaStr(fc["id"])
+			if fcID == "" {
+				if pmID := cleanMetaStr(partMap["id"]); pmID != "" {
+					fcID = pmID
+					fc["id"] = fcID
+					modified = true
+				} else if ensureIDs {
+					fcID = "toolu_" + common.GetUUID()[:24]
+					fc["id"] = fcID
+					modified = true
+				}
+			}
+			if _, hasTopID := partMap["id"]; hasTopID {
+				delete(partMap, "id")
+				modified = true
+			}
+
+			ref := &geminiFuncCallRef{
+				id:    fcID,
+				name:  fcName,
+				fcMap: fc,
+			}
+			allCalls = append(allCalls, ref)
+			currentBatchCalls = append(currentBatchCalls, ref)
+			if fcID != "" {
+				callsByID[fcID] = ref
+			}
+		}
+
+		respOrdinal := 0
+		for _, p := range parts {
+			partMap, isMap := p.(map[string]any)
+			if !isMap || partMap == nil {
+				continue
+			}
+			for _, altPartKey := range []string{"function_response", "functionResult", "function_result"} {
+				if frAlt, hasAlt := partMap[altPartKey].(map[string]any); hasAlt {
+					if _, hasCamel := partMap["functionResponse"].(map[string]any); !hasCamel {
+						partMap["functionResponse"] = frAlt
+					}
+					delete(partMap, altPartKey)
+					modified = true
+				}
+			}
+			fr, hasFR := partMap["functionResponse"].(map[string]any)
+			if !hasFR || fr == nil {
+				continue
+			}
+			lastTurnHadResponse = true
+
+			frID := cleanMetaStr(fr["id"])
+			for _, altIDKey := range []string{"tool_call_id", "call_id", "tool_use_id"} {
+				if altID := cleanMetaStr(fr[altIDKey]); altID != "" {
+					if frID == "" {
+						frID = altID
+						fr["id"] = frID
+					}
+					delete(fr, altIDKey)
+					modified = true
+				}
+			}
+			if pmID := cleanMetaStr(partMap["id"]); pmID != "" {
+				if frID == "" {
+					frID = pmID
+					fr["id"] = frID
+				}
+				delete(partMap, "id")
+				modified = true
+			} else if _, hasTopID := partMap["id"]; hasTopID {
+				delete(partMap, "id")
+				modified = true
+			}
+
+			frName := cleanMetaStr(fr["name"])
+			for _, altNameKey := range []string{"tool_name", "function_name"} {
+				if altName := cleanMetaStr(fr[altNameKey]); altName != "" {
+					if frName == "" {
+						frName = altName
+						fr["name"] = frName
+					}
+					delete(fr, altNameKey)
+					modified = true
+				}
+			}
+
+			// 若 frName 被客户端误填为 call_xxx / toolu_xxx 调用 ID，且能查到对应的 functionCall
+			if frName != "" && (strings.HasPrefix(frName, "toolu_") || strings.HasPrefix(frName, "call_")) {
+				if ref, exists := callsByID[frName]; exists && ref.name != "" {
+					if frID == "" {
+						frID = frName
+						fr["id"] = frID
+					}
+					frName = ref.name
+					fr["name"] = frName
+					modified = true
+				}
+			}
+
+			var matchedCall *geminiFuncCallRef
+			// 1. 优先通过 id 精确匹配
+			if frID != "" {
+				if ref, exists := callsByID[frID]; exists {
+					matchedCall = ref
+				}
+			}
+			// 2. 若未按 id 匹配上，但有函数名 frName，按函数名匹配
+			if matchedCall == nil && frName != "" {
+				for _, ref := range currentBatchCalls {
+					if !ref.matched && ref.name == frName {
+						matchedCall = ref
+						break
+					}
+				}
+				if matchedCall == nil {
+					for _, ref := range currentBatchCalls {
+						if ref.name == frName {
+							matchedCall = ref
+							break
+						}
+					}
+				}
+				if matchedCall == nil {
+					for i := len(allCalls) - 1; i >= 0; i-- {
+						if !allCalls[i].matched && allCalls[i].name == frName {
+							matchedCall = allCalls[i]
+							break
+						}
+					}
+				}
+				if matchedCall == nil {
+					for i := len(allCalls) - 1; i >= 0; i-- {
+						if allCalls[i].name == frName {
+							matchedCall = allCalls[i]
+							break
+						}
+					}
+				}
+			}
+			// 3. 若缺少函数名 (frName == "")，按当前批次位置/未匹配调用/最近调用依次关联
+			if matchedCall == nil && frName == "" {
+				if respOrdinal < len(currentBatchCalls) && !currentBatchCalls[respOrdinal].matched {
+					matchedCall = currentBatchCalls[respOrdinal]
+				}
+				if matchedCall == nil {
+					for _, ref := range currentBatchCalls {
+						if !ref.matched {
+							matchedCall = ref
+							break
+						}
+					}
+				}
+				if matchedCall == nil && respOrdinal < len(currentBatchCalls) {
+					matchedCall = currentBatchCalls[respOrdinal]
+				}
+				if matchedCall == nil && len(currentBatchCalls) > 0 {
+					matchedCall = currentBatchCalls[len(currentBatchCalls)-1]
+				}
+				if matchedCall == nil {
+					for i := len(allCalls) - 1; i >= 0; i-- {
+						if !allCalls[i].matched {
+							matchedCall = allCalls[i]
+							break
+						}
+					}
+				}
+				if matchedCall == nil && len(allCalls) > 0 {
+					matchedCall = allCalls[len(allCalls)-1]
+				}
+			}
+
+			if matchedCall != nil {
+				matchedCall.matched = true
+				if frName == "" && matchedCall.name != "" {
+					frName = matchedCall.name
+					fr["name"] = frName
+					modified = true
+				}
+				if matchedCall.id != "" {
+					if frID != matchedCall.id {
+						frID = matchedCall.id
+						fr["id"] = frID
+						modified = true
+					}
+				} else if frID != "" {
+					matchedCall.id = frID
+					matchedCall.fcMap["id"] = frID
+					callsByID[frID] = matchedCall
+					modified = true
+				} else if ensureIDs {
+					newID := "toolu_" + common.GetUUID()[:24]
+					matchedCall.id = newID
+					matchedCall.fcMap["id"] = newID
+					callsByID[newID] = matchedCall
+					frID = newID
+					fr["id"] = newID
+					modified = true
+				}
+			} else {
+				// 没有任何前序 functionCall（例如客户端截断了历史上下文），兜底填充合法函数名
+				if frName == "" {
+					if respMap, rOk := fr["response"].(map[string]any); rOk {
+						for _, k := range []string{"name", "tool_name", "function_name", "tool", "function"} {
+							if v := cleanMetaStr(respMap[k]); v != "" {
+								frName = v
+								break
+							}
+						}
+					}
+					if frName == "" {
+						if len(declaredToolNames) > 0 {
+							frName = declaredToolNames[0]
+						} else {
+							frName = "tool_result"
+						}
+					}
+					fr["name"] = frName
+					modified = true
+				}
+				if frID == "" && ensureIDs {
+					frID = "toolu_" + common.GetUUID()[:24]
+					fr["id"] = frID
+					modified = true
+				}
+			}
+
+			// 确保 functionResponse.response 必为非空 JSON Object (Struct)
+			if fr["response"] == nil {
+				fr["response"] = map[string]any{"result": ""}
+				modified = true
+			} else if _, isObj := fr["response"].(map[string]any); !isObj {
+				fr["response"] = map[string]any{"result": fr["response"]}
+				modified = true
+			}
+
+			respOrdinal++
+		}
+	}
+	return modified
+}
+
+// RepairToolIDsInRawJSON 深度扫描并修复 JSON 原生请求体中的所有工具调用 ID
+func RepairToolIDsInRawJSON(data []byte) ([]byte, bool) {
+	if len(data) == 0 {
+		return data, false
+	}
+	repaired, err := EnsureClaudeToolIDs(data)
+	if err == nil && len(repaired) > 0 && !bytes.Equal(repaired, data) {
+		return repaired, true
+	}
+	return data, false
+}
+
+// EnsureGeminiSchemaCleanliness 深度清洗 Gemini 请求体中的 schema/enum（例如 generation_config.response_schema.enum 或 tools 中的 enum），
+// 剔除空字符串等非法元素，防止上游 400 * response_schema...enum[x]: cannot be empty
+func EnsureGeminiSchemaCleanliness(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return data, nil
+	}
+	var root any
+	if err := common.UnmarshalJsonStr(string(data), &root); err != nil {
+		return data, nil
+	}
+	cleaned, modified := cleanEmptyEnumsInJSONNode(root)
+	partsMod := cleanGeminiContentsAndParts(cleaned)
+	if !modified && !partsMod {
+		return data, nil
+	}
+	return common.Marshal(cleaned)
+}
+
+func cleanEmptyEnumsInJSONNode(node any) (any, bool) {
+	modified := false
+	switch val := node.(type) {
+	case []any:
+		for i, item := range val {
+			cleaned, m := cleanEmptyEnumsInJSONNode(item)
+			if m {
+				val[i] = cleaned
+				modified = true
+			}
+		}
+		return val, modified
+	case map[string]any:
+		// 1. 过滤当前 map 自身的无效空 key，避免 Proto fields must have a name
+		for k := range val {
+			if strings.TrimSpace(k) == "" {
+				delete(val, k)
+				modified = true
+			}
+		}
+
+		// 2. 剔除 Gemini 不支持的已知非标准业务扩展字段，避免上游 400 Unknown name ...: Cannot find field 或 Python Pydantic extra inputs are not permitted
+		unsupportedKeys := []string{"availableArgs", "validTargetCharacterIds", "uniqueItems", "$schema"}
+		for _, key := range unsupportedKeys {
+			if _, exists := val[key]; exists {
+				delete(val, key)
+				modified = true
+			}
+		}
+
+		// 3. 深度清洗 Schema properties：剔除空属性名 "" 以及属性内部非法的 parts/contents 字段
+		if rawProps, hasProps := val["properties"]; hasProps && rawProps != nil {
+			if propsMap, ok := rawProps.(map[string]any); ok {
+				for pName, pVal := range propsMap {
+					if strings.TrimSpace(pName) == "" {
+						delete(propsMap, pName)
+						modified = true
+						continue
+					}
+					if pValMap, isMap := pVal.(map[string]any); isMap {
+						for _, badField := range []string{"parts", "contents"} {
+							if _, hasBad := pValMap[badField]; hasBad {
+								delete(pValMap, badField)
+								modified = true
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// 4. 同步清洗 required 列表中的空字符串或已被剔除的属性
+		if rawReq, hasReq := val["required"]; hasReq && rawReq != nil {
+			if reqSlice, ok := rawReq.([]any); ok {
+				var propsMap map[string]any
+				if p, ok := val["properties"].(map[string]any); ok {
+					propsMap = p
+				}
+				newReq := make([]any, 0, len(reqSlice))
+				for _, r := range reqSlice {
+					if rStr, isStr := r.(string); isStr {
+						trimmed := strings.TrimSpace(rStr)
+						if trimmed == "" {
+							modified = true
+							continue
+						}
+						if propsMap != nil {
+							if _, inProps := propsMap[rStr]; !inProps {
+								modified = true
+								continue
+							}
+						}
+						newReq = append(newReq, trimmed)
+					} else if r != nil {
+						newReq = append(newReq, r)
+					} else {
+						modified = true
+					}
+				}
+				if len(newReq) != len(reqSlice) {
+					val["required"] = newReq
+					modified = true
+				}
+			}
+		}
+
+		if rawEnum, hasEnum := val["enum"]; hasEnum && rawEnum != nil {
+			if enumSlice, ok := rawEnum.([]any); ok {
+				newSlice := make([]any, 0, len(enumSlice))
+				for _, item := range enumSlice {
+					if s, isStr := item.(string); isStr {
+						if strings.TrimSpace(s) != "" {
+							newSlice = append(newSlice, s)
+						} else {
+							modified = true
+						}
+					} else if item != nil {
+						newSlice = append(newSlice, item)
+					} else {
+						modified = true
+					}
+				}
+				if len(newSlice) > 0 {
+					val["enum"] = newSlice
+				} else {
+					delete(val, "enum")
+					modified = true
+				}
+			}
+		}
+		for k, child := range val {
+			cleaned, m := cleanEmptyEnumsInJSONNode(child)
+			if m {
+				val[k] = cleaned
+				modified = true
+			}
+		}
+		return val, modified
+	default:
+		return node, false
+	}
+}
+
+func cleanGeminiContentsAndParts(root any) bool {
+	modified := false
+	if rootMap, ok := root.(map[string]any); ok {
+		// 1. 先清理全空的 systemInstruction / system_instruction，避免后续 cleanPartsList 将空字符串转成空格 " " 发送给上游
+		for _, sysKey := range []string{"systemInstruction", "system_instruction"} {
+			if sysVal, exists := rootMap[sysKey]; exists && sysVal != nil {
+				if sysMap, sOk := sysVal.(map[string]any); sOk {
+					if isGeminiPartsAllEmpty(sysMap["parts"], false) {
+						delete(rootMap, sysKey)
+						modified = true
+					}
+				}
+			}
+		}
+	}
+
+	if recursiveCleanGeminiParts(root) {
+		modified = true
+	}
+
+	if rootMap, ok := root.(map[string]any); ok {
+		// 校准 generationConfig / generation_config 越界采样参数（防止 temperature > 2.0 或 topP > 1.0 触发 Request contains an invalid argument）
+		for _, gcKey := range []string{"generationConfig", "generation_config"} {
+			if gcVal, exists := rootMap[gcKey]; exists && gcVal != nil {
+				if gcMap, gOk := gcVal.(map[string]any); gOk {
+					if temp, tOk := parseJSONFloat64(gcMap["temperature"]); tOk {
+						if temp < 0 {
+							gcMap["temperature"] = 0.0
+							modified = true
+						} else if temp > 2.0 {
+							gcMap["temperature"] = 2.0
+							modified = true
+						}
+					}
+					for _, tpKey := range []string{"topP", "top_p"} {
+						if topP, pOk := parseJSONFloat64(gcMap[tpKey]); pOk {
+							if topP <= 0 {
+								delete(gcMap, tpKey)
+								modified = true
+							} else if topP > 1.0 {
+								gcMap[tpKey] = 1.0
+								modified = true
+							}
+						}
+					}
+					for _, tkKey := range []string{"topK", "top_k"} {
+						if topK, kOk := parseJSONFloat64(gcMap[tkKey]); kOk && topK < 1 {
+							delete(gcMap, tkKey)
+							modified = true
+						}
+					}
+					// 规范化 imageConfig / image_config 及其内部的 aspectRatio / imageSize
+					if snakeIC, hasSnakeIC := gcMap["image_config"].(map[string]any); hasSnakeIC {
+						camelIC, _ := gcMap["imageConfig"].(map[string]any)
+						if camelIC == nil {
+							camelIC = make(map[string]any, len(snakeIC))
+						}
+						for k, v := range snakeIC {
+							if _, exists := camelIC[k]; !exists {
+								camelIC[k] = v
+							}
+						}
+						gcMap["imageConfig"] = camelIC
+						delete(gcMap, "image_config")
+						modified = true
+					}
+					if imgCfg, hasIC := gcMap["imageConfig"].(map[string]any); hasIC && imgCfg != nil {
+						if ar, hasAR := imgCfg["aspect_ratio"]; hasAR {
+							if _, hasCamel := imgCfg["aspectRatio"]; !hasCamel {
+								imgCfg["aspectRatio"] = ar
+							}
+							delete(imgCfg, "aspect_ratio")
+							modified = true
+						}
+						if is, hasIS := imgCfg["image_size"]; hasIS {
+							if _, hasCamel := imgCfg["imageSize"]; !hasCamel {
+								imgCfg["imageSize"] = is
+							}
+							delete(imgCfg, "image_size")
+							modified = true
+						}
+						if is, hasIS := imgCfg["imageSize"]; hasIS && is != nil {
+							normIS := dto.NormalizeGeminiImageSize(is)
+							if normIS != "" && normIS != fmt.Sprintf("%v", is) {
+								imgCfg["imageSize"] = normIS
+								modified = true
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if rawContents, hasContents := rootMap["contents"]; hasContents {
+			contents, cOk := rawContents.([]any)
+			if !cOk || len(contents) == 0 {
+				rootMap["contents"] = []any{
+					map[string]any{
+						"role":  "user",
+						"parts": []any{map[string]any{"text": " "}},
+					},
+				}
+				modified = true
+			} else {
+				for i, item := range contents {
+					if cMap, mOk := item.(map[string]any); mOk {
+						role := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", cMap["role"])))
+						if role == "assistant" {
+							cMap["role"] = "model"
+							modified = true
+						} else if role == "tool" {
+							cMap["role"] = "user"
+							modified = true
+						} else if i == 0 && (role == "" || role == "<nil>") {
+							cMap["role"] = "user"
+							modified = true
+						}
+					}
+				}
+
+				// 合并连续的 model 回合（特别是 [model(text), model(functionCall)]），并确保包含 functionCall 的 model 回合前必定紧邻 user 或 functionResponse 回合，
+				// 彻底消除上游 400 "Please ensure that function call turn comes immediately after a user turn or after a function response turn."
+				mergedContents := make([]any, 0, len(contents)+1)
+				for _, item := range contents {
+					cMap, mOk := item.(map[string]any)
+					if !mOk {
+						mergedContents = append(mergedContents, item)
+						continue
+					}
+					role := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", cMap["role"])))
+					if role == "model" {
+						if len(mergedContents) > 0 {
+							if prevMap, pOk := mergedContents[len(mergedContents)-1].(map[string]any); pOk {
+								prevRole := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", prevMap["role"])))
+								if prevRole == "model" {
+									prevParts, _ := prevMap["parts"].([]any)
+									curParts, _ := cMap["parts"].([]any)
+									prevMap["parts"] = append(prevParts, curParts...)
+									modified = true
+									continue
+								}
+							}
+						} else if hasGeminiFunctionCallPart(cMap["parts"]) {
+							// 首条消息即为 model(functionCall)，在前面补齐一条 user 消息
+							mergedContents = append(mergedContents, map[string]any{
+								"role":  "user",
+								"parts": []any{map[string]any{"text": "Continue."}},
+							})
+							modified = true
+						}
+					}
+					mergedContents = append(mergedContents, cMap)
+				}
+				contents = mergedContents
+
+				// 自动关联并补齐 functionResponse 缺失的 name 与配对 id（解决 "function result 缺少名称且无法唯一关联调用"）
+				if reconcileGeminiFunctionCallsAndResponses(contents, extractGeminiDeclaredToolNames(rootMap), false) {
+					modified = true
+				}
+
+				// 2. 处理 contents 末尾为 role="model"（如酒馆 SillyTavern / RP 客户端的 Assistant Prefill 预填充）：
+				// Google Gemini / Vertex AI / CodeAssist 严格要求多轮对话必须以 user 或 functionResponse 结尾，
+				// 否则上游会报 400 (或被上游网关包装为 500 upstream service request failed)。
+				// - 若末尾 model 消息为空白或占位符（"."、"..."），直接剔除（pop）；
+				// - 若末尾 model 消息包含实际预填充文本，则在末尾自动追加一条 user 引导消息，既保留预填充上文又满足以 user 结尾。
+				for len(contents) > 0 {
+					lastIdx := len(contents) - 1
+					lastMsg, mOk := contents[lastIdx].(map[string]any)
+					if !mOk {
+						break
+					}
+					role := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", lastMsg["role"])))
+					if role != "model" && role != "assistant" {
+						break
+					}
+					if hasGeminiToolOrCodePart(lastMsg["parts"]) {
+						break
+					}
+					if isGeminiPartsAllEmpty(lastMsg["parts"], true) {
+						contents = contents[:lastIdx]
+						modified = true
+						continue
+					}
+					contents = append(contents, map[string]any{
+						"role":  "user",
+						"parts": []any{map[string]any{"text": "Continue."}},
+					})
+					modified = true
+					break
+				}
+
+				if len(contents) == 0 {
+					contents = append(contents, map[string]any{
+						"role":  "user",
+						"parts": []any{map[string]any{"text": " "}},
+					})
+					modified = true
+				}
+				rootMap["contents"] = contents
+			}
+		}
+	}
+
+	return modified
+}
+
+func parseJSONFloat64(val any) (float64, bool) {
+	switch v := val.(type) {
+	case float64:
+		return v, true
+	case float32:
+		return float64(v), true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	default:
+		return 0, false
+	}
+}
+
+func hasGeminiFunctionCallPart(rawParts any) bool {
+	partsList, ok := rawParts.([]any)
+	if !ok {
+		return false
+	}
+	for _, p := range partsList {
+		partMap, isMap := p.(map[string]any)
+		if !isMap || partMap == nil {
+			continue
+		}
+		for _, k := range []string{"functionCall", "function_call"} {
+			if v, exists := partMap[k]; exists && v != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasGeminiToolOrCodePart(rawParts any) bool {
+	partsList, ok := rawParts.([]any)
+	if !ok {
+		return false
+	}
+	for _, p := range partsList {
+		partMap, isMap := p.(map[string]any)
+		if !isMap || partMap == nil {
+			continue
+		}
+		for _, k := range []string{"functionCall", "function_call", "functionResponse", "function_response", "executableCode", "executable_code", "codeExecutionResult", "code_execution_result"} {
+			if v, exists := partMap[k]; exists && v != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGeminiPartsAllEmpty(rawParts any, treatPlaceholdersAsEmpty bool) bool {
+	partsList, ok := rawParts.([]any)
+	if !ok || len(partsList) == 0 {
+		return true
+	}
+	for _, p := range partsList {
+		if pStr, isStr := p.(string); isStr {
+			trimmed := strings.TrimSpace(pStr)
+			if trimmed == "" {
+				continue
+			}
+			if treatPlaceholdersAsEmpty && (trimmed == "." || trimmed == "..." || trimmed == "。") {
+				continue
+			}
+			return false
+		}
+		partMap, isMap := p.(map[string]any)
+		if !isMap || partMap == nil {
+			continue
+		}
+		if hasGeminiToolOrCodePart(partsList) {
+			return false
+		}
+		for _, ik := range []string{"inlineData", "inline_data"} {
+			if idata, ok := partMap[ik].(map[string]any); ok {
+				if dataStr, hasData := idata["data"].(string); hasData && strings.TrimSpace(dataStr) != "" {
+					return false
+				}
+			}
+		}
+		for _, fk := range []string{"fileData", "file_data"} {
+			if fdata, ok := partMap[fk].(map[string]any); ok {
+				for _, uKey := range []string{"fileUri", "file_uri"} {
+					if u, ok := fdata[uKey].(string); ok && strings.TrimSpace(u) != "" {
+						return false
+					}
+				}
+			}
+		}
+		if tVal, hasText := partMap["text"]; hasText && tVal != nil {
+			trimmed := strings.TrimSpace(fmt.Sprintf("%v", tVal))
+			if trimmed == "" {
+				continue
+			}
+			if treatPlaceholdersAsEmpty && (trimmed == "." || trimmed == "..." || trimmed == "。") {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func cleanPartsList(rawParts any) ([]any, bool) {
+	partsList, ok := rawParts.([]any)
+	if !ok || len(partsList) == 0 {
+		return []any{map[string]any{"text": " "}}, true
+	}
+	pModified := false
+	newParts := make([]any, 0, len(partsList))
+	for _, p := range partsList {
+		if pStr, isStr := p.(string); isStr {
+			newParts = append(newParts, map[string]any{"text": pStr})
+			pModified = true
+			continue
+		}
+		partMap, isMap := p.(map[string]any)
+		if !isMap || partMap == nil {
+			newParts = append(newParts, map[string]any{"text": " "})
+			pModified = true
+			continue
+		}
+
+		// 1. 剔除 Part 顶层非法属性（如 id, availableArgs 等），避免 Unknown name "id" at 'request.contents[X].parts[Y]'
+		if _, hasID := partMap["id"]; hasID {
+			if fc, ok := partMap["functionCall"].(map[string]any); ok {
+				if _, hasFcID := fc["id"]; !hasFcID && partMap["id"] != nil {
+					fc["id"] = partMap["id"]
+				}
+			}
+			delete(partMap, "id")
+			pModified = true
+		}
+		for _, badKey := range []string{"availableArgs", "validTargetCharacterIds", "returnDirect", "return_direct"} {
+			if _, hasBad := partMap[badKey]; hasBad {
+				delete(partMap, badKey)
+				pModified = true
+			}
+		}
+
+		// 2. 检验 oneof data 候选：text, inlineData, functionCall, functionResponse, fileData, executableCode, codeExecutionResult
+		hasValidData := false
+
+		// 2.1 检查 functionCall / functionResponse
+		if fc, ok := partMap["functionCall"].(map[string]any); ok && len(fc) > 0 {
+			hasValidData = true
+		}
+		if fr, ok := partMap["functionResponse"].(map[string]any); ok && len(fr) > 0 {
+			hasValidData = true
+		}
+
+		// 2.2 检查 inlineData / inline_data
+		for _, ik := range []string{"inlineData", "inline_data"} {
+			if idata, ok := partMap[ik].(map[string]any); ok {
+				if dataStr, hasData := idata["data"].(string); hasData && strings.TrimSpace(dataStr) != "" {
+					hasValidData = true
+				} else {
+					delete(partMap, ik)
+					pModified = true
+				}
+			}
+		}
+
+		// 2.3 检查 fileData / file_data
+		for _, fk := range []string{"fileData", "file_data"} {
+			if fdata, ok := partMap[fk].(map[string]any); ok {
+				fileURI := ""
+				if u, ok := fdata["fileUri"].(string); ok {
+					fileURI = u
+				} else if u, ok := fdata["file_uri"].(string); ok {
+					fileURI = u
+				}
+				if strings.TrimSpace(fileURI) != "" {
+					hasValidData = true
+				} else {
+					delete(partMap, fk)
+					pModified = true
+				}
+			}
+		}
+
+		// 2.4 检查 text
+		if tVal, hasText := partMap["text"]; hasText {
+			if tVal == nil {
+				partMap["text"] = " "
+				pModified = true
+				hasValidData = true
+			} else if s, isStr := tVal.(string); isStr {
+				if !hasValidData && strings.TrimSpace(s) == "" {
+					partMap["text"] = " "
+					pModified = true
+				}
+				hasValidData = true
+			} else {
+				partMap["text"] = fmt.Sprintf("%v", tVal)
+				pModified = true
+				hasValidData = true
+			}
+		}
+
+		// 2.5 核心保底：若仍没有任何有效 oneof data（例如只有 {"thought": true} 或空 map）
+		if !hasValidData {
+			partMap["text"] = " "
+			pModified = true
+		}
+
+		newParts = append(newParts, partMap)
+	}
+
+	if len(newParts) == 0 {
+		return []any{map[string]any{"text": " "}}, true
+	}
+	return newParts, pModified
+}
+
+func recursiveCleanGeminiParts(node any) bool {
+	modified := false
+	switch val := node.(type) {
+	case []any:
+		for _, item := range val {
+			if recursiveCleanGeminiParts(item) {
+				modified = true
+			}
+		}
+	case map[string]any:
+		if rawParts, hasParts := val["parts"]; hasParts {
+			cleanedParts, pMod := cleanPartsList(rawParts)
+			if pMod {
+				val["parts"] = cleanedParts
+				modified = true
+			}
+		}
+		for _, child := range val {
+			if recursiveCleanGeminiParts(child) {
+				modified = true
+			}
+		}
+	}
+	return modified
+}
+
+// IsGeminiPartDataError 检测是否为 Gemini 上游返回的 Part 缺少 data、顶层非标准字段、末尾角色不合法、functionCall 顺序或 thoughtSignature 损坏错误
+func IsGeminiPartDataError(errStr string) bool {
+	lower := strings.ToLower(errStr)
+	return strings.Contains(lower, "required oneof field 'data' must have one initialized field") ||
+		strings.Contains(lower, "required oneof field \"data\" must have one initialized field") ||
+		strings.Contains(lower, "unknown name \"id\" at 'request.contents") ||
+		strings.Contains(lower, "unknown name \"id\" at 'contents") ||
+		strings.Contains(lower, "unknown name 'id' at 'request.contents") ||
+		strings.Contains(lower, "unknown name 'id' at 'contents") ||
+		strings.Contains(lower, "unknown name \"thought\" at 'request.contents") ||
+		strings.Contains(lower, "ends with a user role") ||
+		strings.Contains(lower, "function call turn comes immediately after") ||
+		strings.Contains(lower, "corrupted thought signature") ||
+		strings.Contains(lower, "invalid argument") ||
+		strings.Contains(lower, "validation error for generatecontentconfig") ||
+		strings.Contains(lower, "extra inputs are not permitted") ||
+		strings.Contains(lower, "upstream service request failed") ||
+		(strings.Contains(lower, "cannot find field") && strings.Contains(lower, "contents["))
+}
+
+// IsClaudeWhitespaceTextError 检测是否为 Claude 上游返回的空白 text content block、缺少 tool ID、thinking top_p 冲突或 thinking signature 损坏报错
+func IsClaudeWhitespaceTextError(errStr string) bool {
+	lower := strings.ToLower(errStr)
+	return strings.Contains(lower, "text content blocks must contain non-whitespace text") ||
+		strings.Contains(lower, "at least one text, image, or tool_use block is required") ||
+		strings.Contains(lower, "tool_use.id: field required") ||
+		strings.Contains(lower, "tool_result.tool_use_id: field required") ||
+		strings.Contains(lower, "top_p must be greater than or equal to 0.95") ||
+		strings.Contains(lower, "invalid `signature` in `thinking` block") ||
+		strings.Contains(lower, "invalid signature in thinking block") ||
+		(strings.Contains(lower, "invalid") && strings.Contains(lower, "signature") && strings.Contains(lower, "thinking"))
+}
+
+// IsAssistantPrefillUnsupportedError 检测是否为上游（如 Vertex AI / 新规范 Claude / 严格上游网关）返回的不支持末尾 assistant prefill 报错
+func IsAssistantPrefillUnsupportedError(errStr string) bool {
+	lower := strings.ToLower(errStr)
+	return strings.Contains(lower, "does not support assistant message prefill") ||
+		strings.Contains(lower, "must end with a user message") ||
+		strings.Contains(lower, "ends with a user role") ||
+		strings.Contains(lower, "upstream service request failed")
+}
+
+// IsMessageSizeExceededError 检测是否为单包体积超过上游限制报错（如 Vertex 30MB 限制）
+func IsMessageSizeExceededError(errStr string) bool {
+	lower := strings.ToLower(errStr)
+	return strings.Contains(lower, "exceeds 30.000mb limit") ||
+		strings.Contains(lower, "exceeds 30mb limit") ||
+		(strings.Contains(lower, "message size") && strings.Contains(lower, "exceeds"))
+}
+
+// EnsureClaudeRequestCleanliness 清洗 Claude 请求中的空白 text block、空内容、空白 system 以及 thinking 模式下的 top_p 冲突，
+// 防止上游 Claude / Vertex 返回 400 "messages: text content blocks must contain non-whitespace text"
+// 或 "top_p must be greater than or equal to 0.95 or unset when thinking is enabled"。
+func EnsureClaudeRequestCleanliness(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return data, nil
+	}
+	var root any
+	if err := common.UnmarshalJsonStr(string(data), &root); err != nil {
+		return data, nil
+	}
+	rootMap, ok := root.(map[string]any)
+	if !ok {
+		return data, nil
+	}
+	dirty := false
+
+	// 1. 清洗 system 字段（字符串或 block 数组）
+	if sysVal, exists := rootMap["system"]; exists && sysVal != nil {
+		switch s := sysVal.(type) {
+		case string:
+			if strings.TrimSpace(s) == "" {
+				delete(rootMap, "system")
+				dirty = true
+			}
+		case []any:
+			cleanedBlocks, mod := cleanClaudeContentBlocks(s)
+			if len(cleanedBlocks) > 0 {
+				rootMap["system"] = cleanedBlocks
+			} else {
+				delete(rootMap, "system")
+			}
+			if mod || len(cleanedBlocks) != len(s) {
+				dirty = true
+			}
+		}
+	}
+
+	// 2. 清洗 messages 数组
+	if msgVal, exists := rootMap["messages"]; exists && msgVal != nil {
+		if messages, ok := msgVal.([]any); ok && len(messages) > 0 {
+			cleanedMessages := make([]any, 0, len(messages))
+			for _, item := range messages {
+				msgMap, ok := item.(map[string]any)
+				if !ok {
+					cleanedMessages = append(cleanedMessages, item)
+					continue
+				}
+				content := msgMap["content"]
+				if content == nil {
+					msgMap["content"] = "."
+					dirty = true
+					cleanedMessages = append(cleanedMessages, msgMap)
+					continue
+				}
+				switch c := content.(type) {
+				case string:
+					if strings.TrimSpace(c) == "" {
+						msgMap["content"] = "."
+						dirty = true
+					}
+					cleanedMessages = append(cleanedMessages, msgMap)
+				case []any:
+					cleanedBlocks, mod := cleanClaudeContentBlocks(c)
+					if len(cleanedBlocks) > 0 {
+						msgMap["content"] = cleanedBlocks
+					} else {
+						msgMap["content"] = []any{map[string]any{"type": "text", "text": "."}}
+					}
+					if mod || len(cleanedBlocks) != len(c) {
+						dirty = true
+					}
+					cleanedMessages = append(cleanedMessages, msgMap)
+				default:
+					msgMap["content"] = "."
+					dirty = true
+					cleanedMessages = append(cleanedMessages, msgMap)
+				}
+			}
+			// 3. 严格清洗并修剪末尾的 assistant 消息：
+			// 对于空内容、纯空白或占位符（如 "."、"..."）的末尾 assistant 消息，直接剔除（pop），确保对话合法以 user 消息结尾，
+			// 杜绝 Google Vertex AI 报 "This model does not support assistant message prefill. The conversation must end with a user message."
+			for len(cleanedMessages) > 0 {
+				lastIdx := len(cleanedMessages) - 1
+				lastMsg, ok := cleanedMessages[lastIdx].(map[string]any)
+				if !ok {
+					break
+				}
+				role := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", lastMsg["role"])))
+				if role != "assistant" {
+					break
+				}
+
+				isEmptyOrPlaceholder := false
+				content := lastMsg["content"]
+				if content == nil {
+					isEmptyOrPlaceholder = true
+				} else if cStr, isStr := content.(string); isStr {
+					trimmed := strings.TrimSpace(cStr)
+					if trimmed == "" || trimmed == "." || trimmed == "..." || trimmed == "。" {
+						isEmptyOrPlaceholder = true
+					} else {
+						trimmedRight := strings.TrimRightFunc(cStr, unicode.IsSpace)
+						if trimmedRight != cStr {
+							lastMsg["content"] = trimmedRight
+							dirty = true
+						}
+					}
+				} else if cBlocks, isBlocks := content.([]any); isBlocks {
+					if len(cBlocks) == 0 {
+						isEmptyOrPlaceholder = true
+					} else {
+						allEmpty := true
+						for bIdx := len(cBlocks) - 1; bIdx >= 0; bIdx-- {
+							if bMap, bOk := cBlocks[bIdx].(map[string]any); bOk {
+								bType := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", bMap["type"])))
+								if bType == "text" {
+									tVal, _ := bMap["text"].(string)
+									trimmed := strings.TrimSpace(tVal)
+									if trimmed != "" && trimmed != "." && trimmed != "..." {
+										allEmpty = false
+										trimmedRight := strings.TrimRightFunc(tVal, unicode.IsSpace)
+										if trimmedRight != tVal {
+											bMap["text"] = trimmedRight
+											dirty = true
+										}
+									}
+								} else {
+									allEmpty = false
+								}
+							}
+						}
+						if allEmpty {
+							isEmptyOrPlaceholder = true
+						}
+					}
+				}
+
+				if isEmptyOrPlaceholder {
+					cleanedMessages = cleanedMessages[:lastIdx]
+					dirty = true
+					continue
+				}
+
+				break
+			}
+
+			if len(cleanedMessages) == 0 {
+				cleanedMessages = append(cleanedMessages, map[string]any{
+					"role":    "user",
+					"content": "...",
+				})
+				dirty = true
+			}
+
+			rootMap["messages"] = cleanedMessages
+		}
+	}
+
+	// 4. 校验 thinking 与 top_p 冲突：
+	// Anthropic 官方规范：当 thinking 启用时，top_p 必须 >= 0.95 或直接未设置；若低于 0.95 直接删除 top_p 避免 400 报错
+	if thinkingVal, hasThinking := rootMap["thinking"]; hasThinking && thinkingVal != nil {
+		if tMap, ok := thinkingVal.(map[string]any); ok {
+			if tType, hasType := tMap["type"].(string); hasType && tType == "enabled" {
+				if topPVal, hasTopP := rootMap["top_p"]; hasTopP && topPVal != nil {
+					switch p := topPVal.(type) {
+					case float64:
+						if p < 0.95 {
+							delete(rootMap, "top_p")
+							dirty = true
+						}
+					case int:
+						if float64(p) < 0.95 {
+							delete(rootMap, "top_p")
+							dirty = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 5. 清理 Anthropic 不支持的 OpenAI 专有/冗余字段
+	unsupportedFields := []string{"stream_options", "reasoning_effort", "frequency_penalty", "presence_penalty", "logit_bias", "seed"}
+	for _, field := range unsupportedFields {
+		if _, exists := rootMap[field]; exists {
+			delete(rootMap, field)
+			dirty = true
+		}
+	}
+
+	if !dirty {
+		return data, nil
+	}
+	return common.Marshal(rootMap)
+}
+
+func cleanClaudeContentBlocks(blocks []any) ([]any, bool) {
+	result := make([]any, 0, len(blocks))
+	modifiedAny := false
+	for _, raw := range blocks {
+		block, ok := raw.(map[string]any)
+		if !ok {
+			result = append(result, raw)
+			continue
+		}
+		bType := strings.ToLower(fmt.Sprintf("%v", block["type"]))
+		if bType == "text" {
+			txt := strings.TrimSpace(fmt.Sprintf("%v", block["text"]))
+			if txt == "" || txt == "<nil>" || txt == "null" {
+				modifiedAny = true
+				continue // 移除纯空白 text block
+			}
+		} else if bType == "thinking" {
+			sig, _ := block["signature"].(string)
+			if strings.TrimSpace(sig) == "" {
+				modifiedAny = true
+				continue // 移除缺少 signature 的历史思考块，防止 Vertex AI / Anthropic 报 400 signature: Field required
+			}
+		} else if bType == "redacted_thinking" {
+			data, _ := block["data"].(string)
+			if strings.TrimSpace(data) == "" {
+				modifiedAny = true
+				continue // 移除缺少 data 的 redacted_thinking 块
+			}
+		} else if bType == "tool_result" {
+			if trContent, has := block["content"]; has && trContent != nil {
+				switch tc := trContent.(type) {
+				case string:
+					if strings.TrimSpace(tc) == "" {
+						block["content"] = "."
+						modifiedAny = true
+					}
+				case []any:
+					innerCleaned, innerMod := cleanClaudeContentBlocks(tc)
+					if innerMod {
+						modifiedAny = true
+					}
+					if len(innerCleaned) > 0 {
+						block["content"] = innerCleaned
+					} else {
+						block["content"] = []any{map[string]any{"type": "text", "text": "."}}
+						modifiedAny = true
+					}
+				}
+			}
+		} else if bType == "image" {
+			if source, ok := block["source"].(map[string]any); ok && source != nil {
+				if dataStr, ok := source["data"].(string); ok && len(dataStr) > 0 {
+					if newData, imgMod, err := DownscaleImageBase64IfNeeded(dataStr, DefaultSafeImageDimension); err == nil && imgMod {
+						source["data"] = newData
+						modifiedAny = true
+					}
+				}
+			}
+		} else if bType == "image_url" {
+			if imgUrl, ok := block["image_url"].(map[string]any); ok && imgUrl != nil {
+				if urlStr, ok := imgUrl["url"].(string); ok && len(urlStr) > 0 {
+					if newUrl, imgMod, err := DownscaleImageBase64IfNeeded(urlStr, DefaultSafeImageDimension); err == nil && imgMod {
+						imgUrl["url"] = newUrl
+						modifiedAny = true
+					}
+				}
+			}
+		}
+		result = append(result, block)
+	}
+	return result, modifiedAny
+}
+
+// StripTrailingAssistantFromRawJSON 无论内容如何，直接强行剥离 messages 末尾的所有 assistant 消息，确保以 user 消息结尾
+func StripTrailingAssistantFromRawJSON(data []byte) ([]byte, bool) {
+	if len(data) == 0 {
+		return data, false
+	}
+	var root any
+	if err := common.UnmarshalJsonStr(string(data), &root); err != nil {
+		return data, false
+	}
+	rootMap, ok := root.(map[string]any)
+	if !ok {
+		return data, false
+	}
+	msgVal, exists := rootMap["messages"]
+	if !exists || msgVal == nil {
+		return data, false
+	}
+	messages, ok := msgVal.([]any)
+	if !ok || len(messages) == 0 {
+		return data, false
+	}
+
+	modified := false
+	for len(messages) > 0 {
+		lastIdx := len(messages) - 1
+		if msgMap, mOk := messages[lastIdx].(map[string]any); mOk {
+			role := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", msgMap["role"])))
+			if role == "assistant" {
+				messages = messages[:lastIdx]
+				modified = true
+				continue
+			}
+		}
+		break
+	}
+
+	if !modified {
+		return data, false
+	}
+
+	if len(messages) == 0 {
+		messages = append(messages, map[string]any{
+			"role":    "user",
+			"content": "...",
+		})
+	}
+	rootMap["messages"] = messages
+	repairedBytes, err := common.Marshal(rootMap)
+	if err != nil {
+		return data, false
+	}
+	return repairedBytes, true
+}
+
+// StripGeminiThoughtSignatures 剥离 Gemini 请求体中的所有历史 thoughtSignature / thought_signature 字段（用于自愈 Corrupted thought signature 报错）
+func StripGeminiThoughtSignatures(data []byte) ([]byte, bool) {
+	if len(data) == 0 {
+		return data, false
+	}
+	var root any
+	if err := common.UnmarshalJsonStr(string(data), &root); err != nil {
+		return data, false
+	}
+	if !recursiveStripGeminiThoughtSig(root) {
+		return data, false
+	}
+	repaired, err := common.Marshal(root)
+	if err != nil {
+		return data, false
+	}
+	return repaired, true
+}
+
+func recursiveStripGeminiThoughtSig(node any) bool {
+	modified := false
+	switch val := node.(type) {
+	case []any:
+		for _, item := range val {
+			if recursiveStripGeminiThoughtSig(item) {
+				modified = true
+			}
+		}
+	case map[string]any:
+		for _, key := range []string{"thoughtSignature", "thought_signature"} {
+			if _, exists := val[key]; exists {
+				delete(val, key)
+				modified = true
+			}
+		}
+		for _, child := range val {
+			if recursiveStripGeminiThoughtSig(child) {
+				modified = true
+			}
+		}
+	}
+	return modified
+}
+
+// StripClaudeThinkingBlocks 剥离 Claude messages 中的历史 thinking / redacted_thinking 块（用于自愈 Invalid `signature` in `thinking` block 报错）
+func StripClaudeThinkingBlocks(data []byte) ([]byte, bool) {
+	if len(data) == 0 {
+		return data, false
+	}
+	var root any
+	if err := common.UnmarshalJsonStr(string(data), &root); err != nil {
+		return data, false
+	}
+	rootMap, ok := root.(map[string]any)
+	if !ok {
+		return data, false
+	}
+	messages, ok := rootMap["messages"].([]any)
+	if !ok || len(messages) == 0 {
+		return data, false
+	}
+	modified := false
+	for _, m := range messages {
+		msgMap, mOk := m.(map[string]any)
+		if !mOk {
+			continue
+		}
+		blocks, bOk := msgMap["content"].([]any)
+		if !bOk || len(blocks) == 0 {
+			continue
+		}
+		filtered := make([]any, 0, len(blocks))
+		for _, b := range blocks {
+			bMap, isMap := b.(map[string]any)
+			if !isMap {
+				filtered = append(filtered, b)
+				continue
+			}
+			bType := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", bMap["type"])))
+			if bType == "thinking" || bType == "redacted_thinking" {
+				modified = true
+				continue
+			}
+			filtered = append(filtered, b)
+		}
+		if len(filtered) != len(blocks) {
+			if len(filtered) == 0 {
+				filtered = []any{map[string]any{"type": "text", "text": "."}}
+			}
+			msgMap["content"] = filtered
+		}
+	}
+	if !modified {
+		return data, false
+	}
+	repaired, err := common.Marshal(rootMap)
+	if err != nil {
+		return data, false
+	}
+	return repaired, true
+}
+
+
+

@@ -8,47 +8,33 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
-	"github.com/QuantumNous/new-api/relay/channel/gemini"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
 
-func isNoThinkingRequest(req *dto.GeminiChatRequest) bool {
-	if req.GenerationConfig.ThinkingConfig != nil && req.GenerationConfig.ThinkingConfig.ThinkingBudget != nil {
-		configBudget := req.GenerationConfig.ThinkingConfig.ThinkingBudget
-		if configBudget != nil && *configBudget == 0 {
-			// 如果思考预算为 0，则认为是非思考请求
-			return true
+func init() {
+	relaycommon.RegisterInternalAIChannelResolver(func(group, modelName string) (string, string, bool) {
+		ch, err := model.GetRandomSatisfiedChannel(group, modelName, 0, nil)
+		if err != nil || ch == nil || ch.GetBaseURL() == "" {
+			return "", "", false
 		}
-	}
-	return false
-}
-
-func trimModelThinking(modelName string) string {
-	// 去除模型名称中的 -nothinking 后缀
-	if strings.HasSuffix(modelName, "-nothinking") {
-		return strings.TrimSuffix(modelName, "-nothinking")
-	}
-	// 去除模型名称中的 -thinking 后缀
-	if strings.HasSuffix(modelName, "-thinking") {
-		return strings.TrimSuffix(modelName, "-thinking")
-	}
-
-	// 去除模型名称中的 -thinking-number
-	if strings.Contains(modelName, "-thinking-") {
-		parts := strings.Split(modelName, "-thinking-")
-		if len(parts) > 1 {
-			return parts[0] + "-thinking"
+		key, _, kErr := ch.GetNextEnabledKey()
+		if kErr != nil || key == "" {
+			key = ch.Key
 		}
-	}
-	return modelName
+		if key == "" {
+			return "", "", false
+		}
+		return ch.GetBaseURL(), key, true
+	})
 }
 
 func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
@@ -67,25 +53,10 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	// model mapped 模型映射
 	err = helper.ModelMappedHelper(c, info, request)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+		return types.NewError(err, types.ErrorCodeChannelModelMappedError)
 	}
-
-	if model_setting.GetGeminiSettings().ThinkingAdapterEnabled {
-		if isNoThinkingRequest(request) {
-			// check is thinking
-			if !strings.Contains(info.OriginModelName, "-nothinking") {
-				// try to get no thinking model price
-				noThinkingModelName := info.OriginModelName + "-nothinking"
-				containPrice := helper.HasModelBillingConfig(noThinkingModelName)
-				if containPrice {
-					info.OriginModelName = noThinkingModelName
-					info.UpstreamModelName = noThinkingModelName
-				}
-			}
-		}
-		if request.GenerationConfig.ThinkingConfig == nil {
-			gemini.ThinkingAdaptor(request, info)
-		}
+	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
+		return newConvertRequestFailedError(c, info, err)
 	}
 
 	adaptor := GetAdaptor(info.ApiType)
@@ -135,20 +106,45 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 	}
 
+	// 使用 ConvertGeminiRequest 转换请求格式（包含 ResponseSchema 清洗与历史对话滑动裁剪）
+	convertedRequest, err := adaptor.ConvertGeminiRequest(c, info, request)
+	if err != nil {
+		return newConvertRequestFailedError(c, info, err)
+	}
+	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
+
 	var requestBody io.Reader
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	isPruned := common.GetContextKeyBool(c, "context_pruned") || (c != nil && c.GetBool("context_pruned"))
+	// 跨协议异构防护：只有当上游渠道原生支持 Gemini 格式时，才允许透传客户端原始 Gemini 请求体。
+	// 若上游渠道是 OpenAI 兼容渠道等异构渠道，必须强制将 convertedRequest 序列化发送，避免透传 contents 导致上游报错。
+	canPassThrough := !isPruned &&
+		(model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled) &&
+		common.IsAPITypeGeminiCompatible(info.ApiType)
+	if canPassThrough {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
-		requestBody = common.ReaderOnly(storage)
-	} else {
-		// 使用 ConvertGeminiRequest 转换请求格式
-		convertedRequest, err := adaptor.ConvertGeminiRequest(c, info, request)
-		if err != nil {
-			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		rawBytes, rerr := storage.Bytes()
+		if rerr != nil {
+			return types.NewErrorWithStatusCode(rerr, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
-		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
+		if len(info.ParamOverride) > 0 {
+			if overridden, oerr := relaycommon.ApplyParamOverrideWithRelayInfo(rawBytes, info); oerr == nil && len(overridden) > 0 {
+				rawBytes = overridden
+			}
+		}
+		if cleaned, cerr := relaycommon.EnsureGeminiSchemaCleanliness(rawBytes); cerr == nil && len(cleaned) > 0 {
+			rawBytes = cleaned
+		}
+		_ = relaycommon.UpdatePrunedRequestBody(c, info)
+		body, closer, berr := relaycommon.NewOutboundJSONBody(rawBytes)
+		if berr != nil {
+			return types.NewError(berr, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+		defer closer.Close()
+		requestBody = body
+	} else {
 		jsonData, err := common.Marshal(convertedRequest)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
@@ -162,15 +158,19 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			}
 		}
 
+		// 确保清洗空 enum 和非标准 schema
+		if cleaned, cerr := relaycommon.EnsureGeminiSchemaCleanliness(jsonData); cerr == nil && len(cleaned) > 0 {
+			jsonData = cleaned
+		}
+
 		logger.LogDebug(c, "Gemini request body: %s", jsonData)
 
-		body, size, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
+		body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		defer closer.Close()
 		jsonData = nil
-		info.UpstreamRequestBodySize = size
 		requestBody = body
 	}
 
@@ -182,6 +182,17 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
 
+	settleGeminiResponse := func(targetResp *http.Response) *types.NewAPIError {
+		usage, openaiErr := adaptor.DoResponse(c, targetResp, info)
+		if openaiErr != nil {
+			service.ResetStatusCode(openaiErr, statusCodeMappingStr)
+			service.SettleInterruptedRequestIfNeeded(c, info, usage, openaiErr)
+			return openaiErr
+		}
+		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+		return nil
+	}
+
 	var httpResp *http.Response
 	if resp != nil {
 		httpResp = resp.(*http.Response)
@@ -190,18 +201,151 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
 			// reset status code 重置状态码
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
+
+			// 上游第三方或非官方报错直接报错误，保留原错误以便 controller 顺延使用其他渠道重试，不伪造为 200 官方安全拦截响应
+
+			retryInPlace := func(payload []byte, okLog string, updatePruned bool) (bool, *types.NewAPIError) {
+				if updatePruned {
+					if len(payload) > 0 {
+						_ = relaycommon.UpdatePrunedRequestBodyBytes(c, info, payload)
+					} else {
+						_ = relaycommon.UpdatePrunedRequestBody(c, info)
+					}
+				}
+				newBody, closer, bErr := relaycommon.NewOutboundJSONBody(payload)
+				if bErr != nil {
+					return false, nil
+				}
+				defer closer.Close()
+				retryResp, rErr := adaptor.DoRequest(c, info, newBody)
+				if rErr != nil || retryResp == nil {
+					return false, nil
+				}
+				retryHttpResp := retryResp.(*http.Response)
+				if retryHttpResp.StatusCode == http.StatusOK {
+					logger.LogInfo(c, okLog)
+					return true, settleGeminiResponse(retryHttpResp)
+				}
+				newAPIError = service.RelayErrorHandler(c.Request.Context(), retryHttpResp, false)
+				service.ResetStatusCode(newAPIError, statusCodeMappingStr)
+				return false, nil
+			}
+
+			// 只要出现 Token 超限报错，则就进行智能裁剪重试请求（通用自愈）！
+			if !c.GetBool("gemini_token_limit_retried") {
+				limit, isExceeded := relaycommon.ParseUniversalContextLimit(newAPIError.Error())
+				if isExceeded {
+					c.Set("gemini_token_limit_retried", true)
+					if limit > 0 {
+						c.Set("forced_max_tokens", limit)
+						common.SetContextKey(c, "forced_max_tokens", limit)
+						relaycommon.RecordGlobalModelTokenLimit(info.GetOriginModelName(), limit)
+						relaycommon.RecordGlobalModelTokenLimit(info.GetUpstreamModelName(), limit)
+					}
+					if relaycommon.AutoPruneGeminiChatRequest(c, info, request, limit) {
+						logger.LogWarn(c, fmt.Sprintf("收到 Gemini 上游 Token 超限报错 (%s)，已自动通用智能滑动裁剪历史对话，正在立即重试请求...", newAPIError.Error()))
+						if newJsonData, mErr := common.Marshal(request); mErr == nil {
+							if len(info.ParamOverride) > 0 {
+								newJsonData, _ = relaycommon.ApplyParamOverrideWithRelayInfo(newJsonData, info)
+							}
+							if cleaned, cerr := relaycommon.EnsureGeminiSchemaCleanliness(newJsonData); cerr == nil && len(cleaned) > 0 {
+								newJsonData = cleaned
+							}
+							if done, doneErr := retryInPlace(newJsonData, "Gemini Token 超限就地滑动裁剪重试成功，已拿到上游 200 OK 响应", true); done {
+								return doneErr
+							}
+						}
+					}
+				}
+			}
+
+			// 只要出现图片尺寸超限报错，则自动等比例缩放图片并立即重试！
+			if !c.GetBool("gemini_image_dimension_retried") && relaycommon.IsImageDimensionExceededError(newAPIError.Error()) {
+				c.Set("gemini_image_dimension_retried", true)
+				safeDim := relaycommon.ParseMaxImageDimensionFromError(newAPIError.Error())
+				if relaycommon.DownscaleOversizedImagesInGeminiRequest(c, request, safeDim) {
+					logger.LogWarn(c, fmt.Sprintf("收到 Gemini 上游图片尺寸超限报错 (%s)，已自动等比例缩放图片并立即重试...", newAPIError.Error()))
+					if newJsonData, mErr := common.Marshal(request); mErr == nil {
+						if len(info.ParamOverride) > 0 {
+							newJsonData, _ = relaycommon.ApplyParamOverrideWithRelayInfo(newJsonData, info)
+						}
+						if done, doneErr := retryInPlace(newJsonData, "Gemini 图片尺寸超限就地缩放重试成功，已拿到上游 200 OK 响应", true); done {
+							return doneErr
+						}
+					}
+				}
+			}
+
+			// 只要出现缺少 tool_use.id / functionCall.id 报错，则深度自愈工具调用 ID 并立即重试！
+			if !c.GetBool("gemini_tool_id_retried") && relaycommon.IsToolUseIDError(newAPIError.Error()) {
+				c.Set("gemini_tool_id_retried", true)
+				rawBytes, _ := relaycommon.GetPrunedRequestBody(c, info)
+				if len(rawBytes) == 0 {
+					rawBytes, _ = common.Marshal(request)
+				}
+				if repaired, repOk := relaycommon.RepairToolIDsInRawJSON(rawBytes); repOk {
+					logger.LogWarn(c, fmt.Sprintf("收到 Gemini 上游缺少工具ID报错 (%s)，已自动深度自愈补齐 tool ID 并立即重试...", newAPIError.Error()))
+					if done, doneErr := retryInPlace(repaired, "Gemini 缺少工具ID就地自愈重试成功，已拿到上游 200 OK 响应", true); done {
+						return doneErr
+					}
+				}
+			}
+
+			// 只要出现 Gemini Part 数据未初始化、thought_signature 跨渠道不兼容或非标准 Part 顶层字段报错，则深度自愈并立即重试！
+			if relaycommon.IsGeminiPartDataError(newAPIError.Error()) || strings.Contains(strings.ToLower(newAPIError.Error()), "thought signature") || strings.Contains(strings.ToLower(newAPIError.Error()), "thought_signature") {
+				rawBytes, _ := relaycommon.GetPrunedRequestBody(c, info)
+				if len(rawBytes) == 0 {
+					if storage, sErr := common.GetBodyStorage(c); sErr == nil {
+						rawBytes, _ = storage.Bytes()
+					}
+				}
+				if len(rawBytes) == 0 && request != nil {
+					rawBytes, _ = common.Marshal(request)
+				}
+				cleanedBytes, cErr := relaycommon.EnsureGeminiSchemaCleanliness(rawBytes)
+				if cErr == nil && len(cleanedBytes) > 0 {
+					logger.LogWarn(c, fmt.Sprintf("收到 Gemini 上游 Part/签名格式报错 (%s)，已自动深度自愈并正在立即重试请求...", newAPIError.Error()))
+					if len(info.ParamOverride) > 0 {
+						cleanedBytes, _ = relaycommon.ApplyParamOverrideWithRelayInfo(cleanedBytes, info)
+					}
+					if strings.Contains(strings.ToLower(newAPIError.Error()), "thought signature") || strings.Contains(strings.ToLower(newAPIError.Error()), "thought_signature") || strings.Contains(strings.ToLower(newAPIError.Error()), "invalid argument") {
+						if sigStripped, sOk := relaycommon.StripGeminiThoughtSignatures(cleanedBytes); sOk {
+							cleanedBytes = sigStripped
+						}
+					}
+					if reCleaned, rcErr := relaycommon.EnsureGeminiSchemaCleanliness(cleanedBytes); rcErr == nil && len(reCleaned) > 0 {
+						cleanedBytes = reCleaned
+					}
+					if done, doneErr := retryInPlace(cleanedBytes, "Gemini Part/签名数据深度自愈重试成功，已拿到上游 200 OK 响应", true); done {
+						return doneErr
+					}
+				}
+			}
+
+			// 兜底 AI 动态沙箱自愈：若遇到未知参数或协议报错，优先执行 ai_auto_heal_patch.js 极速自愈（未覆盖则异步触发项目自身 AI 演进更新该脚本）
+			if !c.GetBool("ai_self_heal_retried") && relaycommon.IsCandidateForAISelfHeal(newAPIError.Error()) {
+				rawBytes, _ := relaycommon.GetPrunedRequestBody(c, info)
+				if len(rawBytes) == 0 {
+					if storage, sErr := common.GetBodyStorage(c); sErr == nil {
+						rawBytes, _ = storage.Bytes()
+					}
+				}
+				if len(rawBytes) == 0 && request != nil {
+					rawBytes, _ = common.Marshal(request)
+				}
+				if healedBytes, ruleID, healedOk := relaycommon.TryAISelfHealRequest(c, info, rawBytes, newAPIError.Error()); healedOk {
+					logger.LogWarn(c, fmt.Sprintf("触发 Gemini AI 动态脚本自愈 (rule=%s, err=%s)，正在立即重试请求...", ruleID, newAPIError.Error()))
+					if done, doneErr := retryInPlace(healedBytes, fmt.Sprintf("Gemini AI 动态脚本自愈重试成功 (rule=%s)，已拿到上游 200 OK 响应", ruleID), false); done {
+						return doneErr
+					}
+				}
+			}
+
 			return newAPIError
 		}
 	}
 
-	usage, openaiErr := adaptor.DoResponse(c, resp.(*http.Response), info)
-	if openaiErr != nil {
-		service.ResetStatusCode(openaiErr, statusCodeMappingStr)
-		return openaiErr
-	}
-
-	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
-	return nil
+	return settleGeminiResponse(resp.(*http.Response))
 }
 
 func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
@@ -244,7 +388,10 @@ func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPI
 
 	err = helper.ModelMappedHelper(c, info, req)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+		return types.NewError(err, types.ErrorCodeChannelModelMappedError)
+	}
+	if err := helper.ApplyReasoningModelSuffix(c, info, req); err != nil {
+		return newConvertRequestFailedError(c, info, err)
 	}
 
 	req.SetModelName("models/" + info.UpstreamModelName)
@@ -269,13 +416,12 @@ func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPI
 		}
 	}
 	logger.LogDebug(c, "Gemini embedding request body: %s", jsonData)
-	body, size, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
+	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 	defer closer.Close()
 	jsonData = nil
-	info.UpstreamRequestBodySize = size
 	requestBody = body
 
 	resp, err := adaptor.DoRequest(c, info, requestBody)
@@ -298,9 +444,44 @@ func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPI
 	usage, openaiErr := adaptor.DoResponse(c, resp.(*http.Response), info)
 	if openaiErr != nil {
 		service.ResetStatusCode(openaiErr, statusCodeMappingStr)
+		service.SettleInterruptedRequestIfNeeded(c, info, usage, openaiErr)
 		return openaiErr
 	}
 
 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
 	return nil
 }
+
+func isUpstreamGoogleProhibitedContentError(err *types.NewAPIError) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "prohibited_content") ||
+		strings.Contains(msg, "generative ai prohibited use policy") ||
+		strings.Contains(msg, "content policy blocked the response") ||
+		strings.Contains(msg, "prompt rejected by security policy") ||
+		strings.Contains(msg, "sensitive_words_detected")
+}
+
+func buildSyntheticGeminiProhibitedContentResponse(info *relaycommon.RelayInfo) *http.Response {
+	const jsonPayload = `{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}`
+	header := make(http.Header)
+	if info != nil && info.IsStream {
+		header.Set("Content-Type", "text/event-stream")
+		sseBody := "data: " + jsonPayload + "\n\n"
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     header,
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}
+	}
+	header.Set("Content-Type", "application/json")
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(jsonPayload)),
+	}
+}
+
+

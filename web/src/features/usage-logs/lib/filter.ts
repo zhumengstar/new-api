@@ -1,0 +1,120 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+/**
+ * Utility functions for usage logs filters
+ */
+import { LOG_CATEGORY_LABELS } from '../constants'
+import type {
+  LogCategory,
+  LogFilters,
+  CommonLogFilters,
+  DrawingLogFilters,
+  TaskLogFilters,
+} from '../types'
+
+// ============================================================================
+// Filter Building Functions
+// ============================================================================
+
+/**
+ * Build search params from filters based on log category
+ */
+export function buildSearchParams(
+  filters: LogFilters,
+  logCategory: LogCategory
+): Record<string, unknown> {
+  const baseParams: Record<string, unknown> = {
+    ...(filters.startTime && { startTime: filters.startTime.getTime() }),
+    ...(filters.endTime && { endTime: filters.endTime.getTime() }),
+    ...(filters.channel?.trim() && { channel: filters.channel.trim() }),
+  }
+
+  switch (logCategory) {
+    case 'common': {
+      const commonFilters = filters as CommonLogFilters
+      return {
+        ...baseParams,
+        ...(commonFilters.model?.trim() && { model: commonFilters.model.trim() }),
+        ...(commonFilters.token?.trim() && { token: commonFilters.token.trim() }),
+        ...(commonFilters.group?.trim() && { group: commonFilters.group.trim() }),
+        ...(commonFilters.username?.trim() && { username: commonFilters.username.trim() }),
+        ...(commonFilters.requestId?.trim() && { requestId: commonFilters.requestId.trim() }),
+        ...(commonFilters.upstreamRequestId?.trim() && {
+          upstreamRequestId: commonFilters.upstreamRequestId.trim(),
+        }),
+        ...(commonFilters.statusCode?.trim() && {
+          statusCode: commonFilters.statusCode.trim(),
+        }),
+        ...(commonFilters.baseUrl?.trim() && {
+          baseUrl: commonFilters.baseUrl.trim(),
+        }),
+        ...(commonFilters.costMode?.trim() && {
+          costMode: commonFilters.costMode.trim(),
+        }),
+        ...(commonFilters.minMarginPct?.trim() && {
+          minMarginPct: commonFilters.minMarginPct.trim(),
+        }),
+        ...(commonFilters.maxMarginPct?.trim() && {
+          maxMarginPct: commonFilters.maxMarginPct.trim(),
+        }),
+        ...(commonFilters.minInputTokens?.trim() && {
+          minInputTokens: commonFilters.minInputTokens.trim(),
+        }),
+        ...(commonFilters.maxInputTokens?.trim() && {
+          maxInputTokens: commonFilters.maxInputTokens.trim(),
+        }),
+        ...(commonFilters.cacheStatus?.trim() && {
+          cacheStatus: commonFilters.cacheStatus.trim(),
+        }),
+        ...(commonFilters.retryStatus?.trim() && {
+          retryStatus: commonFilters.retryStatus.trim(),
+        }),
+        ...(commonFilters.streamStatus?.trim() && {
+          streamStatus: commonFilters.streamStatus.trim(),
+        }),
+        ...(commonFilters.billingPath?.trim() && {
+          billingPath: commonFilters.billingPath.trim(),
+        }),
+      }
+    }
+    case 'drawing': {
+      const drawingFilters = filters as DrawingLogFilters
+      return {
+        ...baseParams,
+        ...(drawingFilters.mjId && { filter: drawingFilters.mjId }),
+      }
+    }
+    case 'task': {
+      const taskFilters = filters as TaskLogFilters
+      return {
+        ...baseParams,
+        ...(taskFilters.taskId && { filter: taskFilters.taskId }),
+      }
+    }
+    default:
+      return baseParams
+  }
+}
+
+/**
+ * Get log category display name
+ */
+export function getLogCategoryLabel(category: LogCategory): string {
+  return LOG_CATEGORY_LABELS[category]
+}

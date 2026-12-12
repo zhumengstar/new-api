@@ -15,11 +15,12 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
+	_ "golang.org/x/image/webp"
 )
 
 type GeneratedImageInfo struct {
@@ -94,7 +95,7 @@ func RecordGeneratedImages(c *gin.Context, info *relaycommon.RelayInfo, images [
 }
 
 func upsertGeneratedImageTask(c *gin.Context, task *model.Midjourney) {
-	if task == nil {
+	if task == nil || model.DB == nil {
 		return
 	}
 
@@ -189,7 +190,7 @@ func saveGeneratedImage(c *gin.Context, b64 string) GeneratedImageInfo {
 	dateDir := time.Now().Format("20060102")
 	ext := generatedImageExtension(mimeType)
 	fileName := fmt.Sprintf("%s%s", common.GetUUID(), ext)
-	dir := filepath.Join("/data/generated-images", dateDir)
+	dir := filepath.Join(generatedImageAssetsDir, dateDir)
 	if err = os.MkdirAll(dir, 0750); err != nil {
 		logger.LogError(c, "failed to create generated image dir: "+err.Error())
 		return GeneratedImageInfo{}
@@ -199,7 +200,7 @@ func saveGeneratedImage(c *gin.Context, b64 string) GeneratedImageInfo {
 		return GeneratedImageInfo{}
 	}
 	return GeneratedImageInfo{
-		URL:      "/generated-images/" + dateDir + "/" + fileName,
+		URL:      "/api/log/generated-images/" + dateDir + "/" + fileName,
 		Size:     int64(len(data)),
 		MimeType: mimeType,
 		Width:    config.Width,

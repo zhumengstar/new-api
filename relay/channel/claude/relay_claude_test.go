@@ -1,15 +1,68 @@
 package claude
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func commonPointer[T any](value T) *T {
 	return &value
+}
+
+func TestResponseOpenAI2ClaudeToolUseInputIsObject(t *testing.T) {
+	tests := []struct {
+		name string
+		args string
+		want map[string]any
+	}{
+		{name: "object", args: `{"q":"x"}`, want: map[string]any{"q": "x"}},
+		{name: "empty", args: "", want: map[string]any{}},
+		{name: "invalid", args: "{", want: map[string]any{}},
+		{name: "null", args: "null", want: map[string]any{}},
+		{name: "array", args: `["x"]`, want: map[string]any{}},
+		{name: "string", args: `"x"`, want: map[string]any{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := dto.Message{Role: "assistant"}
+			msg.SetToolCalls([]dto.ToolCallRequest{
+				{
+					ID:   "call_1",
+					Type: "function",
+					Function: dto.FunctionRequest{
+						Name:      "lookup",
+						Arguments: tt.args,
+					},
+				},
+			})
+			resp := relayconvert.ResponseOpenAI2Claude(&dto.OpenAITextResponse{
+				Id:    "chatcmpl_1",
+				Model: "gpt-test",
+				Choices: []dto.OpenAITextResponseChoice{
+					{Message: msg, FinishReason: "tool_calls"},
+				},
+			}, nil)
+
+			require.Len(t, resp.Content, 1)
+			assert.Equal(t, "tool_use", resp.Content[0].Type)
+			assert.Equal(t, tt.want, resp.Content[0].Input)
+		})
+	}
 }
 
 func TestFormatClaudeResponseInfo_MessageStart(t *testing.T) {
@@ -278,8 +331,28 @@ func TestBuildOpenAIStyleUsageFromClaudeUsageDefaultsAggregateCacheCreationTo5m(
 	require.Equal(t, 0, openAIUsage.ClaudeCacheCreation1hTokens)
 }
 
-func TestRequestOpenAI2ClaudeMessage_ClaudeOpus48HighUsesAdaptiveThinking(t *testing.T) {
-	request := dto.GeneralOpenAIRequest{
+func applyOpenAIChatReasoningThroughHandlerOrder(t *testing.T, original dto.GeneralOpenAIRequest) (*dto.GeneralOpenAIRequest, *relaycommon.RelayInfo) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+
+	info := &relaycommon.RelayInfo{
+		OriginModelName: original.Model,
+		Request:         &original,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: original.Model,
+		},
+	}
+	outbound, err := common.DeepCopy(&original)
+	require.NoError(t, err)
+	require.NoError(t, helper.ModelMappedHelper(c, info, outbound))
+	err = helper.ApplyReasoningModelSuffix(nil, info, outbound)
+	require.NoError(t, err)
+	return outbound, info
+}
+
+func TestOpenAIChatRequestToClaudeMessages_ClaudeOpus48HighUsesAdaptiveThinking(t *testing.T) {
+	original := dto.GeneralOpenAIRequest{
 		Model:       "claude-opus-4-8-high",
 		Temperature: commonPointer(0.7),
 		TopP:        commonPointer(0.9),
@@ -292,7 +365,8 @@ func TestRequestOpenAI2ClaudeMessage_ClaudeOpus48HighUsesAdaptiveThinking(t *tes
 		},
 	}
 
-	claudeRequest, err := RequestOpenAI2ClaudeMessage(nil, request)
+	outbound, info := applyOpenAIChatReasoningThroughHandlerOrder(t, original)
+	claudeRequest, err := relayconvert.OpenAIChatRequestToClaudeMessages(nil, info, *outbound)
 	require.NoError(t, err)
 	require.Equal(t, "claude-opus-4-8", claudeRequest.Model)
 	require.NotNil(t, claudeRequest.Thinking)
@@ -304,8 +378,8 @@ func TestRequestOpenAI2ClaudeMessage_ClaudeOpus48HighUsesAdaptiveThinking(t *tes
 	require.Nil(t, claudeRequest.TopK)
 }
 
-func TestRequestOpenAI2ClaudeMessage_ClaudeOpus48ThinkingUsesAdaptiveHighEffort(t *testing.T) {
-	request := dto.GeneralOpenAIRequest{
+func TestOpenAIChatRequestToClaudeMessages_ClaudeOpus48ThinkingUsesAdaptiveHighEffort(t *testing.T) {
+	original := dto.GeneralOpenAIRequest{
 		Model:       "claude-opus-4-8-thinking",
 		Temperature: commonPointer(0.7),
 		TopP:        commonPointer(0.9),
@@ -318,7 +392,8 @@ func TestRequestOpenAI2ClaudeMessage_ClaudeOpus48ThinkingUsesAdaptiveHighEffort(
 		},
 	}
 
-	claudeRequest, err := RequestOpenAI2ClaudeMessage(nil, request)
+	outbound, info := applyOpenAIChatReasoningThroughHandlerOrder(t, original)
+	claudeRequest, err := relayconvert.OpenAIChatRequestToClaudeMessages(nil, info, *outbound)
 	require.NoError(t, err)
 	require.Equal(t, "claude-opus-4-8", claudeRequest.Model)
 	require.NotNil(t, claudeRequest.Thinking)
@@ -328,4 +403,192 @@ func TestRequestOpenAI2ClaudeMessage_ClaudeOpus48ThinkingUsesAdaptiveHighEffort(
 	require.Nil(t, claudeRequest.Temperature)
 	require.Nil(t, claudeRequest.TopP)
 	require.Nil(t, claudeRequest.TopK)
+}
+
+func TestClaudeStreamHandler_PreContentErrorAllowsRetry(t *testing.T) {
+	constant.StreamingTimeout = 30
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	// 模拟上游返回 2 个元数据包后第 3 个包报错
+	ssePayload := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"type":"message","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0},"role":"assistant","id":"chatcmpl-1","content":[]}}`,
+		``,
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"type":"message","usage":{"input_tokens":10,"output_tokens":0},"role":"assistant","content":[]}}`,
+		``,
+		`event: error`,
+		`data: {"type":"error","error":{"type":"upstream_error","message":"Upstream request failed"}}`,
+		``,
+	}, "\n")
+
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(ssePayload)),
+		Header:     make(http.Header),
+	}
+	resp.Header.Set("Content-Type", "text/event-stream")
+
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "claude-sonnet-4-6",
+		},
+	}
+
+	usage, err := ClaudeStreamHandler(c, resp, info)
+
+	// 1. 必须返回错误
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Upstream request failed")
+
+	// 2. 客户端 Writer 绝对不能被写入任何数据，保持可重试状态
+	assert.False(t, c.Writer.Written(), "c.Writer.Written() must be false to allow channel retry")
+	assert.Empty(t, w.Body.String(), "no bytes should be sent to downstream client")
+
+	// 3. usage 必须为 nil，绝不能虚构 45 tokens 或计费
+	assert.Nil(t, usage, "usage must be nil on pre-content error")
+	assert.Zero(t, info.ReceivedResponseCount, "ReceivedResponseCount must be reset to 0")
+}
+
+func TestClaudeStreamHandler_NormalStreamFlushesPreContentChunks(t *testing.T) {
+	constant.StreamingTimeout = 30
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	// 模拟正常流式：message_start -> content_block_start -> content_block_delta -> message_stop
+	ssePayload := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"type":"message","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0},"role":"assistant","id":"chatcmpl-1","content":[]}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello world"}}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(ssePayload)),
+		Header:     make(http.Header),
+	}
+	resp.Header.Set("Content-Type", "text/event-stream")
+
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "claude-sonnet-4-6",
+		},
+	}
+
+	usage, err := ClaudeStreamHandler(c, resp, info)
+
+	assert.Nil(t, err)
+	assert.True(t, c.Writer.Written(), "c.Writer.Written() must be true after meaningful content output")
+	assert.Contains(t, w.Body.String(), "Hello world")
+	assert.Contains(t, w.Body.String(), "message_start")
+	require.NotNil(t, usage)
+	assert.Equal(t, 5, usage.CompletionTokens)
+}
+
+func TestPreserveClaudeCacheCreation_StreamMysandbox(t *testing.T) {
+	constant.StreamingTimeout = 30
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	ssePayload := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-6","usage":{"input_tokens":4183,"cache_creation_input_tokens":16792,"cache_read_input_tokens":0,"output_tokens":0}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(ssePayload)),
+		Header:     make(http.Header),
+	}
+	resp.Header.Set("Content-Type", "text/event-stream")
+
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelBaseUrl:    "https://global-api.mysandbox.vip",
+			UpstreamModelName: "claude-opus-4-6",
+		},
+	}
+
+	usage, err := ClaudeStreamHandler(c, resp, info)
+	assert.Nil(t, err)
+	require.NotNil(t, usage)
+
+	// 验证 usage 统计保留真实缓存写入
+	assert.Equal(t, 4183, usage.PromptTokens)
+	assert.Equal(t, 16792, usage.PromptTokensDetails.CachedCreationTokens)
+
+	// 验证下发给客户端的 SSE 块完整保留 cache_creation_input_tokens
+	bodyStr := w.Body.String()
+	assert.Contains(t, bodyStr, `"cache_creation_input_tokens":16792`)
+	assert.Contains(t, bodyStr, `"input_tokens":4183`)
+}
+
+func TestPreserveClaudeCacheCreation_NonStreamMysandbox(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	rawJSON := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":4183,"cache_creation_input_tokens":16792,"output_tokens":608}}`
+
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelBaseUrl:    "https://global-api.mysandbox.vip",
+			UpstreamModelName: "claude-opus-4-6",
+		},
+	}
+
+	claudeInfo := &ClaudeResponseInfo{}
+	httpResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+	}
+
+	err := HandleClaudeResponseData(c, info, claudeInfo, httpResp, []byte(rawJSON))
+	assert.Nil(t, err)
+	require.NotNil(t, claudeInfo.Usage)
+
+	assert.Equal(t, 4183, claudeInfo.Usage.PromptTokens)
+	assert.Equal(t, 16792, claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens)
+
+	// 验证返回给客户端的 JSON
+	respBody := w.Body.String()
+	assert.Contains(t, respBody, `"cache_creation_input_tokens":16792`)
+	assert.Contains(t, respBody, `"input_tokens":4183`)
 }

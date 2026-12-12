@@ -8,9 +8,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/types"
+	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -20,13 +22,20 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		codeStr = string(code[0])
 	}
 	userId := c.GetInt("id")
-	c.JSON(statusCode, gin.H{
-		"error": gin.H{
-			"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
-			"type":    "new_api_error",
-			"code":    codeStr,
-		},
-	})
+	_, preparedPluginRoute := c.Get(pluginruntime.ContextKeyRouteRequest)
+	if !preparedPluginRoute || !RespondTaskPluginError(c, &dto.TaskError{
+		Code:       codeStr,
+		Message:    message,
+		StatusCode: statusCode,
+	}) {
+		c.JSON(statusCode, gin.H{
+			"error": gin.H{
+				"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
+				"type":    "new_api_error",
+				"code":    codeStr,
+			},
+		})
+	}
 	c.Abort()
 	logger.LogError(c.Request.Context(), fmt.Sprintf("user %d | %s", userId, message))
 	recordMiddlewareAbortErrorLog(c, statusCode, message, codeStr)
@@ -68,18 +77,29 @@ func recordMiddlewareAbortErrorLog(c *gin.Context, statusCode int, message strin
 		return
 	}
 
-	// 排除非模型调用的 401 扫描（如 GET /v1/models、GET /v1beta/models 纯列出模型）
-	if statusCode == http.StatusUnauthorized && c.Request != nil {
-		if c.Request.Method != http.MethodPost && !strings.Contains(path, "models/") {
+	// 拦截正常权限控制阻断（401 未认证、403 无权访问/分组禁用/渠道禁用/用户封禁）或预期内无可用渠道拦截
+	// 彻底杜绝外部客户端脚本死循环报错或扫描器向 PostgreSQL logs 表高频写库，杜绝打爆数据库引发 502
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		return
+	}
+	if statusCode == http.StatusServiceUnavailable || statusCode == http.StatusBadRequest || statusCode == http.StatusNotFound {
+		lowerMsg := strings.ToLower(message)
+		if strings.Contains(message, "无可用渠道") ||
+			strings.Contains(message, "渠道已禁用") ||
+			strings.Contains(message, "已被弃用") ||
+			strings.Contains(lowerMsg, "no available channel") ||
+			strings.Contains(lowerMsg, "no available gemini account") ||
+			strings.Contains(lowerMsg, "channel disabled") ||
+			strings.Contains(lowerMsg, "origin_task_channel_disabled") ||
+			strings.Contains(lowerMsg, "modelnotfound") ||
+			codeStr == "model_not_found" ||
+			codeStr == "channel_disabled" {
 			return
 		}
 	}
 
 	userId := c.GetInt("id")
 	tokenName := c.GetString("token_name")
-	if tokenName == "" && statusCode == http.StatusUnauthorized {
-		tokenName = "Invalid Token"
-	}
 	tokenId := c.GetInt("token_id")
 	userGroup := c.GetString("group")
 	channelId := c.GetInt("channel_id")
@@ -91,6 +111,14 @@ func recordMiddlewareAbortErrorLog(c *gin.Context, statusCode int, message strin
 	if modelName == "" && strings.HasPrefix(path, "/v1beta/models/") {
 		modelName = extractModelNameFromGeminiPath(path)
 	}
+	if modelName == "" && c.Request != nil && c.Request.Method == http.MethodPost {
+		var req struct {
+			Model string `json:"model"`
+		}
+		if err := common.UnmarshalBodyReusable(c, &req); err == nil && req.Model != "" {
+			modelName = req.Model
+		}
+	}
 
 	startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
 	useTimeSeconds := 0
@@ -98,15 +126,15 @@ func recordMiddlewareAbortErrorLog(c *gin.Context, statusCode int, message strin
 		useTimeSeconds = int(time.Since(startTime).Seconds())
 	}
 
-	other := make(map[string]interface{})
+	other := model.NewLogOther()
 	if path != "" {
-		other["request_path"] = path
+		other.SetPublic("request_path", path)
 	}
-	other["error_type"] = "middleware_abort"
+	other.SetPublic("error_type", "middleware_abort")
 	if codeStr != "" {
-		other["error_code"] = codeStr
+		other.SetPublic("error_code", codeStr)
 	}
-	other["status_code"] = statusCode
+	other.SetPublic("status_code", statusCode)
 
 	content := fmt.Sprintf("status_code=%d, %s", statusCode, message)
 	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, content, tokenId, useTimeSeconds, false, userGroup, other)

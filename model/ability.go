@@ -1,13 +1,14 @@
 package model
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 
 	"github.com/samber/lo"
@@ -34,8 +35,8 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
 	err := DB.Table("abilities").
 		Select("abilities.*, channels.type as channel_type").
-		Joins("JOIN channels ON abilities.channel_id = channels.id").
-		Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).
+		Joins("left join channels on abilities.channel_id = channels.id").
+		Where("abilities.enabled = ?", true).
 		Scan(&abilities).Error
 	return abilities, err
 }
@@ -43,31 +44,20 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 func GetGroupEnabledModels(group string) []string {
 	var models []string
 	// Find distinct models
-	DB.Table("abilities").
-		Joins("JOIN channels ON abilities.channel_id = channels.id").
-		Where("abilities."+commonGroupCol+" = ? AND abilities.enabled = ? AND channels.status = ?", group, true, common.ChannelStatusEnabled).
-		Distinct("abilities.model").
-		Pluck("abilities.model", &models)
+	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
 	return models
 }
 
 func GetEnabledModels() []string {
 	var models []string
 	// Find distinct models
-	DB.Table("abilities").
-		Joins("JOIN channels ON abilities.channel_id = channels.id").
-		Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).
-		Distinct("abilities.model").
-		Pluck("abilities.model", &models)
+	DB.Table("abilities").Where("enabled = ?", true).Distinct("model").Pluck("model", &models)
 	return models
 }
 
 func GetAllEnableAbilities() []Ability {
 	var abilities []Ability
-	DB.Table("abilities").
-		Joins("JOIN channels ON abilities.channel_id = channels.id").
-		Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).
-		Find(&abilities)
+	DB.Find(&abilities, "enabled = ?", true)
 	return abilities
 }
 
@@ -116,49 +106,100 @@ func getChannelQuery(group string, model string, retry int) (*gorm.DB, error) {
 	return channelQuery, nil
 }
 
-func GetChannel(group string, model string, retry int, requestPath string) (*Channel, error) {
-	return GetChannelExcluding(group, model, retry, requestPath, nil)
+func GetChannel(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+) (*Channel, error) {
+	return GetChannelExcluding(group, model, retry, filters, nil)
 }
 
-func GetChannelExcluding(group string, model string, retry int, requestPath string, excludedChannelIds map[int]bool) (*Channel, error) {
+// GetChannelExcluding selects a channel while excluding channels already tried
+// for the current request. Exclusions are applied before priority selection so
+// a remaining channel at the same priority is preferred over a lower priority.
+func GetChannelExcluding(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+	excludedChannelIds map[int]bool,
+) (*Channel, error) {
 	var abilities []Ability
-
-	var err error = nil
-	channelQuery, err := getChannelQuery(group, model, retry)
+	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
 	if err != nil {
 		return nil, err
 	}
+	abilities = filterAbilitiesByConstraints(abilities, model, filters)
 	if len(excludedChannelIds) > 0 {
-		ids := make([]int, 0, len(excludedChannelIds))
-		for id := range excludedChannelIds {
-			ids = append(ids, id)
+		abilities = lo.Filter(abilities, func(ability Ability, _ int) bool {
+			return !excludedChannelIds[ability.ChannelId]
+		})
+	}
+	// Keep the database path consistent with the cache path: an explicitly
+	// configured channel cost tier is the routing priority, while legacy
+	// channels continue to use the ability priority.
+	abilities = applyChannelRoutingPriorities(abilities)
+	if len(abilities) > 0 {
+		priorities := make([]int64, 0)
+		seen := make(map[int64]bool)
+		for _, ability := range abilities {
+			priority := int64(0)
+			if ability.Priority != nil {
+				priority = *ability.Priority
+			}
+			if !seen[priority] {
+				seen[priority] = true
+				priorities = append(priorities, priority)
+			}
 		}
-		channelQuery = channelQuery.Where("channel_id NOT IN ?", ids)
+		sort.Slice(priorities, func(i, j int) bool { return priorities[i] > priorities[j] })
+		if len(excludedChannelIds) > 0 || retry < 0 {
+			retry = 0
+		}
+		if retry >= len(priorities) {
+			retry = len(priorities) - 1
+		}
+		targetPriority := priorities[retry]
+		abilities = lo.Filter(abilities, func(ability Ability, _ int) bool {
+			return ability.Priority == nil && targetPriority == 0 || ability.Priority != nil && *ability.Priority == targetPriority
+		})
 	}
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) || common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		err = channelQuery.Order("weight DESC").Find(&abilities).Error
-	} else {
-		err = channelQuery.Order("weight DESC").Find(&abilities).Error
-	}
-	if err != nil {
-		return nil, err
-	}
-	abilities = filterAbilitiesByRequestPath(abilities, requestPath)
 	channel := Channel{}
 	if len(abilities) > 0 {
-		// Randomly choose one
-		weightSum := uint(0)
-		for _, ability_ := range abilities {
-			weightSum += ability_.Weight + 10
-		}
-		// Randomly choose one
-		weight := common.GetRandomInt(int(weightSum))
-		for _, ability_ := range abilities {
-			weight -= int(ability_.Weight) + 10
-			//log.Printf("weight: %d, ability weight: %d", weight, *ability_.Weight)
-			if weight <= 0 {
-				channel.Id = ability_.ChannelId
-				break
+		if len(excludedChannelIds) > 0 {
+			// During retry, use the highest remaining enabled weight in this
+			// priority instead of selecting another channel at random. The
+			// initial request keeps the existing weighted distribution.
+			sort.SliceStable(abilities, func(i, j int) bool {
+				if abilities[i].Weight != abilities[j].Weight {
+					return abilities[i].Weight > abilities[j].Weight
+				}
+				return abilities[i].ChannelId < abilities[j].ChannelId
+			})
+			channel.Id = abilities[0].ChannelId
+		} else {
+			weightSum := uint(0)
+			for _, ability_ := range abilities {
+				weightSum += ability_.Weight
+			}
+			allZero := weightSum == 0
+			if allZero {
+				weightSum = uint(len(abilities))
+			}
+			// Randomly choose one
+			weight := common.GetRandomInt(int(weightSum))
+			for _, ability_ := range abilities {
+				abilityWeight := ability_.Weight
+				if allZero {
+					abilityWeight = 1
+				}
+				weight -= int(abilityWeight)
+				//log.Printf("weight: %d, ability weight: %d", weight, *ability_.Weight)
+				if weight <= 0 {
+					channel.Id = ability_.ChannelId
+					break
+				}
 			}
 		}
 	} else {
@@ -168,13 +209,47 @@ func GetChannelExcluding(group string, model string, retry int, requestPath stri
 	return &channel, err
 }
 
-// filterAbilitiesByRequestPath restricts candidates by request path for the DB
-// (non-memory-cache) selection path. Only Advanced Custom (type 58) channels are
-// path-checked: kept only when one of their routes matches requestPath; all other
-// channel types always pass. When requestPath is empty, filtering is skipped.
-func filterAbilitiesByRequestPath(abilities []Ability, requestPath string) []Ability {
-	if requestPath == "" || len(abilities) == 0 {
+func applyChannelRoutingPriorities(abilities []Ability) []Ability {
+	if len(abilities) == 0 {
 		return abilities
+	}
+	channelIDs := make([]int, 0, len(abilities))
+	seen := make(map[int]struct{}, len(abilities))
+	for _, ability := range abilities {
+		if _, ok := seen[ability.ChannelId]; ok {
+			continue
+		}
+		seen[ability.ChannelId] = struct{}{}
+		channelIDs = append(channelIDs, ability.ChannelId)
+	}
+	var channels []Channel
+	if err := DB.Select("id", "cost_tier").Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
+		return abilities
+	}
+	costTiers := make(map[int]int, len(channels))
+	for _, channel := range channels {
+		if channel.CostTier > 0 {
+			costTiers[channel.Id] = channel.CostTier
+		}
+	}
+	if len(costTiers) == 0 {
+		return abilities
+	}
+	for index := range abilities {
+		if tier, ok := costTiers[abilities[index].ChannelId]; ok {
+			value := int64(tier)
+			abilities[index].Priority = &value
+		}
+	}
+	return abilities
+}
+
+// filterAbilitiesByConstraints applies the same ChannelSatisfiesFilters
+// predicate used by the memory-cache path. A failed channel lookup fails
+// closed when a task-plugin identity is required and fails open otherwise.
+func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) []Ability {
+	if len(abilities) == 0 {
+		return nil
 	}
 
 	channelIds := make([]int, 0, len(abilities))
@@ -189,46 +264,43 @@ func filterAbilitiesByRequestPath(abilities []Ability, requestPath string) []Abi
 
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
-		// On error, fall back to unfiltered candidates to avoid blocking selection
+		if identityFilterRequiresKey(filters) {
+			return nil
+		}
 		return abilities
 	}
 
-	advancedConfigs := make(map[int]*dto.AdvancedCustomConfig)
+	channelsByID := make(map[int]*Channel, len(channels))
 	for _, channel := range channels {
-		if channel.Type == constant.ChannelTypeAdvancedCustom {
-			advancedConfigs[channel.Id] = channel.GetOtherSettings().AdvancedCustom
-		}
+		channelsByID[channel.Id] = channel
 	}
 
 	filtered := make([]Ability, 0, len(abilities))
 	for _, ability := range abilities {
-		config, isAdvancedCustom := advancedConfigs[ability.ChannelId]
-		if !isAdvancedCustom {
-			filtered = append(filtered, ability)
-			continue
-		}
-		if config != nil && config.SupportsPath(requestPath) {
+		channel := channelsByID[ability.ChannelId]
+		if ok, _ := ChannelSatisfiesFilters(channel, modelName, filters); ok {
 			filtered = append(filtered, ability)
 		}
 	}
 	return filtered
 }
 
+func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
+	for _, filter := range filters {
+		if filter.Kind == dto.FilterTaskPluginIdentity && filter.TaskPluginKey != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {
-	models_ := strings.Split(channel.Models, ",")
+	models_ := channel.GetRoutableModels()
 	groups_ := strings.Split(channel.Group, ",")
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))
 	for _, model := range models_ {
-		model = strings.TrimSpace(model)
-		if model == "" {
-			continue
-		}
 		for _, group := range groups_ {
-			group = strings.TrimSpace(group)
-			if group == "" {
-				continue
-			}
 			key := group + "|" + model
 			if _, exists := abilitySet[key]; exists {
 				continue
@@ -285,6 +357,42 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 		}()
 	}
 
+	// Adaptive routing owns ability weights for opted-in channels. Preserve
+	// weights for unchanged group/model pairs when a channel is edited or its
+	// upstream model list is refreshed; otherwise recreating abilities would
+	// reset the scheduler's decision to the channel default weight.
+	existingWeights := make(map[string]uint)
+	adaptiveEnabled := channel.AdaptiveEnabled
+	if !adaptiveEnabled && channel.Id > 0 {
+		// Some upstream-model refresh paths load a reduced channel projection.
+		// Read the persisted flag so those paths cannot reset adaptive weights.
+		var persistedAdaptiveEnabled sql.NullBool
+		if err := tx.Model(&Channel{}).
+			Select("adaptive_enabled").
+			Where("id = ?", channel.Id).
+			Scan(&persistedAdaptiveEnabled).Error; err != nil {
+			if isNewTx {
+				tx.Rollback()
+			}
+			return err
+		}
+		// Legacy channel rows predate the adaptive-routing column and may
+		// contain NULL. Treat that as the feature's opt-in default (disabled).
+		adaptiveEnabled = persistedAdaptiveEnabled.Valid && persistedAdaptiveEnabled.Bool
+	}
+	if adaptiveEnabled {
+		var existingAbilities []Ability
+		if err := tx.Where("channel_id = ?", channel.Id).Find(&existingAbilities).Error; err != nil {
+			if isNewTx {
+				tx.Rollback()
+			}
+			return err
+		}
+		for _, ability := range existingAbilities {
+			existingWeights[ability.Group+"|"+ability.Model] = ability.Weight
+		}
+	}
+
 	// First delete all abilities of this channel
 	err := tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
 	if err != nil {
@@ -295,32 +403,28 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 	}
 
 	// Then add new abilities
-	models_ := strings.Split(channel.Models, ",")
+	models_ := channel.GetRoutableModels()
 	groups_ := strings.Split(channel.Group, ",")
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))
 	for _, model := range models_ {
-		model = strings.TrimSpace(model)
-		if model == "" {
-			continue
-		}
 		for _, group := range groups_ {
-			group = strings.TrimSpace(group)
-			if group == "" {
-				continue
-			}
 			key := group + "|" + model
 			if _, exists := abilitySet[key]; exists {
 				continue
 			}
 			abilitySet[key] = struct{}{}
+			weight := uint(channel.GetWeight())
+			if existingWeight, exists := existingWeights[key]; exists {
+				weight = existingWeight
+			}
 			ability := Ability{
 				Group:     group,
 				Model:     model,
 				ChannelId: channel.Id,
 				Enabled:   channel.Status == common.ChannelStatusEnabled,
 				Priority:  channel.Priority,
-				Weight:    uint(channel.GetWeight()),
+				Weight:    weight,
 				Tag:       channel.Tag,
 			}
 			abilities = append(abilities, ability)

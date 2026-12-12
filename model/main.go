@@ -28,6 +28,19 @@ var commonFalseVal string
 var logKeyCol string
 var logGroupCol string
 
+// jsonScanBytes 归一化 json 列的驱动返回值:不同驱动/协议模式下同一列可能
+// 以 []byte 或 string 返回,静默丢弃 string 会导致字段被清零而不报错。
+func jsonScanBytes(value any) []byte {
+	switch v := value.(type) {
+	case []byte:
+		return v
+	case string:
+		return []byte(v)
+	default:
+		return nil
+	}
+}
+
 func initCol() {
 	// init common column names
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
@@ -49,6 +62,24 @@ func initCol() {
 		logGroupCol = "`group`"
 		logKeyCol = "`key`"
 	}
+}
+
+func init() {
+	initCol()
+}
+
+func mainLikeOp() string {
+	if DB != nil && DB.Dialector != nil && DB.Dialector.Name() == "postgres" {
+		return "ILIKE"
+	}
+	return common.MainLikeOp()
+}
+
+func logLikeOp() string {
+	if LOG_DB != nil && LOG_DB.Dialector != nil && LOG_DB.Dialector.Name() == "postgres" {
+		return "ILIKE"
+	}
+	return common.LogLikeOp()
 }
 
 var DB *gorm.DB
@@ -133,27 +164,23 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 				return nil, "", fmt.Errorf("%s does not support ClickHouse; use SQLite, MySQL, or PostgreSQL for the primary database and LOG_SQL_DSN for ClickHouse logs", envName)
 			}
 			common.SysLog("using ClickHouse as log database")
-			db, err := gorm.Open(clickhouse.Open(normalizeClickHouseDSN(dsn)), &gorm.Config{
-				PrepareStmt: false,
-			})
+			db, err := gorm.Open(clickhouse.Open(normalizeClickHouseDSN(dsn)), newGormConfig(false))
 			return db, common.DatabaseTypeClickHouse, err
 		}
 		if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
 			// Use PostgreSQL
 			common.SysLog("using PostgreSQL as database")
-			db, err := gorm.Open(postgres.New(postgres.Config{
+			// 同时关闭 pgx 隐式与 GORM 显式预处理语句:命名 prepared statement 与
+			// 事务池代理(PgBouncer/Neon/Supabase)不兼容,会触发 FATAL 08P01/42P05。
+			db, err := gorm.Open(postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{
 				DSN:                  dsn,
-				PreferSimpleProtocol: true, // disables implicit prepared statement usage
-			}), &gorm.Config{
-				PrepareStmt: true, // precompile SQL
-			})
+				PreferSimpleProtocol: true,
+			}}}, newGormConfig(false))
 			return db, common.DatabaseTypePostgreSQL, err
 		}
 		if strings.HasPrefix(dsn, "local") {
 			common.SysLog("SQL_DSN not set, using SQLite as database")
-			db, err := gorm.Open(sqlite.Open(common.SQLitePath), &gorm.Config{
-				PrepareStmt: true, // precompile SQL
-			})
+			db, err := gorm.Open(sqlite.Open(common.SQLitePath), newGormConfig(true))
 			return db, common.DatabaseTypeSQLite, err
 		}
 		// Use MySQL
@@ -166,16 +193,12 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 				dsn += "?parseTime=true"
 			}
 		}
-		db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
-			PrepareStmt: true, // precompile SQL
-		})
+		db, err := gorm.Open(mysqlMigrationDialector{mysql.Dialector{Config: &mysql.Config{DSN: dsn}}}, newGormConfig(true))
 		return db, common.DatabaseTypeMySQL, err
 	}
 	// Use SQLite
 	common.SysLog("SQL_DSN not set, using SQLite as database")
-	db, err := gorm.Open(sqlite.Open(common.SQLitePath), &gorm.Config{
-		PrepareStmt: true, // precompile SQL
-	})
+	db, err := gorm.Open(sqlite.Open(common.SQLitePath), newGormConfig(true))
 	return db, common.DatabaseTypeSQLite, err
 }
 
@@ -197,6 +220,9 @@ func InitDB() (err error) {
 				panic(err)
 			}
 		}
+		if err := ensureUserQuotaColumns(DB, common.MainDatabaseType()); err != nil {
+			return err
+		}
 		sqlDB, err := DB.DB()
 		if err != nil {
 			return err
@@ -206,10 +232,6 @@ func InitDB() (err error) {
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
 		if !common.IsMasterNode {
-			return nil
-		}
-		if common.GetEnvOrDefaultBool("SKIP_DATABASE_MIGRATION", false) {
-			common.SysLog("database migration skipped by SKIP_DATABASE_MIGRATION")
 			return nil
 		}
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
@@ -229,6 +251,9 @@ func InitLogDB() (err error) {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
+		if common.IsMasterNode {
+			return MigrateAuditLogs()
+		}
 		return
 	}
 	db, dbType, err := chooseDB("LOG_SQL_DSN", true)
@@ -256,10 +281,6 @@ func InitLogDB() (err error) {
 		if !common.IsMasterNode {
 			return nil
 		}
-		if common.GetEnvOrDefaultBool("SKIP_DATABASE_MIGRATION", false) {
-			common.SysLog("log database migration skipped by SKIP_DATABASE_MIGRATION")
-			return nil
-		}
 		common.SysLog("database migration started")
 		err = migrateLOGDB()
 		return err
@@ -269,34 +290,93 @@ func InitLogDB() (err error) {
 	return err
 }
 
+var userQuotaColumns = []string{"quota", "used_quota", "aff_quota", "aff_history"}
+
+// ensureUserQuotaColumns rejects a legacy 32-bit wallet schema before any
+// migrations run. The 64-bit-only build intentionally does not auto-upgrade
+// an existing wallet; operators must migrate it explicitly before starting.
+func ensureUserQuotaColumns(db *gorm.DB, dbType common.DatabaseType) error {
+	if common.GetEnvOrDefaultBool("SKIP_64BIT_QUOTA_SCHEMA_CHECK", false) {
+		common.SysLog("SKIP_64BIT_QUOTA_SCHEMA_CHECK=true; skipping user quota schema check")
+		return nil
+	}
+	if db == nil || dbType == common.DatabaseTypeSQLite {
+		return nil
+	}
+	if !db.Migrator().HasTable(&User{}) {
+		return nil
+	}
+	columnTypes, err := db.Migrator().ColumnTypes(&User{})
+	if err != nil {
+		return fmt.Errorf("failed to inspect users schema: %w", err)
+	}
+	for _, expected := range userQuotaColumns {
+		for _, actual := range columnTypes {
+			if !strings.EqualFold(actual.Name(), expected) {
+				continue
+			}
+			dataType := actual.DatabaseTypeName()
+			if !is64BitIntegerType(dbType, dataType) {
+				return fmt.Errorf("users.%s uses %s; 32-bit is not supported", expected, dataType)
+			}
+		}
+	}
+	return nil
+}
+
+func is64BitIntegerType(dbType common.DatabaseType, dataType string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(dataType))
+	switch dbType {
+	case common.DatabaseTypeMySQL:
+		return normalized == "bigint" || normalized == "unsigned bigint" || normalized == "bigint unsigned"
+	case common.DatabaseTypePostgreSQL:
+		return normalized == "bigint" || normalized == "int8"
+	default:
+		return false
+	}
+}
+
 func migrateDB() error {
-	// Migrate price_amount column from float/double to decimal for existing tables
-	migrateSubscriptionPlanPriceAmount()
+	if err := migrateTokenKeyUniqueness(DB); err != nil {
+		return err
+	}
+	if err := migratePrefillGroupUniqueness(DB); err != nil {
+		return err
+	}
 	if err := migrateUserGroupToMultiGroupLength(); err != nil {
 		return err
 	}
+	// Migrate price_amount column from float/double to decimal for existing tables
+	migrateSubscriptionPlanPriceAmount()
 	// Migrate model_limits column from varchar to text for existing tables
 	if err := migrateTokenModelLimitsToText(); err != nil {
 		return err
+	}
+	if err := migrateOptionPrimaryKey(DB); err != nil {
+		common.SysError("failed to migrate options primary key: " + err.Error())
+	}
+	if err := migrateUserRegisterIP(DB); err != nil {
+		common.SysError("failed to migrate users register_ip column: " + err.Error())
 	}
 
 	err := DB.AutoMigrate(
 		&Channel{},
 		&Token{},
 		&User{},
-		&UserVirtualQuota{},
+		&UserSession{},
+		&AuthFlow{},
+		&ExternalIdentityClaim{},
 		&PasskeyCredential{},
 		&Option{},
+		&LoginEncryptionKey{},
 		&Redemption{},
 		&Ability{},
 		&Log{},
 		&Midjourney{},
 		&TopUp{},
-		&UserConsumptionDailyStat{},
-		&ModelRequestDailyStat{},
-		&ModelRequestStatsCheckpoint{},
 		&QuotaData{},
 		&Task{},
+		&TaskPlugin{},
 		&Model{},
 		&Vendor{},
 		&PrefillGroup{},
@@ -313,8 +393,36 @@ func migrateDB() error {
 		&SystemInstance{},
 		&SystemTask{},
 		&SystemTaskLock{},
+		&ChannelControlPolicy{},
+		&ChannelRecoveryState{},
+		&ChannelErrorGuardState{},
+		&ChannelControlMetric{},
+		&UserPricingRule{},
+		&UserGroupMembership{},
+		&CasbinRule{},
+		&AuthzRole{},
+		&UserConsumptionDailyStat{},
+		&UpstreamSource{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := MigrateChannelNameRatiosIfRequested(DB); err != nil {
+		return err
+	}
+	if err := MigrateUpstreamSourcesFromOptionIfNeeded(DB); err != nil {
+		common.SysError("failed to migrate upstream sources from option: " + err.Error())
+	}
+	if err := MigrateChannelNameContactsIfRequested(DB); err != nil {
+		return err
+	}
+	if err := normalizeChannelAdaptiveEnabled(DB); err != nil {
+		return err
+	}
+	if err := InitializeUserAuthVersions(); err != nil {
+		return err
+	}
+	if err := InitializeExternalIdentityClaims(); err != nil {
 		return err
 	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
@@ -329,6 +437,46 @@ func migrateDB() error {
 	return nil
 }
 
+// migrateUserGroupToMultiGroupLength expands users.group for comma-separated assignments.
+func migrateUserGroupToMultiGroupLength() error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) || !DB.Migrator().HasTable("users") || !DB.Migrator().HasColumn(&User{}, "group") {
+		return nil
+	}
+	const maxLength = 512
+	var current sql.NullInt64
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		if err := DB.Raw(`SELECT character_maximum_length FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`, "users", "group").Scan(&current).Error; err != nil {
+			return err
+		}
+		if !current.Valid || current.Int64 >= maxLength {
+			return nil
+		}
+		return DB.Exec(`ALTER TABLE users ALTER COLUMN "group" TYPE varchar(512)`).Error
+	}
+	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		if err := DB.Raw(`SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`, "users", "group").Scan(&current).Error; err != nil {
+			return err
+		}
+		if !current.Valid || current.Int64 >= maxLength {
+			return nil
+		}
+		return DB.Exec("ALTER TABLE users MODIFY COLUMN `group` varchar(512) DEFAULT 'default'").Error
+	}
+	return nil
+}
+
+// normalizeChannelAdaptiveEnabled upgrades channels created before adaptive
+// routing was introduced. A nullable boolean cannot be scanned into Go's bool
+// type and must retain the feature's opt-in default.
+func normalizeChannelAdaptiveEnabled(db *gorm.DB) error {
+	if !db.Migrator().HasColumn(&Channel{}, "adaptive_enabled") {
+		return nil
+	}
+	return db.Model(&Channel{}).
+		Where("adaptive_enabled IS NULL").
+		Update("adaptive_enabled", false).Error
+}
+
 func migrateDBFast() error {
 
 	var wg sync.WaitGroup
@@ -340,7 +488,9 @@ func migrateDBFast() error {
 		{&Channel{}, "Channel"},
 		{&Token{}, "Token"},
 		{&User{}, "User"},
-		{&UserVirtualQuota{}, "UserVirtualQuota"},
+		{&UserSession{}, "UserSession"},
+		{&AuthFlow{}, "AuthFlow"},
+		{&ExternalIdentityClaim{}, "ExternalIdentityClaim"},
 		{&PasskeyCredential{}, "PasskeyCredential"},
 		{&Option{}, "Option"},
 		{&Redemption{}, "Redemption"},
@@ -348,9 +498,6 @@ func migrateDBFast() error {
 		{&Log{}, "Log"},
 		{&Midjourney{}, "Midjourney"},
 		{&TopUp{}, "TopUp"},
-		{&UserConsumptionDailyStat{}, "UserConsumptionDailyStat"},
-		{&ModelRequestDailyStat{}, "ModelRequestDailyStat"},
-		{&ModelRequestStatsCheckpoint{}, "ModelRequestStatsCheckpoint"},
 		{&QuotaData{}, "QuotaData"},
 		{&Task{}, "Task"},
 		{&Model{}, "Model"},
@@ -369,6 +516,13 @@ func migrateDBFast() error {
 		{&SystemInstance{}, "SystemInstance"},
 		{&SystemTask{}, "SystemTask"},
 		{&SystemTaskLock{}, "SystemTaskLock"},
+		{&ChannelControlPolicy{}, "ChannelControlPolicy"},
+		{&ChannelRecoveryState{}, "ChannelRecoveryState"},
+		{&ChannelErrorGuardState{}, "ChannelErrorGuardState"},
+		{&ChannelControlMetric{}, "ChannelControlMetric"},
+		{&UserPricingRule{}, "UserPricingRule"},
+		{&UserGroupMembership{}, "UserGroupMembership"},
+		{&UpstreamSource{}, "UpstreamSource"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))
@@ -393,6 +547,24 @@ func migrateDBFast() error {
 			return err
 		}
 	}
+	if err := MigrateChannelNameRatiosIfRequested(DB); err != nil {
+		return err
+	}
+	if err := MigrateUpstreamSourcesFromOptionIfNeeded(DB); err != nil {
+		common.SysError("failed to migrate upstream sources from option: " + err.Error())
+	}
+	if err := MigrateChannelNameContactsIfRequested(DB); err != nil {
+		return err
+	}
+	if err := normalizeChannelAdaptiveEnabled(DB); err != nil {
+		return err
+	}
+	if err := InitializeUserAuthVersions(); err != nil {
+		return err
+	}
+	if err := InitializeExternalIdentityClaims(); err != nil {
+		return err
+	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err
@@ -405,8 +577,10 @@ func migrateDBFast() error {
 	common.SysLog("database migrated")
 	return nil
 }
-
 func migrateLOGDB() error {
+	if err := MigrateAuditLogs(); err != nil {
+		return err
+	}
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
@@ -583,60 +757,6 @@ PRIMARY KEY (` + "`id`" + `)
 			return err
 		}
 	}
-	return nil
-}
-
-// migrateUserGroupToMultiGroupLength expands users.group for comma-separated multi-group assignments.
-func migrateUserGroupToMultiGroupLength() error {
-	// SQLite uses type affinity, so existing varchar columns do not need ALTER COLUMN.
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		return nil
-	}
-
-	tableName := "users"
-	columnName := "group"
-
-	if !DB.Migrator().HasTable(tableName) {
-		return nil
-	}
-	if !DB.Migrator().HasColumn(&User{}, columnName) {
-		return nil
-	}
-
-	var alterSQL string
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		var maximumLength sql.NullInt64
-		if err := DB.Raw(`SELECT character_maximum_length FROM information_schema.columns
-			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
-			tableName, columnName).Scan(&maximumLength).Error; err != nil {
-			common.SysLog(fmt.Sprintf("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
-		} else if !maximumLength.Valid || maximumLength.Int64 >= UserGroupMaxLength {
-			return nil
-		}
-		alterSQL = fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN %s TYPE varchar(%d)`,
-			tableName, commonGroupCol, UserGroupMaxLength)
-	} else if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
-		var characterMaximumLength sql.NullInt64
-		if err := DB.Raw(`SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns
-				WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
-			tableName, columnName).Scan(&characterMaximumLength).Error; err != nil {
-			common.SysLog(fmt.Sprintf("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
-		} else if !characterMaximumLength.Valid || characterMaximumLength.Int64 >= UserGroupMaxLength {
-			return nil
-		}
-		alterSQL = fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s varchar(%d) DEFAULT 'default'",
-			tableName, commonGroupCol, UserGroupMaxLength)
-	} else {
-		return nil
-	}
-
-	if alterSQL == "" {
-		return nil
-	}
-	if err := DB.Exec(alterSQL).Error; err != nil {
-		return fmt.Errorf("failed to migrate %s.%s to varchar(%d): %w", tableName, columnName, UserGroupMaxLength, err)
-	}
-	common.SysLog(fmt.Sprintf("Successfully migrated %s.%s to varchar(%d)", tableName, columnName, UserGroupMaxLength))
 	return nil
 }
 
@@ -891,5 +1011,16 @@ func PingDB() error {
 
 	lastPingTime = time.Now()
 	common.SysLog("Database pinged successfully")
+	return nil
+}
+
+func migrateUserRegisterIP(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		_ = db.Exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS register_ip VARCHAR(64);").Error
+		_ = db.Exec("CREATE INDEX IF NOT EXISTS idx_users_register_ip ON users(register_ip);").Error
+	}
 	return nil
 }

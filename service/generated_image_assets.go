@@ -15,18 +15,27 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/gin-gonic/gin"
 )
 
 const (
 	generatedImageAssetsContextKey = "generated_image_log_assets"
-	generatedImageAssetsDir        = "/data/generated-images"
 	generatedImageRetention        = 24 * time.Hour
 	generatedImageMaxBytes         = 20 << 20
 	generatedImageDownloadTimeout  = 15 * time.Second
 )
+
+var generatedImageAssetsDir = func() string {
+	if dir := os.Getenv("GENERATED_IMAGES_DIR"); dir != "" {
+		return dir
+	}
+	if _, err := os.Stat("/data"); err == nil {
+		return "/data/generated-images"
+	}
+	return filepath.Join(os.TempDir(), "new-api-generated-images")
+}()
 
 type GeneratedImageLogAsset struct {
 	URL       string `json:"url"`

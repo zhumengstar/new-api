@@ -2,7 +2,6 @@ package openai
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,28 +9,29 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/ai360"
 	"github.com/QuantumNous/new-api/relay/channel/lingyiwanwu"
+	"github.com/QuantumNous/new-api/relay/channel/openrouter"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	//"github.com/QuantumNous/new-api/relay/channel/minimax"
-	"github.com/QuantumNous/new-api/relay/channel/openrouter"
 	"github.com/QuantumNous/new-api/relay/channel/xinference"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/common_handler"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/reasoning"
-	"github.com/QuantumNous/new-api/types"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
@@ -43,10 +43,13 @@ type Adaptor struct {
 }
 
 func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeminiChatRequest) (any, error) {
-	// 使用 service.GeminiToOpenAIRequest 转换请求格式
-	openaiRequest, err := service.GeminiToOpenAIRequest(request, info)
+	result, err := service.ConvertRequest(c, info, types.RelayFormatOpenAI, request)
 	if err != nil {
 		return nil, err
+	}
+	openaiRequest, ok := result.Value.(*dto.GeneralOpenAIRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected OpenAI chat completions request, got %T", result.Value)
 	}
 	return a.ConvertOpenAIRequest(c, info, openaiRequest)
 }
@@ -62,9 +65,13 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	//		println(fmt.Sprintf("failed to save request body to file: %v", err))
 	//	}
 	//}
-	aiRequest, err := service.ClaudeToOpenAIRequest(*request, info)
+	result, err := service.ConvertRequest(c, info, types.RelayFormatOpenAI, request)
 	if err != nil {
 		return nil, err
+	}
+	aiRequest, ok := result.Value.(*dto.GeneralOpenAIRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected OpenAI chat completions request, got %T", result.Value)
 	}
 	//if common.DebugEnabled {
 	//	println(fmt.Sprintf("convert claude to openai request result: %s", common.GetJsonString(aiRequest)))
@@ -97,16 +104,13 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
-	if shouldUseGeminiImageChatCompatibility(info) {
-		return fmt.Sprintf("%s/v1/chat/completions", info.ChannelBaseUrl), nil
-	}
 	if info.RelayMode == relayconstant.RelayModeRealtime {
-		if strings.HasPrefix(info.ChannelBaseUrl, "https://") {
-			baseUrl := strings.TrimPrefix(info.ChannelBaseUrl, "https://")
+		if after, ok := strings.CutPrefix(info.ChannelBaseUrl, "https://"); ok {
+			baseUrl := after
 			baseUrl = "wss://" + baseUrl
 			info.ChannelBaseUrl = baseUrl
-		} else if strings.HasPrefix(info.ChannelBaseUrl, "http://") {
-			baseUrl := strings.TrimPrefix(info.ChannelBaseUrl, "http://")
+		} else if after, ok := strings.CutPrefix(info.ChannelBaseUrl, "http://"); ok {
+			baseUrl := after
 			baseUrl = "ws://" + baseUrl
 			info.ChannelBaseUrl = baseUrl
 		}
@@ -198,19 +202,26 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, header *http.Header, info *
 		}
 	}
 	if info.RelayMode == relayconstant.RelayModeRealtime {
+		// OpenAI 已下线 Realtime Beta API,GA 模型收到 beta 标识会以 beta_api_shape_disabled 拒绝;
+		// 仅对遗留 preview 模型保留 beta 标识
+		legacyRealtimeBeta := strings.Contains(info.UpstreamModelName, "-realtime-preview")
 		swp := c.Request.Header.Get("Sec-WebSocket-Protocol")
 		if swp != "" {
 			items := []string{
 				"realtime",
 				"openai-insecure-api-key." + info.ApiKey,
-				"openai-beta.realtime-v1",
+			}
+			if legacyRealtimeBeta {
+				items = append(items, "openai-beta.realtime-v1")
 			}
 			header.Set("Sec-WebSocket-Protocol", strings.Join(items, ","))
 			//req.Header.Set("Sec-WebSocket-Key", c.Request.Header.Get("Sec-WebSocket-Key"))
 			//req.Header.Set("Sec-Websocket-Extensions", c.Request.Header.Get("Sec-Websocket-Extensions"))
 			//req.Header.Set("Sec-Websocket-Version", c.Request.Header.Get("Sec-Websocket-Version"))
 		} else {
-			header.Set("openai-beta", "realtime=v1")
+			if legacyRealtimeBeta {
+				header.Set("openai-beta", "realtime=v1")
+			}
 			if !hasAuthOverride {
 				header.Set("Authorization", "Bearer "+info.ApiKey)
 			}
@@ -235,179 +246,177 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
-	sanitizeOpenAICompatibleGeminiRequest(info, request)
 	if info.ChannelType != constant.ChannelTypeOpenAI && info.ChannelType != constant.ChannelTypeAzure {
 		request.StreamOptions = nil
 	}
+	// Nested reasoning is an OpenRouter-compatible input dialect and needs
+	// projection even without a protocol conversion hop. Native top-level
+	// reasoning_effort stays untouched unless a modifier or conversion applies.
+	// OpenRouter retains its own dialect normalization below.
+	preserveSuffix := model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) || model_setting.ShouldPreserveThinkingSuffix(info.UpstreamModelName)
+	upstreamEffort, _ := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
+	originEffort, _ := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.OriginModelName)
+	renderReasoning := len(request.Reasoning) > 0 || len(info.RequestConversionChain) > 1 || request.ReasoningConversion != nil || info.ReasoningState() != nil ||
+		!preserveSuffix && (upstreamEffort != "" || originEffort != "")
+	if info.ChannelType != constant.ChannelTypeOpenRouter && !renderReasoning {
+		info.SetReasoningEffort(request.ReasoningEffort)
+	}
 	if info.ChannelType == constant.ChannelTypeOpenRouter {
+		initialIntent, err := kitreasoning.FromOpenAIChat(request)
+		if err != nil {
+			return nil, kitreasoning.AsClientError(err)
+		}
+		if request.THINKING != nil && strings.HasPrefix(info.UpstreamModelName, "anthropic") {
+			var thinking dto.Thinking
+			if err := common.Unmarshal(request.THINKING, &thinking); err != nil {
+				return nil, fmt.Errorf("error Unmarshal thinking: %w", err)
+			}
+			legacyIntent, err := kitreasoning.FromClaude(&dto.ClaudeRequest{Thinking: &thinking})
+			if err != nil {
+				return nil, kitreasoning.AsClientError(err)
+			}
+			initialIntent, err = kitreasoning.MergeExplicit(initialIntent, legacyIntent, request.Model)
+			if err != nil {
+				return nil, kitreasoning.AsClientError(err)
+			}
+			request.THINKING = nil
+		}
 		if len(request.Usage) == 0 {
 			request.Usage = json.RawMessage(`{"include":true}`)
 		}
-		// 适配 OpenRouter 的 thinking 后缀
-		if !model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) &&
-			strings.HasSuffix(info.UpstreamModelName, "-thinking") {
-			info.UpstreamModelName = strings.TrimSuffix(info.UpstreamModelName, "-thinking")
-			request.Model = info.UpstreamModelName
-			if len(request.Reasoning) == 0 {
-				reasoning := map[string]any{
-					"enabled": true,
-				}
-				if request.ReasoningEffort != "" && request.ReasoningEffort != "none" {
-					reasoning["effort"] = request.ReasoningEffort
-				}
-				marshal, err := common.Marshal(reasoning)
-				if err != nil {
-					return nil, fmt.Errorf("error marshalling reasoning: %w", err)
-				}
-				request.Reasoning = marshal
+		// 合并 effort 尾巴产生的意图
+		mergeEffortSuffix := func(modelName string) error {
+			rawEffort, _ := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(modelName)
+			if rawEffort == "" {
+				return nil
 			}
-			// 清空多余的ReasoningEffort
-			request.ReasoningEffort = ""
-		} else {
-			if len(request.Reasoning) == 0 {
-				// 适配 OpenAI 的 ReasoningEffort 格式
-				if request.ReasoningEffort != "" {
-					reasoning := map[string]any{
-						"enabled": true,
-					}
-					if request.ReasoningEffort != "none" {
-						reasoning["effort"] = request.ReasoningEffort
-						marshal, err := common.Marshal(reasoning)
-						if err != nil {
-							return nil, fmt.Errorf("error marshalling reasoning: %w", err)
-						}
-						request.Reasoning = marshal
-					}
-				}
+			effort, err := kitreasoning.ParseEffort(rawEffort)
+			if err != nil {
+				return err
 			}
-			request.ReasoningEffort = ""
+			mode := kitreasoning.ModeEnabled
+			if effort == kitreasoning.EffortNone {
+				mode = kitreasoning.ModeDisabled
+			}
+			initialIntent, err = kitreasoning.MergeExplicitAndSuffix(initialIntent, kitreasoning.Intent{Mode: mode, Effort: effort, Source: kitreasoning.SourceSuffix}, modelName)
+			return err
 		}
-
-		// https://docs.anthropic.com/en/api/openai-sdk#extended-thinking-support
-		// 没有做排除3.5Haiku等，要出问题再加吧，最佳兼容性（不是
-		if request.THINKING != nil && strings.HasPrefix(info.UpstreamModelName, "anthropic") {
-			var thinking dto.Thinking // Claude标准Thinking格式
-			if err := json.Unmarshal(request.THINKING, &thinking); err != nil {
-				return nil, fmt.Errorf("error Unmarshal thinking: %w", err)
+		if !preserveSuffix {
+			if err := mergeEffortSuffix(info.UpstreamModelName); err != nil {
+				return nil, kitreasoning.AsClientError(err)
 			}
-
-			// 只有当 thinking.Type 是 "enabled" 时才处理
-			if thinking.Type == "enabled" {
-				// 检查 BudgetTokens 是否为 nil
-				if thinking.BudgetTokens == nil {
-					return nil, fmt.Errorf("BudgetTokens is nil when thinking is enabled")
+			if info.OriginModelName != info.UpstreamModelName {
+				if err := mergeEffortSuffix(info.OriginModelName); err != nil {
+					return nil, kitreasoning.AsClientError(err)
 				}
-
-				reasoning := openrouter.RequestReasoning{
-					Enabled:   true,
-					MaxTokens: *thinking.BudgetTokens,
-				}
-
-				marshal, err := common.Marshal(reasoning)
-				if err != nil {
-					return nil, fmt.Errorf("error marshalling reasoning: %w", err)
-				}
-
-				request.Reasoning = marshal
 			}
-
-			// 清空 THINKING
-			request.THINKING = nil
 		}
+		if !initialIntent.IsEmpty() {
+			reasoningConfig := make(map[string]any)
+			if len(request.Reasoning) > 0 {
+				if err := common.Unmarshal(request.Reasoning, &reasoningConfig); err != nil {
+					return nil, fmt.Errorf("error unmarshalling reasoning: %w", err)
+				}
+				if reasoningConfig == nil {
+					reasoningConfig = make(map[string]any)
+				}
+			}
+			disabled := initialIntent.Mode == kitreasoning.ModeDisabled || initialIntent.Effort == kitreasoning.EffortNone
+			if initialIntent.HasStrength() {
+				reasoningConfig["enabled"] = !disabled
+				if disabled {
+					delete(reasoningConfig, "effort")
+					delete(reasoningConfig, "max_tokens")
+				}
+			}
+			if !disabled && initialIntent.BudgetTokens != nil {
+				reasoningConfig["max_tokens"] = *initialIntent.BudgetTokens
+				delete(reasoningConfig, "effort")
+			} else if !disabled && initialIntent.Effort != "" && initialIntent.Effort != kitreasoning.EffortNone {
+				reasoningConfig["effort"] = string(initialIntent.Effort)
+				delete(reasoningConfig, "max_tokens")
+			}
+			if initialIntent.IncludeThoughts != nil {
+				reasoningConfig["exclude"] = !*initialIntent.IncludeThoughts
+			}
+			marshal, err := common.Marshal(reasoningConfig)
+			if err != nil {
+				return nil, fmt.Errorf("error marshalling reasoning: %w", err)
+			}
+			request.Reasoning = marshal
+		}
+		request.ReasoningEffort = ""
+		effectiveEffort := kitreasoning.EffectiveEffort(initialIntent)
+		if initialIntent.BudgetTokens != nil {
+			effectiveEffort = kitreasoning.EffortFromBudget(*initialIntent.BudgetTokens)
+		}
+		info.SetReasoningEffort(string(effectiveEffort))
 
 	}
-	if strings.HasPrefix(info.UpstreamModelName, "o") || strings.HasPrefix(info.UpstreamModelName, "gpt-5") {
+	if info.ChannelType != constant.ChannelTypeOpenRouter && renderReasoning {
+		effort, _ := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
+		if preserveSuffix {
+			effort = ""
+		}
+		currentIntent, err := kitreasoning.FromOpenAIChat(request)
+		if err != nil {
+			return nil, kitreasoning.AsClientError(err)
+		}
+		mergeSuffix := func(modelName, rawEffort string) error {
+			if rawEffort == "" {
+				return nil
+			}
+			suffixEffort, err := kitreasoning.ParseEffort(rawEffort)
+			if err != nil {
+				return err
+			}
+			mode := kitreasoning.ModeEnabled
+			if suffixEffort == kitreasoning.EffortNone {
+				mode = kitreasoning.ModeDisabled
+			}
+			currentIntent, err = kitreasoning.MergeExplicitAndSuffix(currentIntent, kitreasoning.Intent{Mode: mode, Effort: suffixEffort, Source: kitreasoning.SourceSuffix}, modelName)
+			return err
+		}
+		if err := mergeSuffix(info.UpstreamModelName, effort); err != nil {
+			return nil, kitreasoning.AsClientError(err)
+		}
+		if !preserveSuffix && info.OriginModelName != info.UpstreamModelName {
+			originEffort, _ := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.OriginModelName)
+			if err := mergeSuffix(info.OriginModelName, originEffort); err != nil {
+				return nil, kitreasoning.AsClientError(err)
+			}
+		}
+		if canonicalEffort := kitreasoning.EffectiveEffort(currentIntent); canonicalEffort != "" {
+			request.ReasoningEffort = string(canonicalEffort)
+			info.SetReasoningEffort(string(canonicalEffort))
+		}
+		if info.ChannelType == constant.ChannelTypeOpenAI || info.ChannelType == constant.ChannelTypeAzure {
+			request.Reasoning = nil
+		}
+	}
+
+	capabilities := dto.GetOpenAIChatCapabilities(info.UpstreamModelName, info.ReasoningEffort)
+	if capabilities.UseMaxCompletionTokens {
 		if lo.FromPtrOr(request.MaxCompletionTokens, uint(0)) == 0 && lo.FromPtrOr(request.MaxTokens, uint(0)) != 0 {
 			request.MaxCompletionTokens = request.MaxTokens
 			request.MaxTokens = nil
 		}
-
-		if strings.HasPrefix(info.UpstreamModelName, "o") {
-			request.Temperature = nil
-		}
-
-		// gpt-5系列模型适配 归零不再支持的参数
-		if strings.HasPrefix(info.UpstreamModelName, "gpt-5") {
-			request.Temperature = nil
-			request.TopP = nil
-			request.LogProbs = nil
-		}
-
-		// 转换模型推理力度后缀
-		effort, originModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.UpstreamModelName)
-		if effort != "" {
-			request.ReasoningEffort = effort
-			info.UpstreamModelName = originModel
-			request.Model = originModel
-		}
-
-		info.ReasoningEffort = request.ReasoningEffort
-
-		// o系列模型developer适配（o1-mini除外）
-		if !strings.HasPrefix(info.UpstreamModelName, "o1-mini") && !strings.HasPrefix(info.UpstreamModelName, "o1-preview") {
-			//修改第一个Message的内容，将system改为developer
-			if len(request.Messages) > 0 && request.Messages[0].Role == "system" {
-				request.Messages[0].Role = "developer"
-			}
-		}
+	}
+	if !capabilities.SupportsTemperature {
+		request.Temperature = nil
+	}
+	if !capabilities.SupportsTopP {
+		request.TopP = nil
+	}
+	if !capabilities.SupportsLogProbs {
+		request.LogProbs = nil
+		request.TopLogProbs = nil
+	}
+	if capabilities.UseDeveloperRole && len(request.Messages) > 0 && request.Messages[0].Role == "system" {
+		request.Messages[0].Role = "developer"
 	}
 
 	return request, nil
-}
-
-func sanitizeOpenAICompatibleGeminiRequest(info *relaycommon.RelayInfo, request *dto.GeneralOpenAIRequest) {
-	if info == nil || request == nil || info.ChannelType != constant.ChannelTypeOpenAI {
-		return
-	}
-	model := strings.ToLower(strings.TrimSpace(info.UpstreamModelName))
-	if !strings.HasPrefix(model, "gemini-") {
-		return
-	}
-
-	request.ResponseFormat = nil
-	request.ParallelTooCalls = nil
-	if len(request.Tools) == 0 {
-		request.ToolChoice = nil
-	}
-	request.LogProbs = nil
-	request.TopLogProbs = nil
-	request.Store = nil
-	request.Metadata = nil
-	request.Reasoning = nil
-	request.ReasoningEffort = ""
-
-	for i := range request.Messages {
-		message := &request.Messages[i]
-		message.Name = nil
-		message.ReasoningContent = nil
-		message.Reasoning = nil
-		clearOpenRouterCacheControl(message.Content)
-	}
-}
-
-func clearOpenRouterCacheControl(content any) {
-	switch items := content.(type) {
-	case []any:
-		for _, item := range items {
-			if block, ok := item.(map[string]any); ok {
-				delete(block, "cache_control")
-			}
-		}
-	case []dto.MediaContent:
-		for i := range items {
-			items[i].CacheControl = nil
-		}
-	case []*dto.MediaContent:
-		for _, item := range items {
-			if item != nil {
-				item.CacheControl = nil
-			}
-		}
-	case []map[string]any:
-		for _, block := range items {
-			delete(block, "cache_control")
-		}
-	}
 }
 
 func (a *Adaptor) ConvertRerankRequest(c *gin.Context, relayMode int, request dto.RerankRequest) (any, error) {
@@ -484,428 +493,7 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 	}
 }
 
-func shouldUseGeminiImageChatCompatibility(info *relaycommon.RelayInfo) bool {
-	if info == nil || info.ChannelMeta == nil || info.ChannelType != constant.ChannelTypeOpenAI {
-		return false
-	}
-	if info.RelayMode != relayconstant.RelayModeImagesGenerations && info.RelayMode != relayconstant.RelayModeImagesEdits {
-		return false
-	}
-	model := strings.ToLower(strings.TrimSpace(info.UpstreamModelName))
-	return strings.HasPrefix(model, "gemini-") && strings.Contains(model, "image")
-}
-
-func convertImageRequestToGeminiImageChat(c *gin.Context, request dto.ImageRequest, info *relaycommon.RelayInfo) (dto.GeneralOpenAIRequest, error) {
-	prompt := imagePromptWithRequestConstraints(request, info)
-	setEnhancedImagePrompt(c, prompt)
-
-	message := dto.Message{Role: "user"}
-	if info.RelayMode == relayconstant.RelayModeImagesEdits && !isJSONRequest(c) {
-		mediaContents := []dto.MediaContent{{Type: dto.ContentTypeText, Text: prompt}}
-		imageContents, err := geminiImageEditMediaContents(c)
-		if err != nil {
-			return dto.GeneralOpenAIRequest{}, err
-		}
-		mediaContents = append(mediaContents, imageContents...)
-		message.SetMediaContent(mediaContents)
-	} else {
-		message.SetStringContent(prompt)
-	}
-
-	openAIRequest := dto.GeneralOpenAIRequest{
-		Model: info.UpstreamModelName,
-		Messages: []dto.Message{
-			message,
-		},
-	}
-	applyGeminiImageNativeSizeFields(&openAIRequest, request, info)
-	if request.Extra != nil {
-		openAIRequest.ExtraBody = request.Extra["extra_body"]
-	}
-	if err := applyGeminiImageConfig(&openAIRequest, request, info); err != nil {
-		return dto.GeneralOpenAIRequest{}, err
-	}
-	return openAIRequest, nil
-}
-
-func applyGeminiImageNativeSizeFields(openAIRequest *dto.GeneralOpenAIRequest, request dto.ImageRequest, info *relaycommon.RelayInfo) {
-	if openAIRequest == nil || info == nil || !shouldUseGeminiImageChatCompatibility(info) {
-		return
-	}
-	size := strings.TrimSpace(request.Size)
-	if size != "" {
-		openAIRequest.Size = size
-	}
-	if aspectRatio := geminiImageAspectRatioFromSize(request.Size); aspectRatio != "" {
-		openAIRequest.AspectRatio = aspectRatio
-	}
-	if imageSize := geminiImageSizeFromRequest(request, info); imageSize != "" {
-		openAIRequest.ImageSize = imageSize
-	}
-}
-
-func applyGeminiImageConfig(openAIRequest *dto.GeneralOpenAIRequest, request dto.ImageRequest, info *relaycommon.RelayInfo) error {
-	if info == nil || (info.ChannelType != constant.ChannelTypeGemini && info.ChannelType != constant.ChannelTypeVertexAi && !shouldUseGeminiImageChatCompatibility(info)) {
-		return nil
-	}
-
-	imageConfig := make(map[string]interface{})
-	aspectRatio := geminiImageAspectRatioFromSize(request.Size)
-	if aspectRatio != "" {
-		imageConfig["aspect_ratio"] = aspectRatio
-	}
-	imageSize := geminiImageSizeFromRequest(request, info)
-	if imageSize != "" {
-		imageConfig["image_size"] = imageSize
-	}
-	if len(imageConfig) == 0 {
-		return nil
-	}
-	if shouldUseGeminiImageChatCompatibility(info) {
-		if openAIRequest.ImageConfig == nil {
-			openAIRequest.ImageConfig = make(map[string]any)
-		}
-		for key, value := range imageConfig {
-			if _, exists := openAIRequest.ImageConfig[key]; !exists {
-				openAIRequest.ImageConfig[key] = value
-			}
-		}
-	}
-
-	extraBody := make(map[string]interface{})
-	if len(openAIRequest.ExtraBody) > 0 {
-		if err := common.Unmarshal(openAIRequest.ExtraBody, &extraBody); err != nil {
-			return fmt.Errorf("invalid extra body: %w", err)
-		}
-	}
-
-	googleBody, _ := extraBody["google"].(map[string]interface{})
-	if googleBody == nil {
-		googleBody = make(map[string]interface{})
-		extraBody["google"] = googleBody
-	}
-
-	userImageConfig, _ := googleBody["image_config"].(map[string]interface{})
-	if userImageConfig == nil {
-		userImageConfig = make(map[string]interface{})
-		googleBody["image_config"] = userImageConfig
-	}
-
-	for key, value := range imageConfig {
-		if _, exists := userImageConfig[key]; !exists {
-			userImageConfig[key] = value
-		}
-	}
-	if size := strings.TrimSpace(request.Size); size != "" {
-		if _, exists := extraBody["size"]; !exists {
-			extraBody["size"] = size
-		}
-	}
-	if aspectRatio != "" {
-		if _, exists := extraBody["aspect_ratio"]; !exists {
-			extraBody["aspect_ratio"] = aspectRatio
-		}
-	}
-	if imageSize != "" {
-		if _, exists := extraBody["image_size"]; !exists {
-			extraBody["image_size"] = imageSize
-		}
-	}
-
-	extraBodyBytes, err := common.Marshal(extraBody)
-	if err != nil {
-		return fmt.Errorf("failed to marshal gemini image_config: %w", err)
-	}
-	openAIRequest.ExtraBody = extraBodyBytes
-	return nil
-}
-
-func imagePromptWithRequestConstraints(request dto.ImageRequest, info *relaycommon.RelayInfo) string {
-	prompt := strings.TrimSpace(request.Prompt)
-	constraints := imageRequestConstraintLines(request, info)
-	if len(constraints) == 0 {
-		return prompt
-	}
-	return prompt + "\n\nImage generation constraints:\n- " + strings.Join(constraints, "\n- ")
-}
-
-func imageRequestConstraintLines(request dto.ImageRequest, info *relaycommon.RelayInfo) []string {
-	lines := make([]string, 0, 8)
-
-	if size := strings.TrimSpace(request.Size); size != "" {
-		lines = append(lines, fmt.Sprintf("Requested output size: %s pixels.", size))
-		if aspectRatio := geminiImageAspectRatioFromSize(size); aspectRatio != "" {
-			lines = append(lines, fmt.Sprintf("Use aspect ratio %s.", aspectRatio))
-		}
-		if instruction := geminiImageOrientationInstruction(size); instruction != "" {
-			lines = append(lines, instruction)
-		}
-		if imageSize := geminiImageSizeFromRequest(request, info); imageSize != "" {
-			lines = append(lines, fmt.Sprintf("Target resolution tier: %s. Preserve the requested aspect ratio and avoid changing width/height orientation.", imageSize))
-		}
-	}
-
-	if quality := strings.TrimSpace(request.Quality); quality != "" {
-		lines = append(lines, fmt.Sprintf("Requested quality: %s.", quality))
-	}
-	if request.N != nil && *request.N > 0 {
-		lines = append(lines, fmt.Sprintf("Requested image count: %d.", *request.N))
-	}
-	if format := strings.TrimSpace(request.ResponseFormat); format != "" {
-		lines = append(lines, fmt.Sprintf("Requested response format: %s.", format))
-	}
-	if style := imageRawMessageString(request.Style); style != "" {
-		lines = append(lines, fmt.Sprintf("Requested style: %s.", style))
-	}
-	if background := imageRawMessageString(request.Background); background != "" {
-		lines = append(lines, fmt.Sprintf("Requested background: %s.", background))
-	}
-	if outputFormat := imageRawMessageString(request.OutputFormat); outputFormat != "" {
-		lines = append(lines, fmt.Sprintf("Requested output format: %s.", outputFormat))
-	}
-	if compression := imageRawMessageString(request.OutputCompression); compression != "" {
-		lines = append(lines, fmt.Sprintf("Requested output compression: %s.", compression))
-	}
-
-	return lines
-}
-
-func imageRawMessageString(raw json.RawMessage) string {
-	if len(raw) == 0 || string(raw) == "null" {
-		return ""
-	}
-	var text string
-	if err := common.Unmarshal(raw, &text); err == nil {
-		return strings.TrimSpace(text)
-	}
-	return strings.TrimSpace(string(raw))
-}
-
-func geminiImageOrientationInstruction(size string) string {
-	size = strings.TrimSpace(size)
-	if size == "" || strings.Contains(size, ":") {
-		if aspectRatio := closestGeminiImageAspectRatio(size); aspectRatio != "" {
-			return geminiImageAspectRatioInstruction(aspectRatio)
-		}
-		return ""
-	}
-	normalized := strings.ToLower(size)
-	parts := strings.Split(normalized, "x")
-	if len(parts) != 2 {
-		return ""
-	}
-	width, widthErr := strconv.Atoi(strings.TrimSpace(parts[0]))
-	height, heightErr := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if widthErr != nil || heightErr != nil || width <= 0 || height <= 0 {
-		return ""
-	}
-	aspectRatio := geminiImageAspectRatioFromSize(size)
-	if aspectRatio == "" {
-		return ""
-	}
-	orientation := "square"
-	if width < height {
-		orientation = "portrait"
-	} else if width > height {
-		orientation = "landscape"
-	}
-	return fmt.Sprintf("Use a %s canvas with aspect ratio %s. Treat %d as width and %d as height; do not swap width and height.", orientation, aspectRatio, width, height)
-}
-
-func geminiImageAspectRatioInstruction(aspectRatio string) string {
-	width, height, ok := parseAspectRatio(aspectRatio)
-	if !ok {
-		return ""
-	}
-	orientation := "square"
-	if width < height {
-		orientation = "portrait"
-	} else if width > height {
-		orientation = "landscape"
-	}
-	return fmt.Sprintf("Use a %s canvas with aspect ratio %s; do not swap width and height.", orientation, aspectRatio)
-}
-
-func geminiImageAspectRatioFromSize(size string) string {
-	size = strings.TrimSpace(size)
-	if size == "" {
-		return ""
-	}
-	if strings.Contains(size, ":") {
-		return closestGeminiImageAspectRatio(size)
-	}
-
-	normalized := strings.ToLower(size)
-	switch normalized {
-	case "256x256", "512x512", "1024x1024", "2048x2048", "4096x4096":
-		return "1:1"
-	case "1536x1024", "3072x2048":
-		return "3:2"
-	case "1024x1536", "2048x3072":
-		return "2:3"
-	case "1024x1792", "2160x3840":
-		return "9:16"
-	case "1792x1024", "3840x2160":
-		return "16:9"
-	}
-
-	parts := strings.Split(normalized, "x")
-	if len(parts) != 2 {
-		return ""
-	}
-	width, widthErr := strconv.Atoi(strings.TrimSpace(parts[0]))
-	height, heightErr := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if widthErr != nil || heightErr != nil || width <= 0 || height <= 0 {
-		return ""
-	}
-	return closestGeminiImageAspectRatio(fmt.Sprintf("%d:%d", width, height))
-}
-
-func closestGeminiImageAspectRatio(raw string) string {
-	width, height, ok := parseAspectRatio(raw)
-	if !ok {
-		return ""
-	}
-	target := float64(width) / float64(height)
-	supported := []struct {
-		label string
-		ratio float64
-	}{
-		{"1:1", 1.0},
-		{"3:4", 3.0 / 4.0},
-		{"4:3", 4.0 / 3.0},
-		{"3:2", 3.0 / 2.0},
-		{"2:3", 2.0 / 3.0},
-		{"9:16", 9.0 / 16.0},
-		{"16:9", 16.0 / 9.0},
-	}
-
-	best := supported[0]
-	bestDistance := absFloat(target - best.ratio)
-	for _, candidate := range supported[1:] {
-		distance := absFloat(target - candidate.ratio)
-		if distance < bestDistance {
-			best = candidate
-			bestDistance = distance
-		}
-	}
-	return best.label
-}
-
-func parseAspectRatio(raw string) (int, int, bool) {
-	parts := strings.Split(strings.TrimSpace(raw), ":")
-	if len(parts) != 2 {
-		return 0, 0, false
-	}
-	width, widthErr := strconv.Atoi(strings.TrimSpace(parts[0]))
-	height, heightErr := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if widthErr != nil || heightErr != nil || width <= 0 || height <= 0 {
-		return 0, 0, false
-	}
-	return width, height, true
-}
-
-func absFloat(value float64) float64 {
-	if value < 0 {
-		return -value
-	}
-	return value
-}
-
-func geminiImageSizeFromRequest(request dto.ImageRequest, info *relaycommon.RelayInfo) string {
-	model := ""
-	if info != nil {
-		model = strings.ToLower(info.UpstreamModelName)
-	}
-	if strings.Contains(model, "4k") {
-		return "4K"
-	}
-
-	switch strings.ToLower(strings.TrimSpace(request.Size)) {
-	case "4k", "4096x4096", "2160x3840", "3840x2160":
-		return "4K"
-	case "2k", "2048x2048":
-		return "2K"
-	case "1k", "1024x1024", "1024x1792", "1792x1024", "1024x1536", "1536x1024":
-		return "1K"
-	}
-
-	quality := strings.ToLower(strings.TrimSpace(request.Quality))
-	switch quality {
-	case "4k", "hd", "high":
-		return "4K"
-	case "2k":
-		return "2K"
-	case "1k", "standard", "medium", "low", "auto":
-		return "1K"
-	}
-	return ""
-}
-
-func geminiImageEditMediaContents(c *gin.Context) ([]dto.MediaContent, error) {
-	mf := c.Request.MultipartForm
-	if mf == nil {
-		if _, err := c.MultipartForm(); err != nil {
-			return nil, errors.New("failed to parse multipart form")
-		}
-		mf = c.Request.MultipartForm
-	}
-	if mf == nil || mf.File == nil {
-		return nil, errors.New("no multipart form data found")
-	}
-
-	imageFiles := collectImageFileHeaders(mf)
-	if len(imageFiles) == 0 {
-		return nil, errors.New("image is required")
-	}
-
-	mediaContents := make([]dto.MediaContent, 0, len(imageFiles))
-	for i, fileHeader := range imageFiles {
-		file, err := fileHeader.Open()
-		if err != nil {
-			return nil, fmt.Errorf("failed to open image file %d: %w", i, err)
-		}
-
-		data, err := io.ReadAll(file)
-		_ = file.Close()
-		if err != nil {
-			return nil, fmt.Errorf("failed to read image file %d: %w", i, err)
-		}
-
-		mimeType := detectImageMimeType(fileHeader.Filename)
-		mediaContents = append(mediaContents, dto.MediaContent{
-			Type: dto.ContentTypeImageURL,
-			ImageUrl: &dto.MessageImageUrl{
-				Url:      fmt.Sprintf("data:%s;base64,%s", mimeType, base64.StdEncoding.EncodeToString(data)),
-				MimeType: mimeType,
-			},
-		})
-	}
-	return mediaContents, nil
-}
-
-func collectImageFileHeaders(mf *multipart.Form) []*multipart.FileHeader {
-	var imageFiles []*multipart.FileHeader
-	if files := mf.File["image"]; len(files) > 0 {
-		imageFiles = append(imageFiles, files...)
-	}
-	if files := mf.File["image[]"]; len(files) > 0 {
-		imageFiles = append(imageFiles, files...)
-	}
-	for fieldName, files := range mf.File {
-		if strings.HasPrefix(fieldName, "image[") && len(files) > 0 {
-			imageFiles = append(imageFiles, files...)
-		}
-	}
-	return imageFiles
-}
-
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
-	if shouldUseGeminiImageChatCompatibility(info) {
-		return convertImageRequestToGeminiImageChat(c, request, info)
-	}
-	request.Prompt = imagePromptWithRequestConstraints(request, info)
-	setEnhancedImagePrompt(c, request.Prompt)
 	switch info.RelayMode {
 	case relayconstant.RelayModeImagesEdits:
 		if isJSONRequest(c) {
@@ -919,10 +507,13 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 		// 使用已解析的 multipart 表单，避免重复解析
 		mf := c.Request.MultipartForm
 		if mf == nil {
-			if _, err := c.MultipartForm(); err != nil {
-				return nil, errors.New("failed to parse multipart form")
+			form, err := common.ParseMultipartFormReusable(c)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse multipart form: %w", err)
 			}
-			mf = c.Request.MultipartForm
+			c.Request.MultipartForm = form
+			c.Request.PostForm = url.Values(form.Value)
+			mf = form
 		}
 
 		// 写入所有非文件字段
@@ -932,9 +523,6 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 					continue
 				}
 				for _, value := range values {
-					if key == "prompt" {
-						value = request.Prompt
-					}
 					writer.WriteField(key, value)
 				}
 			}
@@ -1039,13 +627,6 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 	}
 }
 
-func setEnhancedImagePrompt(c *gin.Context, prompt string) {
-	if c == nil {
-		return
-	}
-	c.Set("enhanced_image_prompt", prompt)
-}
-
 func isJSONRequest(c *gin.Context) bool {
 	if c == nil || c.Request == nil {
 		return false
@@ -1073,21 +654,99 @@ func detectImageMimeType(filename string) string {
 	}
 }
 
+func sanitizeResponsesInputNames(inputRaw json.RawMessage) json.RawMessage {
+	if len(inputRaw) == 0 {
+		return inputRaw
+	}
+	var items []any
+	if err := common.Unmarshal(inputRaw, &items); err == nil {
+		modified := false
+		for _, raw := range items {
+			if item, ok := raw.(map[string]any); ok {
+				if n, exists := item["name"]; exists {
+					if s, ok := n.(string); ok && strings.TrimSpace(s) == "" {
+						delete(item, "name")
+						modified = true
+					}
+				}
+			}
+		}
+		if modified {
+			if cleaned, err := common.Marshal(items); err == nil {
+				return json.RawMessage(cleaned)
+			}
+		}
+	}
+	return inputRaw
+}
+
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
+	if len(request.Input) > 0 {
+		request.Input = sanitizeResponsesInputNames(request.Input)
+	}
 	//  转换模型推理力度后缀
 	effort, originModel := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(request.Model)
-	if effort != "" {
-		if request.Reasoning == nil {
-			request.Reasoning = &dto.Reasoning{
-				Effort: effort,
-			}
-		} else {
-			request.Reasoning.Effort = effort
-		}
-		request.Model = originModel
+	preserveSuffix := model_setting.ShouldPreserveThinkingSuffix(request.Model) || (info != nil && model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName))
+	if preserveSuffix {
+		effort = ""
 	}
-	if info != nil && request.Reasoning != nil && request.Reasoning.Effort != "" {
-		info.ReasoningEffort = request.Reasoning.Effort
+	originEffort := ""
+	if info != nil && !preserveSuffix {
+		originEffort, _ = reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.OriginModelName)
+	}
+	crossProtocol := info != nil && len(info.RequestConversionChain) > 1
+	if (info == nil || info.ChannelType != constant.ChannelTypeOpenRouter) && !crossProtocol && effort == "" && originEffort == "" && request.ReasoningConversion == nil && info.ReasoningState() == nil {
+		if info != nil {
+			rawEffort := ""
+			if request.Reasoning != nil {
+				rawEffort = request.Reasoning.Effort
+			}
+			info.SetReasoningEffort(rawEffort)
+		}
+		return request, nil
+	}
+	currentIntent, err := kitreasoning.FromOpenAIResponses(&request)
+	if err != nil {
+		return nil, kitreasoning.AsClientError(err)
+	}
+	mergeSuffix := func(modelName, rawEffort string) error {
+		if rawEffort == "" {
+			return nil
+		}
+		suffixEffort, err := kitreasoning.ParseEffort(rawEffort)
+		if err != nil {
+			return err
+		}
+		mode := kitreasoning.ModeEnabled
+		if suffixEffort == kitreasoning.EffortNone {
+			mode = kitreasoning.ModeDisabled
+		}
+		currentIntent, err = kitreasoning.MergeExplicitAndSuffix(currentIntent, kitreasoning.Intent{Mode: mode, Effort: suffixEffort, Source: kitreasoning.SourceSuffix}, modelName)
+		return err
+	}
+	if err := mergeSuffix(request.Model, effort); err != nil {
+		return nil, kitreasoning.AsClientError(err)
+	}
+	if !preserveSuffix && info != nil && info.OriginModelName != request.Model {
+		originEffort, _ := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(info.OriginModelName)
+		if err := mergeSuffix(info.OriginModelName, originEffort); err != nil {
+			return nil, kitreasoning.AsClientError(err)
+		}
+	}
+	if effort != "" {
+		request.Model = originModel
+		if info != nil {
+			info.UpstreamModelName = originModel
+		}
+	}
+	if canonicalEffort := kitreasoning.EffectiveEffort(currentIntent); canonicalEffort != "" {
+		if request.Reasoning == nil {
+			request.Reasoning = &dto.Reasoning{}
+		}
+		request.Reasoning.Effort = string(canonicalEffort)
+		if info != nil {
+			info.SetReasoningEffort(string(canonicalEffort))
+		}
 	}
 	return request, nil
 }
@@ -1115,9 +774,7 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	case relayconstant.RelayModeAudioTranscription:
 		err, usage = OpenaiSTTHandler(c, resp, info, a.ResponseFormat)
 	case relayconstant.RelayModeImagesGenerations, relayconstant.RelayModeImagesEdits:
-		if shouldUseGeminiImageChatCompatibility(info) {
-			usage, err = GeminiImageChatCompatibilityHandler(c, info, resp)
-		} else if info.IsStream {
+		if info.IsStream {
 			usage, err = OpenaiImageStreamHandler(c, info, resp)
 		} else {
 			usage, err = OpenaiImageHandler(c, info, resp)

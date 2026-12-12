@@ -11,14 +11,12 @@ import (
 	_ "image/png"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
-	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/image/webp"
@@ -260,8 +258,8 @@ func smartDetectMimeType(resp *http.Response, url string, fileBytes []byte) stri
 
 	// 2. 尝试从 Content-Disposition header 的 filename 获取
 	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
-		parts := strings.Split(cd, ";")
-		for _, part := range parts {
+		parts := strings.SplitSeq(cd, ";")
+		for part := range parts {
 			part = strings.TrimSpace(part)
 			if strings.HasPrefix(strings.ToLower(part), "filename=") {
 				name := strings.TrimSpace(strings.TrimPrefix(part, "filename="))
@@ -322,17 +320,12 @@ func loadFromBase64(base64String string, providedMimeType string) (*types.Cached
 	var mimeType string
 	var cleanBase64 string
 
-	base64String = strings.TrimSpace(base64String)
-	if strings.HasPrefix(strings.ToLower(base64String), "base64:data:") {
-		base64String = base64String[len("base64:"):]
-	}
-
 	// 处理 data: 前缀
-	if strings.HasPrefix(strings.ToLower(base64String), "data:") {
-		idx := strings.Index(base64String, ",")
-		if idx != -1 {
-			header := base64String[:idx]
-			cleanBase64 = base64String[idx+1:]
+	if strings.HasPrefix(base64String, "data:") {
+		before, after, ok := strings.Cut(base64String, ",")
+		if ok {
+			header := before
+			cleanBase64 = after
 
 			if strings.Contains(header, ":") && strings.Contains(header, ";") {
 				mimeStart := strings.Index(header, ":") + 1
@@ -352,16 +345,10 @@ func loadFromBase64(base64String string, providedMimeType string) (*types.Cached
 		mimeType = providedMimeType
 	}
 
-	cleanBase64, err := normalizeBase64Payload(cleanBase64)
-	if err != nil {
-		return nil, fmt.Errorf("failed to normalize base64 data: %w", err)
-	}
-
-	decodedData, err := decodeBase64Payload(cleanBase64)
+	decodedData, err := base64.StdEncoding.DecodeString(cleanBase64)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode base64 data: %w", err)
 	}
-	cleanBase64 = base64.StdEncoding.EncodeToString(decodedData)
 
 	base64Size := int64(len(cleanBase64))
 	var cachedData *types.CachedFileData
@@ -394,45 +381,6 @@ func loadFromBase64(base64String string, providedMimeType string) (*types.Cached
 	}
 
 	return cachedData, nil
-}
-
-func normalizeBase64Payload(payload string) (string, error) {
-	payload = strings.TrimSpace(payload)
-	if strings.Contains(payload, "%") {
-		unescaped, err := url.PathUnescape(payload)
-		if err != nil {
-			return "", err
-		}
-		payload = unescaped
-	}
-
-	return strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
-			return -1
-		}
-		return r
-	}, payload), nil
-}
-
-func decodeBase64Payload(payload string) ([]byte, error) {
-	encodings := []*base64.Encoding{
-		base64.StdEncoding,
-		base64.RawStdEncoding,
-		base64.URLEncoding,
-		base64.RawURLEncoding,
-	}
-
-	var firstErr error
-	for _, encoding := range encodings {
-		decoded, err := encoding.DecodeString(payload)
-		if err == nil {
-			return decoded, nil
-		}
-		if firstErr == nil {
-			firstErr = err
-		}
-	}
-	return nil, firstErr
 }
 
 // GetImageConfig 获取图片配置

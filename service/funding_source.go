@@ -1,10 +1,10 @@
 package service
 
 import (
+	"errors"
 	"time"
 
 	"github.com/QuantumNous/new-api/model"
-	relaycommon "github.com/QuantumNous/new-api/relay/common"
 )
 
 // ---------------------------------------------------------------------------
@@ -27,6 +27,11 @@ type FundingSource interface {
 // WalletFunding — 钱包资金来源实现
 // ---------------------------------------------------------------------------
 
+// ErrInsufficientWalletQuota 钱包原子预扣失败（余额不足），未发生任何扣减。
+// BillingSession 据此映射为 ErrorCodeInsufficientUserQuota，
+// 使 wallet_first 等计费偏好可以回退到订阅。
+var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
+
 type WalletFunding struct {
 	userId   int
 	consumed int // 实际预扣的用户额度
@@ -38,8 +43,12 @@ func (w *WalletFunding) PreConsume(amount int) error {
 	if amount <= 0 {
 		return nil
 	}
-	if err := model.DecreaseUserQuota(w.userId, amount, false); err != nil {
+	reserved, err := model.TryReserveUserQuota(w.userId, amount)
+	if err != nil {
 		return err
+	}
+	if !reserved {
+		return ErrInsufficientWalletQuota
 	}
 	w.consumed = amount
 	return nil
@@ -62,75 +71,6 @@ func (w *WalletFunding) Refund() error {
 	// IncreaseUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
 	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
 	return model.IncreaseUserQuota(w.userId, w.consumed, false)
-}
-
-type VirtualWalletFunding struct {
-	relayInfo     *relaycommon.RelayInfo
-	adminId       int
-	userId        int
-	adminRatio    float64
-	userRatio     float64
-	consumed      int
-	adminConsumed int
-}
-
-func (v *VirtualWalletFunding) Source() string { return BillingSourceWallet }
-
-func (v *VirtualWalletFunding) actualQuota(virtualQuota int) int {
-	return model.ScaleVirtualQuota(virtualQuota, v.adminRatio, v.userRatio)
-}
-
-func (v *VirtualWalletFunding) PreConsume(amount int) error {
-	if amount <= 0 {
-		return nil
-	}
-	actual := v.actualQuota(amount)
-	if err := model.ConsumeVirtualQuota(v.adminId, v.userId, amount, actual); err != nil {
-		return err
-	}
-	v.consumed = amount
-	v.adminConsumed = actual
-	v.syncRelayInfo()
-	return nil
-}
-
-func (v *VirtualWalletFunding) Settle(delta int) error {
-	if delta == 0 {
-		return nil
-	}
-	actualDelta := v.actualQuota(delta)
-	if err := model.ConsumeVirtualQuota(v.adminId, v.userId, delta, actualDelta); err != nil {
-		return err
-	}
-	v.consumed += delta
-	v.adminConsumed += actualDelta
-	v.syncRelayInfo()
-	return nil
-}
-
-func (v *VirtualWalletFunding) Refund() error {
-	if v.consumed <= 0 && v.adminConsumed <= 0 {
-		return nil
-	}
-	err := model.ConsumeVirtualQuota(v.adminId, v.userId, -v.consumed, -v.adminConsumed)
-	if err == nil {
-		v.consumed = 0
-		v.adminConsumed = 0
-		v.syncRelayInfo()
-	}
-	return err
-}
-
-func (v *VirtualWalletFunding) syncRelayInfo() {
-	if v.relayInfo == nil {
-		return
-	}
-	v.relayInfo.VirtualBilling = true
-	v.relayInfo.VirtualAdminId = v.adminId
-	v.relayInfo.VirtualUserRatio = v.userRatio
-	v.relayInfo.VirtualAdminRatio = v.adminRatio
-	v.relayInfo.VirtualQuota = v.consumed
-	v.relayInfo.VirtualActualQuota = v.adminConsumed
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +135,7 @@ func refundWithRetry(fn func() error) error {
 	}
 	const maxAttempts = 3
 	var lastErr error
-	for i := 0; i < maxAttempts; i++ {
+	for i := range maxAttempts {
 		if err := fn(); err == nil {
 			return nil
 		} else {

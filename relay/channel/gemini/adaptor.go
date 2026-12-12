@@ -1,26 +1,21 @@
 package gemini
 
 import (
-	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
-	"mime/multipart"
 	"net/http"
-	"path/filepath"
-	"strconv"
 	"strings"
 
-	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/relay/channel"
-	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
-	"github.com/QuantumNous/new-api/setting/reasoning"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
@@ -30,7 +25,21 @@ type Adaptor struct {
 }
 
 func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.GeminiChatRequest) (any, error) {
-	if len(request.Contents) > 0 {
+	if err := relayconvert.ApplyGeminiThinkingConfigChecked(request, info); err != nil {
+		return nil, err
+	}
+	if len(request.Contents) == 0 {
+		request.Contents = []dto.GeminiChatContent{
+			{
+				Role: "user",
+				Parts: []dto.GeminiPart{
+					{
+						Text: " ",
+					},
+				},
+			},
+		}
+	} else {
 		for i, content := range request.Contents {
 			if i == 0 {
 				if request.Contents[0].Role == "" {
@@ -46,16 +55,30 @@ func (a *Adaptor) ConvertGeminiRequest(c *gin.Context, info *relaycommon.RelayIn
 			}
 		}
 	}
+	if request.GenerationConfig.ResponseSchema != nil {
+		request.GenerationConfig.ResponseSchema = relayconvert.CleanGeminiSchema(request.GenerationConfig.ResponseSchema)
+	}
+	if err := sanitizeGeminiRequestImages(c, request); err != nil {
+		return nil, err
+	}
+	AutoPruneGeminiChatRequest(c, info, request)
 	return request, nil
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, req *dto.ClaudeRequest) (any, error) {
-	adaptor := openai.Adaptor{}
-	oaiReq, err := adaptor.ConvertClaudeRequest(c, info, req)
+	result, err := service.ConvertRequest(c, info, types.RelayFormatGemini, req)
 	if err != nil {
 		return nil, err
 	}
-	return a.ConvertOpenAIRequest(c, info, oaiReq.(*dto.GeneralOpenAIRequest))
+	geminiRequest, ok := result.Value.(*dto.GeminiChatRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected Gemini generateContent request, got %T", result.Value)
+	}
+	if err := sanitizeGeminiRequestImages(c, geminiRequest); err != nil {
+		return nil, err
+	}
+	AutoPruneGeminiChatRequest(c, info, geminiRequest)
+	return geminiRequest, nil
 }
 
 func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.AudioRequest) (io.Reader, error) {
@@ -64,378 +87,154 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 }
 
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
-	if info.RelayMode == constant.RelayModeImagesGenerations && model_setting.IsGeminiModelSupportImagine(info.UpstreamModelName) {
-		return a.convertImageGenerationRequest(c, info, request)
-	}
-	if info.RelayMode == constant.RelayModeImagesEdits && model_setting.IsGeminiModelSupportImagine(info.UpstreamModelName) {
-		return a.convertImageEditRequest(c, info, request)
+	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		// convert size to aspect ratio but allow user to specify aspect ratio
+		aspectRatio := "1:1" // default aspect ratio
+		size := strings.TrimSpace(request.Size)
+		if size != "" {
+			if strings.Contains(size, ":") {
+				aspectRatio = size
+			} else {
+				switch size {
+				case "256x256", "512x512", "1024x1024":
+					aspectRatio = "1:1"
+				case "1536x1024":
+					aspectRatio = "3:2"
+				case "1024x1536":
+					aspectRatio = "2:3"
+				case "1024x1792":
+					aspectRatio = "9:16"
+				case "1792x1024":
+					aspectRatio = "16:9"
+				}
+			}
+		}
+
+		// build gemini imagen request
+		geminiRequest := dto.GeminiImageRequest{
+			Instances: []dto.GeminiImageInstance{
+				{
+					Prompt: request.Prompt,
+				},
+			},
+			Parameters: dto.GeminiImageParameters{
+				SampleCount:      int(lo.FromPtrOr(request.N, uint(1))),
+				AspectRatio:      aspectRatio,
+				PersonGeneration: "allow_adult", // default allow adult
+			},
+		}
+
+		// Set imageSize when quality parameter is specified
+		// Map quality parameter to imageSize (only supported by Standard and Ultra models)
+		// quality values: auto, high, medium, low (for gpt-image-1), hd, standard (for dall-e-3)
+		// imageSize values: 1K (default), 2K, 4K
+		// https://ai.google.dev/gemini-api/docs/imagen
+		// https://platform.openai.com/docs/api-reference/images/create
+		if request.Quality != "" {
+			imageSize := "1K" // default
+			q := strings.ToLower(strings.TrimSpace(request.Quality))
+			switch q {
+			case "hd", "high", "4k":
+				imageSize = "4K"
+			case "2k", "medium":
+				imageSize = "2K"
+			case "standard", "low", "auto", "1k":
+				imageSize = "1K"
+			default:
+				// unknown quality value, default to 1K
+				imageSize = "1K"
+			}
+			geminiRequest.Parameters.ImageSize = imageSize
+		}
+
+		return geminiRequest, nil
 	}
 
-	if !strings.HasPrefix(info.UpstreamModelName, "imagen") {
-		return nil, errors.New("not supported model for image generation, only imagen models are supported")
-	}
-
-	// convert size to aspect ratio but allow user to specify aspect ratio
-	aspectRatio := "1:1" // default aspect ratio
+	// For Gemini multimodal generation models (gemini-3-pro-image-preview, gemini-3.1-flash-image-preview, gemini-2.0-flash-exp, etc.)
+	aspectRatio := "1:1"
 	size := strings.TrimSpace(request.Size)
 	if size != "" {
 		if strings.Contains(size, ":") {
 			aspectRatio = size
 		} else {
 			switch size {
-			case "256x256", "512x512", "1024x1024":
+			case "256x256", "512x512", "1024x1024", "2048x2048", "4096x4096":
 				aspectRatio = "1:1"
-			case "1536x1024":
+			case "1536x1024", "2528x1696", "5056x3392":
 				aspectRatio = "3:2"
-			case "1024x1536":
+			case "1024x1536", "1696x2528", "3392x5056":
 				aspectRatio = "2:3"
-			case "1024x1792":
+			case "1024x1792", "2160x3840", "3072x5504":
 				aspectRatio = "9:16"
-			case "1792x1024":
+			case "1792x1024", "3840x2160", "5504x3072":
 				aspectRatio = "16:9"
+			case "1200x896", "2400x1792", "4800x3584":
+				aspectRatio = "4:3"
+			case "896x1200", "1792x2400", "3584x4800":
+				aspectRatio = "3:4"
+			case "1152x928", "2304x1856", "4608x3712":
+				aspectRatio = "5:4"
+			case "928x1152", "1856x2304", "3712x4608":
+				aspectRatio = "4:5"
+			case "1584x672", "3168x1344", "6336x2688", "2560x1080":
+				aspectRatio = "21:9"
 			}
 		}
 	}
 
-	// build gemini imagen request
-	geminiRequest := dto.GeminiImageRequest{
-		Instances: []dto.GeminiImageInstance{
+	imageSize := "1K"
+	q := strings.ToLower(strings.TrimSpace(request.Quality))
+	sizeLower := strings.ToLower(size)
+	modelLower := strings.ToLower(info.UpstreamModelName)
+	if q == "4k" || q == "hd" || q == "high" || strings.Contains(sizeLower, "4k") || strings.Contains(size, "3840") || strings.Contains(size, "2160") || strings.Contains(size, "4096") || strings.Contains(size, "5504") || strings.Contains(modelLower, "4k") {
+		imageSize = "4K"
+	} else if q == "2k" || q == "medium" || strings.Contains(sizeLower, "2k") || strings.Contains(size, "2048") || strings.Contains(size, "2560") || strings.Contains(modelLower, "2k") {
+		imageSize = "2K"
+	} else if q == "512" || strings.Contains(size, "512") {
+		imageSize = "512"
+	}
+
+	imgConfigObj := map[string]string{
+		"aspectRatio": aspectRatio,
+		"imageSize":   imageSize,
+	}
+	imgConfigBytes, _ := json.Marshal(imgConfigObj)
+
+	prompt := request.Prompt
+	var specs []string
+	if request.Size != "" && request.Size != "auto" {
+		specs = append(specs, fmt.Sprintf("resolution %s", request.Size))
+		if imageSize == "4K" {
+			specs = append(specs, "4K UHD ultra-high definition")
+		}
+		if aspectRatio != "" {
+			specs = append(specs, fmt.Sprintf("%s aspect ratio", aspectRatio))
+		}
+	}
+	if imageSize == "4K" {
+		specs = append(specs, "masterpiece, ultra-detailed, high fidelity")
+	}
+	if len(specs) > 0 {
+		prompt = fmt.Sprintf("%s [Specification: %s]", prompt, strings.Join(specs, ", "))
+	}
+
+	geminiRequest := dto.GeminiChatRequest{
+		Contents: []dto.GeminiChatContent{
 			{
-				Prompt: request.Prompt,
-			},
-		},
-		Parameters: dto.GeminiImageParameters{
-			SampleCount:      int(lo.FromPtrOr(request.N, uint(1))),
-			AspectRatio:      aspectRatio,
-			PersonGeneration: "allow_adult", // default allow adult
-		},
-	}
-
-	if imageSize := geminiImageOutputSize(request, info.UpstreamModelName); imageSize != "" {
-		geminiRequest.Parameters.ImageSize = imageSize
-	}
-
-	return geminiRequest, nil
-}
-
-func (a *Adaptor) convertImageGenerationRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
-	openAIRequest := dto.GeneralOpenAIRequest{
-		Model: info.OriginModelName,
-		Messages: []dto.Message{
-			{
-				Role:    "user",
-				Content: request.Prompt,
-			},
-		},
-	}
-
-	geminiRequest, err := CovertOpenAI2Gemini(c, openAIRequest, info)
-	if err != nil {
-		return nil, err
-	}
-
-	if imageConfig := buildGeminiEditImageConfig(request); len(imageConfig) > 0 {
-		imageConfigBytes, err := common.Marshal(imageConfig)
-		if err != nil {
-			return nil, err
-		}
-		geminiRequest.GenerationConfig.ImageConfig = imageConfigBytes
-	}
-	if request.N != nil && *request.N > 0 {
-		candidateCount := int(*request.N)
-		geminiRequest.GenerationConfig.CandidateCount = &candidateCount
-	}
-	return geminiRequest, nil
-}
-
-func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
-	if info.RelayMode == constant.RelayModeGemini {
-		if strings.Contains(info.RequestURLPath, ":embedContent") ||
-			strings.Contains(info.RequestURLPath, ":batchEmbedContents") {
-			return NativeGeminiEmbeddingHandler(c, resp, info)
-		}
-		if info.IsStream {
-			return GeminiTextGenerationStreamHandler(c, info, resp)
-		}
-		return GeminiTextGenerationHandler(c, info, resp)
-	}
-
-	if info.RelayMode == constant.RelayModeImagesEdits && model_setting.IsGeminiModelSupportImagine(info.UpstreamModelName) {
-		return GeminiImageEditHandler(c, info, resp)
-	}
-	if info.RelayMode == constant.RelayModeImagesGenerations && model_setting.IsGeminiModelSupportImagine(info.UpstreamModelName) {
-		return GeminiImageEditHandler(c, info, resp)
-	}
-
-	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
-		return GeminiImageHandler(c, info, resp)
-	}
-
-	if strings.HasPrefix(info.UpstreamModelName, "text-embedding") ||
-		strings.HasPrefix(info.UpstreamModelName, "embedding") ||
-		strings.HasPrefix(info.UpstreamModelName, "gemini-embedding") {
-		return GeminiEmbeddingHandler(c, info, resp)
-	}
-
-	if info.IsStream {
-		return GeminiChatStreamHandler(c, info, resp)
-	}
-	return GeminiChatHandler(c, info, resp)
-}
-
-func (a *Adaptor) convertImageEditRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
-	if !strings.Contains(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
-		return nil, errors.New("Gemini image edit requires multipart/form-data image input")
-	}
-
-	imageFiles, err := getImageEditFiles(c)
-	if err != nil {
-		return nil, err
-	}
-
-	content := []any{
-		map[string]any{
-			"type": "text",
-			"text": request.Prompt,
-		},
-	}
-	for _, fileHeader := range imageFiles {
-		dataURL, err := multipartImageToDataURL(fileHeader)
-		if err != nil {
-			return nil, err
-		}
-		content = append(content, map[string]any{
-			"type": "image_url",
-			"image_url": map[string]any{
-				"url": dataURL,
-			},
-		})
-	}
-
-	if maskFiles := c.Request.MultipartForm.File["mask"]; len(maskFiles) > 0 {
-		dataURL, err := multipartImageToDataURL(maskFiles[0])
-		if err != nil {
-			return nil, err
-		}
-		content = append(content,
-			map[string]any{
-				"type": "text",
-				"text": "Use the following mask image as the edit mask.",
-			},
-			map[string]any{
-				"type": "image_url",
-				"image_url": map[string]any{
-					"url": dataURL,
+				Role: "user",
+				Parts: []dto.GeminiPart{
+					{
+						Text: prompt,
+					},
 				},
 			},
-		)
-	}
-
-	openAIRequest := dto.GeneralOpenAIRequest{
-		Model: info.OriginModelName,
-		Messages: []dto.Message{
-			{
-				Role:    "user",
-				Content: content,
-			},
+		},
+		GenerationConfig: dto.GeminiChatGenerationConfig{
+			ResponseModalities: []string{"TEXT", "IMAGE"},
+			ImageConfig:        imgConfigBytes,
 		},
 	}
-
-	if imageConfig := buildGeminiEditImageConfig(request); len(imageConfig) > 0 {
-		imageConfigBytes, err := common.Marshal(imageConfig)
-		if err != nil {
-			return nil, err
-		}
-		geminiRequest, err := CovertOpenAI2Gemini(c, openAIRequest, info)
-		if err != nil {
-			return nil, err
-		}
-		geminiRequest.GenerationConfig.ImageConfig = imageConfigBytes
-		if request.N != nil && *request.N > 0 {
-			candidateCount := int(*request.N)
-			geminiRequest.GenerationConfig.CandidateCount = &candidateCount
-		}
-		return geminiRequest, nil
-	}
-
-	geminiRequest, err := CovertOpenAI2Gemini(c, openAIRequest, info)
-	if err != nil {
-		return nil, err
-	}
-	if request.N != nil && *request.N > 0 {
-		candidateCount := int(*request.N)
-		geminiRequest.GenerationConfig.CandidateCount = &candidateCount
-	}
 	return geminiRequest, nil
-}
-
-func getImageEditFiles(c *gin.Context) ([]*multipart.FileHeader, error) {
-	if c.Request.MultipartForm == nil {
-		if _, err := c.MultipartForm(); err != nil {
-			return nil, fmt.Errorf("failed to parse image edit form request: %w", err)
-		}
-	}
-	mf := c.Request.MultipartForm
-	if mf == nil || mf.File == nil {
-		return nil, errors.New("image is required")
-	}
-
-	var imageFiles []*multipart.FileHeader
-	for _, fieldName := range []string{"image", "image[]"} {
-		if files := mf.File[fieldName]; len(files) > 0 {
-			imageFiles = append(imageFiles, files...)
-		}
-	}
-	for fieldName, files := range mf.File {
-		if fieldName == "image" || fieldName == "image[]" {
-			continue
-		}
-		if strings.HasPrefix(fieldName, "image[") && len(files) > 0 {
-			imageFiles = append(imageFiles, files...)
-		}
-	}
-	if len(imageFiles) == 0 {
-		return nil, errors.New("image is required")
-	}
-	return imageFiles, nil
-}
-
-func multipartImageToDataURL(fileHeader *multipart.FileHeader) (string, error) {
-	file, err := fileHeader.Open()
-	if err != nil {
-		return "", fmt.Errorf("failed to open image file %s: %w", fileHeader.Filename, err)
-	}
-	defer file.Close()
-
-	fileBytes, err := io.ReadAll(file)
-	if err != nil {
-		return "", fmt.Errorf("failed to read image file %s: %w", fileHeader.Filename, err)
-	}
-	mimeType := strings.TrimSpace(fileHeader.Header.Get("Content-Type"))
-	if mimeType == "" || mimeType == "application/octet-stream" {
-		mimeType = detectGeminiImageMimeType(fileHeader.Filename, fileBytes)
-	}
-	geminiMimeType := normalizeGeminiMimeType(mimeType)
-	if _, ok := geminiSupportedMimeTypes[geminiMimeType]; !ok {
-		return "", fmt.Errorf("mime type is not supported by Gemini: '%s', file: '%s'", mimeType, fileHeader.Filename)
-	}
-
-	return fmt.Sprintf("data:%s;base64,%s", geminiMimeType, base64.StdEncoding.EncodeToString(fileBytes)), nil
-}
-
-func detectGeminiImageMimeType(filename string, data []byte) string {
-	ext := strings.ToLower(filepath.Ext(filename))
-	switch ext {
-	case ".jpg", ".jpeg":
-		return "image/jpeg"
-	case ".png":
-		return "image/png"
-	case ".webp":
-		return "image/webp"
-	case ".heic":
-		return "image/heic"
-	case ".heif":
-		return "image/heif"
-	}
-	mimeType := http.DetectContentType(data)
-	if strings.HasPrefix(mimeType, "image/") {
-		return mimeType
-	}
-	return "image/png"
-}
-
-func buildGeminiEditImageConfig(request dto.ImageRequest) map[string]any {
-	imageConfig := make(map[string]any)
-	if aspectRatio := geminiImageAspectRatio(request.Size); aspectRatio != "" {
-		imageConfig["aspectRatio"] = aspectRatio
-	}
-
-	if imageSize := geminiImageOutputSize(request, ""); imageSize != "" {
-		imageConfig["imageSize"] = imageSize
-	}
-	return imageConfig
-}
-
-func geminiImageOutputSize(request dto.ImageRequest, modelName string) string {
-	switch normalizedGeminiImageSizeValue(request.Size) {
-	case "4k", "4096x4096", "2160x3840", "3840x2160":
-		return "4K"
-	case "2k", "2048x2048":
-		return "2K"
-	case "1k", "1024x1024", "1024x1792", "1792x1024", "1024x1536", "1536x1024":
-		return "1K"
-	}
-
-	switch normalizedGeminiImageSizeValue(request.Quality) {
-	case "high", "hd", "4k":
-		return "4K"
-	case "2k":
-		return "2K"
-	case "low", "medium", "standard", "auto", "1k":
-		return "1K"
-	}
-	if strings.Contains(normalizedGeminiImageSizeValue(modelName), "4k") {
-		return "4K"
-	}
-	return ""
-}
-
-func geminiImageAspectRatio(size string) string {
-	normalizedSize := normalizedGeminiImageSizeValue(size)
-	switch normalizedSize {
-	case "1024x1792":
-		return "9:16"
-	case "1792x1024":
-		return "16:9"
-	case "1536x1024":
-		return "3:2"
-	case "1024x1536":
-		return "2:3"
-	case "256x256", "512x512", "1024x1024", "2048x2048", "4096x4096", "1k", "2k", "4k":
-		return "1:1"
-	case "2160x3840":
-		return "9:16"
-	case "3840x2160":
-		return "16:9"
-	default:
-		if strings.Contains(normalizedSize, ":") {
-			return normalizedSize
-		}
-		if aspectRatio, ok := reduceGeminiPixelSizeToAspectRatio(normalizedSize); ok {
-			return aspectRatio
-		}
-	}
-	return ""
-}
-
-func reduceGeminiPixelSizeToAspectRatio(size string) (string, bool) {
-	parts := strings.Split(size, "x")
-	if len(parts) != 2 {
-		return "", false
-	}
-	width, widthErr := strconv.Atoi(strings.TrimSpace(parts[0]))
-	height, heightErr := strconv.Atoi(strings.TrimSpace(parts[1]))
-	if widthErr != nil || heightErr != nil || width <= 0 || height <= 0 {
-		return "", false
-	}
-	divisor := gcdGeminiDimensions(width, height)
-	return fmt.Sprintf("%d:%d", width/divisor, height/divisor), true
-}
-
-func gcdGeminiDimensions(a int, b int) int {
-	a = int(math.Abs(float64(a)))
-	b = int(math.Abs(float64(b)))
-	for b != 0 {
-		a, b = b, a%b
-	}
-	if a == 0 {
-		return 1
-	}
-	return a
-}
-
-func normalizedGeminiImageSizeValue(value string) string {
-	return strings.ToLower(strings.TrimSpace(value))
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
@@ -444,25 +243,14 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 
-	if model_setting.GetGeminiSettings().ThinkingAdapterEnabled &&
-		!model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName) {
-		// 新增逻辑：处理 -thinking-<budget> 格式
-		if strings.Contains(info.UpstreamModelName, "-thinking-") {
-			parts := strings.Split(info.UpstreamModelName, "-thinking-")
-			info.UpstreamModelName = parts[0]
-		} else if strings.HasSuffix(info.UpstreamModelName, "-thinking") { // 旧的适配
-			info.UpstreamModelName = strings.TrimSuffix(info.UpstreamModelName, "-thinking")
-		} else if strings.HasSuffix(info.UpstreamModelName, "-nothinking") {
-			info.UpstreamModelName = strings.TrimSuffix(info.UpstreamModelName, "-nothinking")
-		} else if baseModel, level, ok := reasoning.TrimEffortSuffix(info.UpstreamModelName); ok && level != "" {
-			info.UpstreamModelName = baseModel
-		}
-	}
-
 	version := model_setting.GetGeminiVersionSetting(info.UpstreamModelName)
 
 	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
 		return fmt.Sprintf("%s/%s/models/%s:predict", info.ChannelBaseUrl, version, info.UpstreamModelName), nil
+	}
+
+	if info.RelayMode == constant.RelayModeImagesGenerations || info.RelayMode == constant.RelayModeImagesEdits {
+		return fmt.Sprintf("%s/%s/models/%s:generateContent", info.ChannelBaseUrl, version, info.UpstreamModelName), nil
 	}
 
 	if strings.HasPrefix(info.UpstreamModelName, "text-embedding") ||
@@ -488,10 +276,6 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
 	req.Set("x-goog-api-key", info.ApiKey)
-	if (info.RelayMode == constant.RelayModeImagesEdits || info.RelayMode == constant.RelayModeImagesGenerations) &&
-		model_setting.IsGeminiModelSupportImagine(info.UpstreamModelName) {
-		req.Set("Content-Type", "application/json")
-	}
 	return nil
 }
 
@@ -499,13 +283,17 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if request == nil {
 		return nil, errors.New("request is nil")
 	}
-
-	geminiRequest, err := CovertOpenAI2Gemini(c, *request, info)
+	result, err := service.ConvertRequest(c, info, types.RelayFormatGemini, request)
 	if err != nil {
 		return nil, err
 	}
-
-	return geminiRequest, nil
+	if geminiReq, ok := result.Value.(*dto.GeminiChatRequest); ok {
+		if err := sanitizeGeminiRequestImages(c, geminiReq); err != nil {
+			return nil, err
+		}
+		AutoPruneGeminiChatRequest(c, info, geminiReq)
+	}
+	return result.Value, nil
 }
 
 func (a *Adaptor) ConvertRerankRequest(c *gin.Context, relayMode int, request dto.RerankRequest) (any, error) {
@@ -525,9 +313,9 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 	// batch endpoint upstream to avoid payload/endpoint mismatches.
 	info.IsGeminiBatchEmbedding = true
 	// process all inputs
-	geminiRequests := make([]map[string]interface{}, 0, len(inputs))
+	geminiRequests := make([]map[string]any, 0, len(inputs))
 	for _, input := range inputs {
-		geminiRequest := map[string]interface{}{
+		geminiRequest := map[string]any{
 			"model": fmt.Sprintf("models/%s", info.UpstreamModelName),
 			"content": dto.GeminiChatContent{
 				Parts: []dto.GeminiPart{
@@ -551,18 +339,68 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 		geminiRequests = append(geminiRequests, geminiRequest)
 	}
 
-	return map[string]interface{}{
+	return map[string]any{
 		"requests": geminiRequests,
 	}, nil
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
-	// TODO implement me
-	return nil, errors.New("not implemented")
+	result, err := service.ConvertRequest(c, info, types.RelayFormatGemini, &request)
+	if err != nil {
+		return nil, err
+	}
+	geminiRequest, ok := result.Value.(*dto.GeminiChatRequest)
+	if !ok {
+		return nil, fmt.Errorf("expected Gemini generateContent request, got %T", result.Value)
+	}
+	if err := sanitizeGeminiRequestImages(c, geminiRequest); err != nil {
+		return nil, err
+	}
+	AutoPruneGeminiChatRequest(c, info, geminiRequest)
+	return geminiRequest, nil
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
 	return channel.DoApiRequest(a, c, info, requestBody)
+}
+
+func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+	if info.RelayMode == constant.RelayModeResponses {
+		if info.IsStream {
+			return GeminiResponsesStreamHandler(c, info, resp)
+		}
+		return GeminiResponsesHandler(c, info, resp)
+	}
+
+	if info.RelayMode == constant.RelayModeGemini {
+		if strings.Contains(info.RequestURLPath, ":embedContent") ||
+			strings.Contains(info.RequestURLPath, ":batchEmbedContents") {
+			return NativeGeminiEmbeddingHandler(c, resp, info)
+		}
+		if info.IsStream {
+			return GeminiTextGenerationStreamHandler(c, info, resp)
+		} else {
+			return GeminiTextGenerationHandler(c, info, resp)
+		}
+	}
+
+	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		return GeminiImageHandler(c, info, resp)
+	}
+
+	// check if the model is an embedding model
+	if strings.HasPrefix(info.UpstreamModelName, "text-embedding") ||
+		strings.HasPrefix(info.UpstreamModelName, "embedding") ||
+		strings.HasPrefix(info.UpstreamModelName, "gemini-embedding") {
+		return GeminiEmbeddingHandler(c, info, resp)
+	}
+
+	if info.IsStream {
+		return GeminiChatStreamHandler(c, info, resp)
+	} else {
+		return GeminiChatHandler(c, info, resp)
+	}
+
 }
 
 func (a *Adaptor) GetModelList() []string {

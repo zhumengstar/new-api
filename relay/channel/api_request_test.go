@@ -1,171 +1,28 @@
 package channel
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	common2 "github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
-func TestSetupApiRequestHeader_ForwardsNewAPIRequestID(t *testing.T) {
-	t.Parallel()
-
-	gin.SetMode(gin.TestMode)
+func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	ctx.Set(common2.RequestIdKey, "req-correlation-test")
-	headers := http.Header{}
+	c, _ := gin.CreateTestContext(recorder)
+	requestContext, cancel := context.WithCancel(context.Background())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(requestContext)
 
-	SetupApiRequestHeader(&relaycommon.RelayInfo{}, ctx, &headers)
-
-	require.Equal(t, "req-correlation-test", headers.Get(common2.RequestIdKey))
-}
-
-func TestProcessHeaderOverride_AddsNewAPISessionIDFromUsername(t *testing.T) {
-	t.Parallel()
-
-	gin.SetMode(gin.TestMode)
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-
-	info := &relaycommon.RelayInfo{
-		IsChannelTest: false,
-		UserId:        42,
-		Username:      "alice",
-		ChannelMeta: &relaycommon.ChannelMeta{
-			HeadersOverride: map[string]any{},
-		},
-	}
-
-	headers, err := processHeaderOverride(info, ctx)
+	upstream, err := newTaskAPIRequest(c, "https://provider.example/tasks", nil)
 	require.NoError(t, err)
-	require.Equal(t, "alice", headers["x-session-id"])
-}
+	cancel()
 
-func TestProcessHeaderOverride_FallsBackToUserIDWhenUsernameMissing(t *testing.T) {
-	t.Parallel()
-
-	gin.SetMode(gin.TestMode)
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-
-	info := &relaycommon.RelayInfo{
-		IsChannelTest: false,
-		UserId:        42,
-		ChannelMeta: &relaycommon.ChannelMeta{
-			HeadersOverride: map[string]any{},
-		},
-	}
-
-	headers, err := processHeaderOverride(info, ctx)
-	require.NoError(t, err)
-	require.Equal(t, "newapi-user-42", headers["x-session-id"])
-}
-
-func TestProcessHeaderOverride_DoesNotOverrideExistingSessionHeader(t *testing.T) {
-	t.Parallel()
-
-	gin.SetMode(gin.TestMode)
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-
-	info := &relaycommon.RelayInfo{
-		IsChannelTest: false,
-		UserId:        42,
-		Username:      "alice",
-		ChannelMeta: &relaycommon.ChannelMeta{
-			HeadersOverride: map[string]any{
-				"X-Session-ID": "client-session",
-			},
-		},
-	}
-
-	headers, err := processHeaderOverride(info, ctx)
-	require.NoError(t, err)
-	require.Equal(t, "client-session", headers["x-session-id"])
-}
-
-func TestProcessHeaderOverride_ForwardsClientSessionHeaderFromRequest(t *testing.T) {
-	t.Parallel()
-
-	gin.SetMode(gin.TestMode)
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	ctx.Request.Header.Set("Session-Id", "codex-session")
-
-	info := &relaycommon.RelayInfo{
-		IsChannelTest: false,
-		UserId:        42,
-		Username:      "alice",
-		ChannelMeta: &relaycommon.ChannelMeta{
-			HeadersOverride: map[string]any{},
-		},
-	}
-
-	headers, err := processHeaderOverride(info, ctx)
-	require.NoError(t, err)
-	require.Equal(t, "codex-session", headers["x-session-id"])
-	require.Equal(t, "codex-session", headers["session-id"])
-}
-
-func TestProcessHeaderOverride_ForwardsCodexTurnMetadataSessionID(t *testing.T) {
-	t.Parallel()
-
-	gin.SetMode(gin.TestMode)
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	ctx.Request.Header.Set("X-Codex-Turn-Metadata", `{"session_id":"metadata-session","thread_id":"thread-1","turn_id":"turn-1"}`)
-
-	info := &relaycommon.RelayInfo{
-		IsChannelTest: false,
-		UserId:        42,
-		Username:      "alice",
-		ChannelMeta: &relaycommon.ChannelMeta{
-			HeadersOverride: map[string]any{},
-		},
-	}
-
-	headers, err := processHeaderOverride(info, ctx)
-	require.NoError(t, err)
-	require.Equal(t, "metadata-session", headers["x-session-id"])
-	require.Equal(t, `{"session_id":"metadata-session","thread_id":"thread-1","turn_id":"turn-1"}`, headers["x-codex-turn-metadata"])
-}
-
-func TestProcessHeaderOverride_ClientSessionIDWinsOverCodexMetadata(t *testing.T) {
-	t.Parallel()
-
-	gin.SetMode(gin.TestMode)
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	ctx.Request.Header.Set("Session-Id", "explicit-session")
-	ctx.Request.Header.Set("X-Codex-Turn-Metadata", `{"session_id":"metadata-session"}`)
-
-	info := &relaycommon.RelayInfo{
-		IsChannelTest: false,
-		UserId:        42,
-		Username:      "alice",
-		ChannelMeta: &relaycommon.ChannelMeta{
-			HeadersOverride: map[string]any{},
-		},
-	}
-
-	headers, err := processHeaderOverride(info, ctx)
-	require.NoError(t, err)
-	require.Equal(t, "explicit-session", headers["x-session-id"])
-	require.Equal(t, "explicit-session", headers["session_id"])
-	require.Equal(t, "explicit-session", headers["session-id"])
-	require.Equal(t, `{"session_id":"metadata-session"}`, headers["x-codex-turn-metadata"])
+	require.ErrorIs(t, upstream.Context().Err(), context.Canceled)
 }
 
 func TestProcessHeaderOverride_ChannelTestSkipsPassthroughRules(t *testing.T) {
@@ -349,3 +206,26 @@ func TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders(t *testing.
 	require.Equal(t, "sess-123", upstreamReq.Header.Get("Session_id"))
 	require.Empty(t, upstreamReq.Header.Get("X-Codex-Beta-Features"))
 }
+
+func TestDoRequestClientCanceled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:59999", nil)
+	require.NoError(t, err)
+
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+	resp, apiErr := DoRequest(c, req, info)
+	require.Nil(t, resp)
+	require.NotNil(t, apiErr)
+
+	newApiErr, ok := apiErr.(*types.NewAPIError)
+	require.True(t, ok)
+	require.Equal(t, 499, newApiErr.StatusCode)
+	require.True(t, types.IsSkipRetryError(newApiErr))
+}
+

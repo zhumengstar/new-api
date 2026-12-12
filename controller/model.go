@@ -8,8 +8,8 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/channel/ai360"
 	"github.com/QuantumNous/new-api/relay/channel/lingyiwanwu"
@@ -17,9 +17,11 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/moonshot"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
@@ -32,7 +34,7 @@ var channelId2Models map[int][]string
 
 func init() {
 	// https://platform.openai.com/docs/models/model-endpoint-compatibility
-	for i := 0; i < constant.APITypeDummy; i++ {
+	for i := range constant.APITypeDummy {
 		if i == constant.APITypeAIProxyLibrary {
 			continue
 		}
@@ -96,6 +98,9 @@ func init() {
 	for i := 1; i <= constant.ChannelTypeDummy; i++ {
 		apiType, success := common.ChannelType2APIType(i)
 		if !success || apiType == constant.APITypeAIProxyLibrary {
+			if plugin, ok := jsplugin.DefaultRegistry.GetByChannelType(i); ok {
+				channelId2Models[i] = append([]string(nil), plugin.Meta.Models...)
+			}
 			continue
 		}
 		meta := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
@@ -104,6 +109,11 @@ func init() {
 		adaptor := relay.GetAdaptor(apiType)
 		adaptor.Init(meta)
 		channelId2Models[i] = adaptor.GetModelList()
+		if len(channelId2Models[i]) == 0 {
+			if plugin, ok := jsplugin.DefaultRegistry.GetByChannelType(i); ok {
+				channelId2Models[i] = append([]string(nil), plugin.Meta.Models...)
+			}
+		}
 	}
 	openAIModels = lo.UniqBy(openAIModels, func(m dto.OpenAIModels) string {
 		return m.Id
@@ -187,29 +197,16 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 	}
 
 	if tokenGroup == "auto" {
-		if c.GetInt("role") >= common.RoleRootUser {
-			return modelListGroups{
-				userGroup:   userGroup,
-				tokenGroup:  tokenGroup,
-				ownerGroups: roleUsableGroupNames(c.GetInt("role"), userGroup),
-			}, nil
-		}
 		return modelListGroups{
 			userGroup:   userGroup,
 			tokenGroup:  tokenGroup,
-			ownerGroups: service.GetUserAutoGroup(userGroup),
+			ownerGroups: service.GetRequestAutoGroups(c, userGroup),
 		}, nil
 	}
 
 	group := userGroup
 	if tokenGroup != "" {
 		group = tokenGroup
-	} else if c.GetInt("role") >= common.RoleRootUser {
-		return modelListGroups{
-			userGroup:   userGroup,
-			tokenGroup:  tokenGroup,
-			ownerGroups: roleUsableGroupNames(c.GetInt("role"), userGroup),
-		}, nil
 	}
 	return modelListGroups{
 		userGroup:   userGroup,
@@ -218,46 +215,16 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 	}, nil
 }
 
-func roleUsableGroupNames(role int, userGroup string) []string {
-	usableGroups := service.GetRoleUsableGroups(role, userGroup)
-	groups := make([]string, 0, len(usableGroups))
-	for group := range usableGroups {
-		if group != "auto" {
-			groups = append(groups, group)
-		}
-	}
-	return groups
-}
-
-func hasUserModelPriceForGroups(userSetting dto.UserSetting, groups []string, modelName string) bool {
-	if price, ok := userSetting.UserModelPrices[modelName]; ok && price >= 0 {
-		return true
-	}
-	for _, rule := range userSetting.UserModelPriceRules {
-		if !common.StringsContains(groups, strings.TrimSpace(rule.Group)) || rule.Price < 0 {
-			continue
-		}
-		for _, configuredModel := range rule.Models {
-			if strings.TrimSpace(configuredModel) == modelName {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func ListModels(c *gin.Context, modelType int) {
 	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
-	userSettings := dto.UserSetting{}
-	userId := c.GetInt("id")
-	if userId > 0 {
-		userSettings, _ = model.GetUserSetting(userId, false)
-		if userSettings.AcceptUnsetRatioModel {
-			acceptUnsetRatioModel = true
+	if !acceptUnsetRatioModel {
+		userId := c.GetInt("id")
+		if userId > 0 {
+			userSettings, _ := model.GetUserSetting(userId, false)
+			if userSettings.AcceptUnsetRatioModel {
+				acceptUnsetRatioModel = true
+			}
 		}
-	}
-	if c.GetInt("role") >= common.RoleRootUser {
-		acceptUnsetRatioModel = true
 	}
 
 	userModelNames := make([]string, 0)
@@ -270,41 +237,29 @@ func ListModels(c *gin.Context, modelType int) {
 		return
 	}
 	ownerGroups := groups.ownerGroups
-	hasBillingAccess := func(modelName string) bool {
-		return acceptUnsetRatioModel || helper.HasModelBillingConfig(modelName) ||
-			hasUserModelPriceForGroups(userSettings, ownerGroups, modelName)
-	}
 	modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
+	var tokenModelLimit map[string]bool
 	if modelLimitEnable {
 		s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
-		var tokenModelLimit map[string]bool
 		if ok {
-			tokenModelLimit = s.(map[string]bool)
-		} else {
+			tokenModelLimit, _ = s.(map[string]bool)
+		}
+		if tokenModelLimit == nil {
 			tokenModelLimit = map[string]bool{}
 		}
-		for allowModel, _ := range tokenModelLimit {
-			if !hasBillingAccess(allowModel) {
+	}
+	models := service.GetGroupsEnabledModels(ownerGroups)
+	for _, modelName := range models {
+		if modelLimitEnable {
+			matchingName := ratio_setting.RoutingMatchModelName(modelName)
+			if !tokenModelLimit[modelName] && !tokenModelLimit[matchingName] {
 				continue
 			}
-			userModelNames = append(userModelNames, allowModel)
 		}
-	} else {
-		var models []string
-		for _, ownerGroup := range ownerGroups {
-			groupModels := model.GetGroupEnabledModels(ownerGroup)
-			for _, g := range groupModels {
-				if !common.StringsContains(models, g) {
-					models = append(models, g)
-				}
-			}
+		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
+			continue
 		}
-		for _, modelName := range models {
-			if !hasBillingAccess(modelName) {
-				continue
-			}
-			userModelNames = append(userModelNames, modelName)
-		}
+		userModelNames = append(userModelNames, modelName)
 	}
 
 	ownerByModel := map[string]string{}
@@ -327,22 +282,38 @@ func ListModels(c *gin.Context, modelType int) {
 				Type:        "model",
 			}
 		}
+		firstID := ""
+		lastID := ""
+		if len(useranthropicModels) > 0 {
+			firstID = useranthropicModels[0].ID
+			lastID = useranthropicModels[len(useranthropicModels)-1].ID
+		}
 		c.JSON(200, gin.H{
 			"data":     useranthropicModels,
-			"first_id": useranthropicModels[0].ID,
+			"first_id": firstID,
 			"has_more": false,
-			"last_id":  useranthropicModels[len(useranthropicModels)-1].ID,
+			"last_id":  lastID,
 		})
 	case constant.ChannelTypeGemini:
 		userGeminiModels := make([]dto.GeminiModel, len(userOpenAiModels))
 		for i, model := range userOpenAiModels {
+			cleanId := strings.TrimPrefix(model.Id, "models/")
 			userGeminiModels[i] = dto.GeminiModel{
-				Name:        model.Id,
-				DisplayName: model.Id,
+				Name:                       "models/" + cleanId,
+				BaseModelId:                cleanId,
+				Version:                    "001",
+				DisplayName:                cleanId,
+				Description:                cleanId,
+				InputTokenLimit:            1048576,
+				OutputTokenLimit:           8192,
+				SupportedGenerationMethods: []any{"generateContent", "countTokens"},
 			}
 		}
 		c.JSON(200, gin.H{
 			"models":        userGeminiModels,
+			"data":          userOpenAiModels,
+			"object":        "list",
+			"success":       true,
 			"nextPageToken": nil,
 		})
 	default:
@@ -362,22 +333,50 @@ func ChannelListModels(c *gin.Context) {
 }
 
 func DashboardListModels(c *gin.Context) {
+	modelsByChannel := make(map[int][]string, len(channelId2Models))
+	for channelType, models := range channelId2Models {
+		modelsByChannel[channelType] = append([]string(nil), models...)
+	}
+	for channelType := 1; channelType <= constant.ChannelTypeDummy; channelType++ {
+		if plugin, ok := jsplugin.DefaultRegistry.GetByChannelType(channelType); ok {
+			modelsByChannel[channelType] = append([]string(nil), plugin.Meta.Models...)
+		}
+	}
 	c.JSON(200, gin.H{
 		"success": true,
-		"data":    channelId2Models,
+		"data":    modelsByChannel,
 	})
 }
 
 func EnabledListModels(c *gin.Context) {
+	if c.Query("all") == "true" {
+		c.JSON(200, gin.H{
+			"success": true,
+			"data":    model.GetAllChannelModels(),
+		})
+		return
+	}
 	c.JSON(200, gin.H{
 		"success": true,
 		"data":    model.GetEnabledModels(),
 	})
 }
 
+func AllChannelListModels(c *gin.Context) {
+	c.JSON(200, gin.H{
+		"success": true,
+		"data":    model.GetAllChannelModels(),
+	})
+}
+
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
+	lookupId := strings.TrimPrefix(modelId, "models/")
+	aiModel, ok := openAIModelsMap[modelId]
+	if !ok {
+		aiModel, ok = openAIModelsMap[lookupId]
+	}
+	if ok {
 		switch modelType {
 		case constant.ChannelTypeAnthropic:
 			c.JSON(200, dto.AnthropicModel{
@@ -385,6 +384,18 @@ func RetrieveModel(c *gin.Context, modelType int) {
 				CreatedAt:   time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
 				DisplayName: aiModel.Id,
 				Type:        "model",
+			})
+		case constant.ChannelTypeGemini:
+			cleanId := strings.TrimPrefix(aiModel.Id, "models/")
+			c.JSON(200, dto.GeminiModel{
+				Name:                       "models/" + cleanId,
+				BaseModelId:                cleanId,
+				Version:                    "001",
+				DisplayName:                cleanId,
+				Description:                cleanId,
+				InputTokenLimit:            1048576,
+				OutputTokenLimit:           8192,
+				SupportedGenerationMethods: []any{"generateContent", "countTokens"},
 			})
 		default:
 			c.JSON(200, aiModel)
@@ -400,4 +411,37 @@ func RetrieveModel(c *gin.Context, modelType int) {
 			"error": openAIError,
 		})
 	}
+}
+
+func GetRankedModels(c *gin.Context) {
+	ranked := model.GetRankedModels()
+	if c.GetInt("role") < common.RoleAdminUser {
+		userId := c.GetInt("id")
+		userGroup, _ := model.GetUserGroup(userId, false)
+		userSetting, _ := model.GetUserSetting(userId, false)
+		userUsableGroups := service.GetUserUsableGroupsWithSetting(userSetting, userGroup)
+		groupNames := make([]string, 0, len(userUsableGroups))
+		for g := range userUsableGroups {
+			if g != "" && g != "auto" {
+				groupNames = append(groupNames, g)
+			}
+		}
+		allowedModels := service.GetGroupsEnabledModels(groupNames)
+		allowedSet := make(map[string]struct{}, len(allowedModels))
+		for _, m := range allowedModels {
+			allowedSet[m] = struct{}{}
+		}
+		filtered := make([]string, 0, len(ranked))
+		for _, m := range ranked {
+			if _, ok := allowedSet[m]; ok {
+				filtered = append(filtered, m)
+			}
+		}
+		ranked = filtered
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data":    ranked,
+	})
 }

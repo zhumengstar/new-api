@@ -4,191 +4,182 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/gin-gonic/gin"
-	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
-func setupChannelSelectTestDB(t *testing.T) {
-	t.Helper()
-	oldDB := model.DB
-	oldLogDB := model.LOG_DB
-	oldMainDatabaseType := common.MainDatabaseType()
-	oldLogDatabaseType := common.LogDatabaseType()
-	oldMemoryCacheEnabled := common.MemoryCacheEnabled
-	oldRedisEnabled := common.RedisEnabled
-	t.Cleanup(func() {
-		model.DB = oldDB
-		model.LOG_DB = oldLogDB
-		common.SetDatabaseTypes(oldMainDatabaseType, oldLogDatabaseType)
-		common.MemoryCacheEnabled = oldMemoryCacheEnabled
-		common.RedisEnabled = oldRedisEnabled
+func TestPinnedTaskPluginChannelTypesUsesPinnedGenerationIndex(t *testing.T) {
+	registry := jsplugin.NewRegistry()
+	plugin, err := registry.Register(channelSelectTaskPluginSource("legacy-select", constant.ChannelTypeKling), jsplugin.Options{})
+	require.NoError(t, err)
+
+	c, _ := gin.CreateTestContext(nil)
+	c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{
+		Generation: registry.Generation(),
+		Plugin:     plugin,
 	})
 
-	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{})
-	require.NoError(t, err)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-
-	model.DB = db
-	model.LOG_DB = db
-	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	model.InitColumnNamesForTest()
-	common.MemoryCacheEnabled = false
-	common.RedisEnabled = false
-	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	types, keys := pinnedTaskPluginIdentities(c, "legacy-select")
+	assert.Equal(t, []int{constant.ChannelTypeKling}, types)
+	assert.Equal(t, []string{"legacy-select"}, keys)
+	types, keys = pinnedTaskPluginIdentities(c, "another-plugin")
+	assert.Empty(t, types)
+	assert.Empty(t, keys)
+	types, keys = pinnedTaskPluginIdentities(nil, "legacy-select")
+	assert.Empty(t, types)
+	assert.Empty(t, keys)
 }
 
-func seedSelectableChannelWithStatus(t *testing.T, id int, priority int64, weight uint, status int) {
-	t.Helper()
-	autoBan := 1
-	channel := &model.Channel{
-		Id:       id,
-		Name:     fmt.Sprintf("channel-%d", id),
-		Key:      fmt.Sprintf("sk-%d", id),
-		Status:   status,
-		Models:   "gpt-test",
-		Group:    "default",
-		Priority: &priority,
-		Weight:   &weight,
-		AutoBan:  &autoBan,
+func TestPinnedTaskPluginChannelTypesLeavesGenericChannelsKeyed(t *testing.T) {
+	registry := jsplugin.NewRegistry()
+	plugin, err := registry.Register(channelSelectTaskPluginSource("generic-select", constant.ChannelTypeTaskPlugin), jsplugin.Options{})
+	require.NoError(t, err)
+
+	c, _ := gin.CreateTestContext(nil)
+	c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{
+		Generation: registry.Generation(),
+		Plugin:     plugin,
+	})
+
+	types, keys := pinnedTaskPluginIdentities(c, "generic-select")
+	assert.Empty(t, types)
+	assert.Equal(t, []string{"generic-select"}, keys)
+}
+
+func TestPinnedTaskPluginChannelTypesIncludesSharedEndpointProviders(t *testing.T) {
+	registry := jsplugin.NewRegistry()
+	_, err := registry.Register(channelSelectEndpointPluginSource("gemini-select", constant.ChannelTypeGemini), jsplugin.Options{})
+	require.NoError(t, err)
+	_, err = registry.Register(channelSelectEndpointPluginSource("vertex-select", constant.ChannelTypeVertexAi), jsplugin.Options{})
+	require.NoError(t, err)
+	candidates := registry.Generation().LookupEndpointCandidates("POST", "/v1/responses", "task-model")
+	require.Len(t, candidates, 2)
+
+	c, _ := gin.CreateTestContext(nil)
+	c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{
+		Generation: registry.Generation(),
+		Plugin:     candidates[0].Plugin,
+	})
+	c.Set(jsplugin.ContextKeyPinnedEndpoint, jsplugin.PinnedEndpoint{
+		Generation: registry.Generation(),
+		Plugin:     candidates[0].Plugin,
+		Protocol:   candidates[0].Protocol,
+		Operation:  candidates[0].Operation,
+		Model:      "task-model",
+		Candidates: candidates,
+	})
+
+	AppendTaskPluginIdentityFilter(c, candidates[0].Plugin.Meta.Key)
+	filters := GetChannelConstraints(c).Filters
+	require.Len(t, filters, 1)
+	assert.Equal(t, []int{constant.ChannelTypeGemini, constant.ChannelTypeVertexAi}, filters[0].TaskPluginChannelTypes)
+	assert.Equal(t, []string{"gemini-select", "vertex-select"}, filters[0].TaskPluginKeys)
+}
+
+func channelSelectTaskPluginSource(key string, channelType int) string {
+	return fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1,
+  key: %q,
+  name: %q,
+  version: "1.0.0",
+  author: {name: "Test"},
+  %s
+  models: ["task-model"],
+  fetchMode: "per_task",
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {taskId: "task"}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+`, key, key, channelSelectChannelTypesField(channelType))
+}
+
+func channelSelectEndpointPluginSource(key string, channelType int) string {
+	return fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1,
+  key: %q,
+  name: %q,
+  version: "1.0.0",
+  author: {name: "Test"},
+  %s
+  models: ["task-model"],
+  fetchMode: "per_task",
+  protocols: [{name: "openai_responses", supports: ["stream", "sync", "background"]}],
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {taskId: "task"}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+export const protocols = {openai_responses: {
+  decodeRequest: function(ctx) { return {kind: "submit", model: "task-model", requestBody: ctx.body.value}; },
+  renderEvents: function() { return {events: [], state: null, done: false}; },
+  renderFinal: function() { return {output: []}; },
+}};
+`, key, key, channelSelectChannelTypesField(channelType))
+}
+
+func channelSelectChannelTypesField(channelType int) string {
+	if channelType <= 0 || channelType == constant.ChannelTypeTaskPlugin {
+		return ""
 	}
-	require.NoError(t, model.DB.Create(channel).Error)
-	require.NoError(t, model.DB.Create(&model.Ability{
-		Group:     "default",
-		Model:     "gpt-test",
-		ChannelId: id,
-		Enabled:   true,
-		Priority:  &priority,
-		Weight:    weight,
-	}).Error)
+	return fmt.Sprintf("channelTypes: [%d],", channelType)
 }
 
-func seedSelectableChannel(t *testing.T, id int, priority int64, weight uint) {
-	t.Helper()
-	seedSelectableChannelWithStatus(t, id, priority, weight, common.ChannelStatusEnabled)
+func TestPinnedTaskPluginChannelTypesIncludesCompatibleTypes(t *testing.T) {
+	registry := jsplugin.NewRegistry()
+	plugin, err := registry.Register(channelSelectCompatiblePluginSource("sora-select", constant.ChannelTypeSora, constant.ChannelTypeOpenAI), jsplugin.Options{})
+	require.NoError(t, err)
+
+	c, _ := gin.CreateTestContext(nil)
+	c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{
+		Generation: registry.Generation(),
+		Plugin:     plugin,
+	})
+
+	types, keys := pinnedTaskPluginIdentities(c, "sora-select")
+	assert.Equal(t, []int{constant.ChannelTypeSora, constant.ChannelTypeOpenAI}, types)
+	assert.Equal(t, []string{"sora-select"}, keys)
 }
 
-func TestCacheGetRandomSatisfiedChannelExcludesFailedChannelsBeforeFallingBackPriority(t *testing.T) {
-	setupChannelSelectTestDB(t)
-	seedSelectableChannel(t, 1, 100, 100)
-	seedSelectableChannel(t, 2, 100, 100)
-	seedSelectableChannel(t, 3, 50, 100)
+func channelSelectCompatiblePluginSource(key string, channelType, compatibleType int) string {
+	return fmt.Sprintf(`
+export const meta = {
+  apiVersion: 1,
+  key: %q,
+  name: %q,
+  version: "1.0.0",
+  author: {name: "Test"},
+  channelTypes: [%d, %d],
+  models: ["task-model"],
+  fetchMode: "per_task",
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {taskId: "task"}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {status: "SUCCESS"}; }
+`, key, key, channelType, compatibleType)
+}
 
-	param := &RetryParam{
-		Ctx:               &gin.Context{},
-		TokenGroup:        "default",
-		ModelName:         "gpt-test",
-		Retry:             common.GetPointer(1),
-		TriedChannelIds:   map[int]bool{1: true},
-		ExhaustedPriority: map[int]bool{},
+func TestSharedType61IdentityFilterContainsAllCandidateKeys(t *testing.T) {
+	registry := jsplugin.NewRegistry()
+	for _, key := range []string{"alpha", "beta"} {
+		_, err := registry.Register(channelSelectEndpointPluginSource(key, 0), jsplugin.Options{})
+		require.NoError(t, err)
 	}
-
-	channel, group, err := CacheGetRandomSatisfiedChannel(param)
-	require.NoError(t, err)
-	require.Equal(t, "default", group)
-	require.NotNil(t, channel)
-	require.Equal(t, 2, channel.Id, "retry should try remaining channel at the same highest priority before lower priority")
-	require.Equal(t, 0, param.GetRetry(), "same-priority retry should keep the retry index at the highest priority tier")
-}
-
-func TestCacheGetRandomSatisfiedChannelFallsBackToNextPriorityWhenPriorityExhausted(t *testing.T) {
-	setupChannelSelectTestDB(t)
-	seedSelectableChannel(t, 1, 100, 100)
-	seedSelectableChannel(t, 2, 100, 100)
-	seedSelectableChannel(t, 3, 50, 100)
-
-	param := &RetryParam{
-		Ctx:               &gin.Context{},
-		TokenGroup:        "default",
-		ModelName:         "gpt-test",
-		Retry:             common.GetPointer(0),
-		TriedChannelIds:   map[int]bool{1: true, 2: true},
-		ExhaustedPriority: map[int]bool{},
-	}
-
-	channel, group, err := CacheGetRandomSatisfiedChannel(param)
-	require.NoError(t, err)
-	require.Equal(t, "default", group)
-	require.NotNil(t, channel)
-	require.Equal(t, 3, channel.Id, "after all highest-priority channels failed, retry should descend to the next priority")
-	require.Equal(t, 1, param.GetRetry())
-}
-
-func TestCacheGetRandomSatisfiedChannelFallsBackToHighestPriorityAfterAutoReenable(t *testing.T) {
-	setupChannelSelectTestDB(t)
-	oldMemoryCacheEnabled := common.MemoryCacheEnabled
-	common.MemoryCacheEnabled = true
-	t.Cleanup(func() { common.MemoryCacheEnabled = oldMemoryCacheEnabled })
-
-	seedSelectableChannel(t, 1, 100, 100)
-	seedSelectableChannel(t, 2, 50, 100)
-	model.InitChannelCache()
-
-	model.CacheUpdateChannelStatus(1, common.ChannelStatusAutoDisabled)
-	fallback, err := model.GetRandomSatisfiedChannel("default", "gpt-test", 0)
-	require.NoError(t, err)
-	require.NotNil(t, fallback)
-	require.Equal(t, 2, fallback.Id)
-
-	model.CacheUpdateChannelStatus(1, common.ChannelStatusEnabled)
-	recovered, err := model.GetRandomSatisfiedChannel("default", "gpt-test", 0)
-	require.NoError(t, err)
-	require.NotNil(t, recovered)
-	require.Equal(t, 1, recovered.Id, "after automatic health check reenables a higher-priority channel, retry=0 should immediately route back to it")
-}
-
-func TestCacheUpdateChannelStatusReinsertsChannelDisabledAtCacheInit(t *testing.T) {
-	setupChannelSelectTestDB(t)
-	oldMemoryCacheEnabled := common.MemoryCacheEnabled
-	common.MemoryCacheEnabled = true
-	t.Cleanup(func() { common.MemoryCacheEnabled = oldMemoryCacheEnabled })
-
-	seedSelectableChannelWithStatus(t, 1, 100, 100, common.ChannelStatusAutoDisabled)
-	model.InitChannelCache()
-
-	missing, err := model.GetRandomSatisfiedChannel("default", "gpt-test", 0)
-	require.NoError(t, err)
-	require.Nil(t, missing)
-
-	model.CacheUpdateChannelStatus(1, common.ChannelStatusEnabled)
-	recovered, err := model.GetRandomSatisfiedChannel("default", "gpt-test", 0)
-	require.NoError(t, err)
-	require.NotNil(t, recovered)
-	require.Equal(t, 1, recovered.Id, "a channel disabled when cache was initialized must be inserted after automatic recovery")
-
-	model.CacheUpdateChannelStatus(1, common.ChannelStatusEnabled)
-	recoveredAgain, err := model.GetRandomSatisfiedChannel("default", "gpt-test", 0)
-	require.NoError(t, err)
-	require.NotNil(t, recoveredAgain)
-	require.Equal(t, 1, recoveredAgain.Id, "repeated enable updates must not duplicate the channel in cache")
-}
-
-func TestGetRandomSatisfiedChannelWithExclusionNilParam(t *testing.T) {
-	setupChannelSelectTestDB(t)
-	seedSelectableChannel(t, 1, 100, 100)
-
-	channel, err := getRandomSatisfiedChannelWithExclusion("default", "gpt-test", nil)
-	require.NoError(t, err)
-	require.NotNil(t, channel)
-	require.Equal(t, 1, channel.Id)
-}
-
-func TestRetryParamAdvanceAttemptAndGroupReset(t *testing.T) {
-	attempt := 0
-	priority := 1
-	param := &RetryParam{Attempt: &attempt, Retry: &priority}
-
-	param.AdvanceAttempt()
-
-	require.Equal(t, 1, param.GetAttempt())
-	require.Equal(t, 2, param.GetRetry())
-
-	param.SetRetry(0)
-	require.Equal(t, 1, param.GetAttempt())
-	require.Equal(t, 0, param.GetRetry())
+	generation := registry.Generation()
+	candidates := generation.LookupEndpointCandidates("POST", "/v1/responses", "task-model")
+	require.Len(t, candidates, 2)
+	c, _ := gin.CreateTestContext(nil)
+	c.Set(jsplugin.ContextKeyPinnedEndpoint, jsplugin.PinnedEndpoint{Generation: generation, Plugin: candidates[0].Plugin, Candidates: candidates})
+	AppendTaskPluginIdentityFilter(c, "alpha")
+	filters := GetChannelConstraints(c).Filters
+	require.Len(t, filters, 1)
+	assert.Equal(t, "alpha", filters[0].TaskPluginKey)
+	assert.Equal(t, []string{"alpha", "beta"}, filters[0].TaskPluginKeys)
+	assert.Empty(t, filters[0].TaskPluginChannelTypes)
 }

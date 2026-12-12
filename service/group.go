@@ -1,34 +1,75 @@
 package service
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/gin-gonic/gin"
 )
 
-func GetUserUsableGroups(userGroup string) map[string]string {
-	groupsCopy := setting.GetUserUsableGroupsCopy()
-	userGroups := ParseUserGroups(userGroup)
-	if len(userGroups) > 0 {
-		for _, singleUserGroup := range userGroups {
-			specialSettings, b := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.Get(singleUserGroup)
-			if !b {
-				continue
+func ParseUserGroups(userGroup string) []string {
+	seen := map[string]struct{}{}
+	groups := make([]string, 0)
+	for _, group := range strings.Split(userGroup, ",") {
+		group = strings.TrimSpace(group)
+		if group != "" {
+			if _, ok := seen[group]; !ok {
+				seen[group] = struct{}{}
+				groups = append(groups, group)
 			}
+		}
+	}
+	return groups
+}
+
+func JoinUserGroups(groups []string) string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(groups))
+	for _, group := range groups {
+		group = strings.TrimSpace(group)
+		if group != "" {
+			if _, ok := seen[group]; !ok {
+				seen[group] = struct{}{}
+				out = append(out, group)
+			}
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+func JoinUserGroupsWithDefault(groups []string) string {
+	groups = ParseUserGroups(JoinUserGroups(groups))
+	for _, group := range groups {
+		if group == "default" {
+			return JoinUserGroups(groups)
+		}
+	}
+	return JoinUserGroups(append([]string{"default"}, groups...))
+}
+
+func GetUserUsableGroups(userGroup string) map[string]string {
+	return GetUserUsableGroupsWithSetting(dto.UserSetting{}, userGroup)
+}
+
+func GetUserUsableGroupsWithSetting(userSetting dto.UserSetting, userGroup string) map[string]string {
+	groupsCopy := setting.GetUserUsableGroupsCopy()
+	for _, singleUserGroup := range ParseUserGroups(userGroup) {
+		specialSettings, b := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.Get(singleUserGroup)
+		if b {
 			// 处理特殊可用分组
 			for specialGroup, desc := range specialSettings {
-				if strings.HasPrefix(specialGroup, "-:") {
+				if after, ok := strings.CutPrefix(specialGroup, "-:"); ok {
 					// 移除分组
-					groupToRemove := strings.TrimPrefix(specialGroup, "-:")
+					groupToRemove := after
 					delete(groupsCopy, groupToRemove)
-				} else if strings.HasPrefix(specialGroup, "+:") {
+				} else if after, ok := strings.CutPrefix(specialGroup, "+:"); ok {
 					// 添加分组
-					groupToAdd := strings.TrimPrefix(specialGroup, "+:")
+					groupToAdd := after
 					groupsCopy[groupToAdd] = desc
 				} else {
 					// 直接添加分组
@@ -36,195 +77,143 @@ func GetUserUsableGroups(userGroup string) map[string]string {
 				}
 			}
 		}
-		for _, singleUserGroup := range userGroups {
-			// 如果userGroup不在UserUsableGroups中，返回UserUsableGroups + userGroup
-			if _, ok := groupsCopy[singleUserGroup]; !ok {
-				groupsCopy[singleUserGroup] = "用户分组"
-			}
+		// 如果userGroup不在UserUsableGroups中，返回UserUsableGroups + userGroup
+		if _, ok := groupsCopy[singleUserGroup]; !ok {
+			groupsCopy[singleUserGroup] = "用户分组"
 		}
+	}
+	// 剔除用户被置灰/禁用的分组
+	for _, disabledGroup := range userSetting.DisabledGroups {
+		delete(groupsCopy, disabledGroup)
 	}
 	return groupsCopy
 }
 
-func GetRoleUsableGroups(role int, userGroup string) map[string]string {
-	if role < common.RoleRootUser {
-		return GetUserUsableGroups(userGroup)
-	}
-
-	groups := make(map[string]string)
-	for groupName := range ratio_setting.GetGroupRatioCopy() {
-		desc := setting.GetUsableGroupDescription(groupName)
-		if desc == "" {
-			desc = "管理员分组"
-		}
-		groups[groupName] = desc
-	}
-	if _, ok := GetUserUsableGroups(userGroup)["auto"]; ok {
-		groups["auto"] = setting.GetUsableGroupDescription("auto")
-	}
-	return groups
+func GroupInUserUsableGroups(userGroup, groupName string) bool {
+	return GroupInUserUsableGroupsWithSetting(dto.UserSetting{}, userGroup, groupName)
 }
 
-func ParseUserGroups(userGroup string) []string {
-	userGroup = strings.TrimSpace(userGroup)
-	if userGroup == "" {
-		return nil
+func GroupInUserUsableGroupsWithSetting(userSetting dto.UserSetting, userGroup, groupName string) bool {
+	_, ok := GetUserUsableGroupsWithSetting(userSetting, userGroup)[groupName]
+	return ok
+}
+
+func IsUserSelectableGroup(userGroup, groupName string) bool {
+	return IsUserSelectableGroupWithSetting(dto.UserSetting{}, userGroup, groupName)
+}
+
+func IsUserSelectableGroupWithSetting(userSetting dto.UserSetting, userGroup, groupName string) bool {
+	if groupName == "" || groupName == "auto" {
+		return false
 	}
+	return GroupInUserUsableGroupsWithSetting(userSetting, userGroup, groupName) && ratio_setting.ContainsGroupRatio(groupName)
+}
+
+// GetUserAutoGroup 根据用户分组获取自动分组设置
+func GetUserAutoGroup(userGroup string) []string {
+	return GetUserAutoGroupWithSetting(dto.UserSetting{}, userGroup)
+}
+
+func GetUserAutoGroupWithSetting(userSetting dto.UserSetting, userGroup string) []string {
+	autoGroups := make([]string, 0)
 	seen := make(map[string]struct{})
-	groups := make([]string, 0)
-	for _, group := range strings.Split(userGroup, ",") {
-		group = strings.TrimSpace(group)
-		if group == "" {
+	for _, group := range setting.GetAutoGroups() {
+		if !IsUserSelectableGroupWithSetting(userSetting, userGroup, group) {
 			continue
 		}
 		if _, ok := seen[group]; ok {
 			continue
 		}
 		seen[group] = struct{}{}
-		groups = append(groups, group)
+		autoGroups = append(autoGroups, group)
 	}
-	return groups
+	return autoGroups
 }
 
-func JoinUserGroups(groups []string) string {
+// FilterUserTokenAutoGroups applies current permissions before the current
+// per-token limit. It intentionally does not fall back to the global Auto list.
+func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
+	return FilterUserTokenAutoGroupsWithSetting(dto.UserSetting{}, userGroup, groups)
+}
+
+func FilterUserTokenAutoGroupsWithSetting(userSetting dto.UserSetting, userGroup string, groups []string) []string {
+	maxCount := setting.GetMaxTokenAutoGroups()
+	filtered := make([]string, 0, min(len(groups), maxCount))
 	seen := make(map[string]struct{})
-	normalized := make([]string, 0, len(groups))
 	for _, group := range groups {
-		group = strings.TrimSpace(group)
-		if group == "" {
+		if !IsUserSelectableGroupWithSetting(userSetting, userGroup, group) {
 			continue
 		}
 		if _, ok := seen[group]; ok {
 			continue
 		}
 		seen[group] = struct{}{}
-		normalized = append(normalized, group)
-	}
-	return strings.Join(normalized, ",")
-}
-
-func JoinUserGroupsWithDefault(groups []string) string {
-	normalized := ParseUserGroups(JoinUserGroups(groups))
-	for _, group := range normalized {
-		if group == "default" {
-			return JoinUserGroups(normalized)
+		filtered = append(filtered, group)
+		if len(filtered) == maxCount {
+			break
 		}
 	}
-	return JoinUserGroups(append([]string{"default"}, normalized...))
+	return filtered
 }
 
-func RemoveUnavailableGroupsFromUsers(validGroupRatios map[string]float64) (int, error) {
-	validGroups := make(map[string]struct{}, len(validGroupRatios))
-	for group := range validGroupRatios {
-		group = strings.TrimSpace(group)
-		if group == "" {
-			continue
-		}
-		validGroups[group] = struct{}{}
+// GetRequestAutoGroups resolves the ordered Auto groups for the current token.
+// The absence of the context value means that the token inherits the complete
+// global Auto list; a present (even empty) value is an explicit token snapshot.
+func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
+	userSetting, _ := common.GetContextKeyType[dto.UserSetting](c, constant.ContextKeyUserSetting)
+	value, ok := common.GetContextKey(c, constant.ContextKeyTokenAutoGroups)
+	if !ok {
+		return GetUserAutoGroupWithSetting(userSetting, userGroup)
 	}
-	validGroups["default"] = struct{}{}
-
-	var users []model.User
-	if err := model.DB.Select("id", "group", "setting").Find(&users).Error; err != nil {
-		return 0, err
+	groups, ok := value.([]string)
+	if !ok {
+		return []string{}
 	}
+	return FilterUserTokenAutoGroupsWithSetting(userSetting, userGroup, groups)
+}
 
-	changedCount := 0
-	for _, user := range users {
-		nextGroups := make([]string, 0)
-		for _, group := range ParseUserGroups(user.Group) {
-			if _, ok := validGroups[group]; ok {
-				nextGroups = append(nextGroups, group)
+// GetGroupsEnabledModels 按 groups 顺序获取各分组启用的模型并去重
+func GetGroupsEnabledModels(groups []string) []string {
+	seen := make(map[string]struct{})
+	models := make([]string, 0)
+	for _, group := range groups {
+		for _, modelName := range model.GetGroupEnabledModels(group) {
+			if _, ok := seen[modelName]; !ok {
+				seen[modelName] = struct{}{}
+				models = append(models, modelName)
 			}
 		}
-		if len(nextGroups) == 0 {
-			if _, ok := validGroups["default"]; ok {
-				nextGroups = append(nextGroups, "default")
-			}
-		}
-
-		nextGroup := JoinUserGroups(nextGroups)
-		groupChanged := nextGroup != JoinUserGroups(ParseUserGroups(user.Group))
-
-		settingChanged := false
-		nextSetting := user.Setting
-		if strings.TrimSpace(user.Setting) != "" {
-			userSetting := dto.UserSetting{}
-			if err := common.UnmarshalJsonStr(user.Setting, &userSetting); err != nil {
-				common.SysLog(fmt.Sprintf("failed to unmarshal user setting while cleaning deleted groups, user_id=%d: %s", user.Id, err.Error()))
-			} else if userSetting.UserGroupRatios != nil {
-				for group := range userSetting.UserGroupRatios {
-					if _, ok := validGroups[group]; !ok {
-						delete(userSetting.UserGroupRatios, group)
-						settingChanged = true
-					}
-				}
-				if len(userSetting.UserGroupRatios) == 0 {
-					userSetting.UserGroupRatios = nil
-				}
-				if settingChanged {
-					settingBytes, err := common.Marshal(userSetting)
-					if err != nil {
-						return changedCount, err
-					}
-					nextSetting = string(settingBytes)
-				}
-			}
-		}
-
-		if !groupChanged && !settingChanged {
-			continue
-		}
-
-		updates := model.User{}
-		selectFields := make([]string, 0, 2)
-		if groupChanged {
-			updates.Group = nextGroup
-			selectFields = append(selectFields, "Group")
-		}
-		if settingChanged {
-			updates.Setting = nextSetting
-			selectFields = append(selectFields, "Setting")
-		}
-		if err := model.DB.Model(&model.User{}).Where("id = ?", user.Id).Select(selectFields).Updates(updates).Error; err != nil {
-			return changedCount, err
-		}
-		if err := model.InvalidateUserCache(user.Id); err != nil {
-			return changedCount, err
-		}
-		changedCount++
 	}
-
-	return changedCount, nil
+	return models
 }
 
-func GetPrimaryUserGroup(userGroup string) string {
-	groups := ParseUserGroups(userGroup)
-	if len(groups) == 0 {
-		return ""
-	}
-	return groups[0]
-}
-
+// GetUserGroupRatio 获取用户使用某个分组的倍率
+// userGroup 用户分组
+// group 需要获取倍率的分组
 func GetUserGroupRatio(userGroup, group string) float64 {
-	var selectedRatio float64
-	hasSelectedRatio := false
-	for _, singleUserGroup := range ParseUserGroups(userGroup) {
-		ratio, ok := ratio_setting.GetGroupGroupRatio(singleUserGroup, group)
-		if ok && (!hasSelectedRatio || ratio < selectedRatio) {
-			selectedRatio = ratio
-			hasSelectedRatio = true
+	selected := 0.0
+	found := false
+	for _, single := range ParseUserGroups(userGroup) {
+		if ratio, ok := ratio_setting.GetGroupGroupRatio(single, group); ok && (!found || ratio < selected) {
+			selected, found = ratio, true
 		}
 	}
-	if hasSelectedRatio {
-		return selectedRatio
+	if found {
+		return selected
 	}
 	return ratio_setting.GetGroupRatio(group)
 }
 
+func GetUserGroupRatioWithSetting(userSetting dto.UserSetting, userGroup, group string) float64 {
+	if ratio, ok := userSetting.UserGroupRatios[group]; ok {
+		return ratio
+	}
+	return GetUserGroupRatio(userGroup, group)
+}
+
 func GetUserGroupRatioForUser(userId int, userGroup, group string) float64 {
 	if userId > 0 {
-		userSetting, err := model.GetUserSetting(userId, true)
+		userSetting, err := model.GetUserSetting(userId, false)
 		if err == nil && userSetting.UserGroupRatios != nil {
 			if ratio, ok := userSetting.UserGroupRatios[group]; ok {
 				return ratio
@@ -232,30 +221,4 @@ func GetUserGroupRatioForUser(userId int, userGroup, group string) float64 {
 		}
 	}
 	return GetUserGroupRatio(userGroup, group)
-}
-
-func GetUserGroupRatioWithSetting(userSetting dto.UserSetting, userGroup, group string) float64 {
-	if userSetting.UserGroupRatios != nil {
-		if ratio, ok := userSetting.UserGroupRatios[group]; ok {
-			return ratio
-		}
-	}
-	return GetUserGroupRatio(userGroup, group)
-}
-
-func GroupInUserUsableGroups(userGroup, groupName string) bool {
-	_, ok := GetUserUsableGroups(userGroup)[groupName]
-	return ok
-}
-
-// GetUserAutoGroup 根据用户分组获取自动分组设置
-func GetUserAutoGroup(userGroup string) []string {
-	groups := GetUserUsableGroups(userGroup)
-	autoGroups := make([]string, 0)
-	for _, group := range setting.GetAutoGroups() {
-		if _, ok := groups[group]; ok {
-			autoGroups = append(autoGroups, group)
-		}
-	}
-	return autoGroups
 }

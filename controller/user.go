@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -11,92 +10,181 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/QuantumNous/new-api/constant"
 
-	"github.com/gin-contrib/sessions"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
 type LoginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username          string `json:"username"`
+	Password          string `json:"password"`
+	PasswordEncrypted string `json:"password_encrypted"`
+	EncryptionKeyID   string `json:"encryption_key_id"`
+	AccessToken       string `json:"access_token"`
+	AccessTokenCamel  string `json:"accessToken"`
+}
+
+const loginViaAccessTokenContextKey = "login_via_access_token"
+
+var (
+	errUserPasswordUnset    = errors.New("user password is not set")
+	errOriginalPasswordFail = errors.New("original password is incorrect")
+)
+
+func GetPasswordEncryptionKey(c *gin.Context) {
+	if !common.PasswordLoginEncryptionEnabled {
+		common.ApiSuccess(c, gin.H{"enabled": false})
+		return
+	}
+	keyID, publicKey := common.PasswordEncryptionPublicKey()
+	if keyID == "" || publicKey == "" {
+		common.ApiErrorI18n(c, i18n.MsgDatabaseError)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"enabled":    true,
+		"kid":        keyID,
+		"public_key": publicKey,
+	})
 }
 
 func Login(c *gin.Context) {
-	if !common.PasswordLoginEnabled {
-		common.ApiErrorI18n(c, i18n.MsgUserPasswordLoginDisabled)
-		return
-	}
 	var loginRequest LoginRequest
-	err := json.NewDecoder(c.Request.Body).Decode(&loginRequest)
+	err := common.DecodeJson(c.Request.Body, &loginRequest)
 	if err != nil {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	username := loginRequest.Username
+	username := strings.TrimSpace(loginRequest.Username)
 	password := loginRequest.Password
-	if username == "" || password == "" {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
-		return
+	accessToken := normalizeLoginAccessToken(loginRequest.AccessToken)
+	if accessToken == "" {
+		accessToken = normalizeLoginAccessToken(loginRequest.AccessTokenCamel)
 	}
-	user := model.User{
-		Username: username,
-		Password: password,
-	}
-	err = user.ValidateAndFill()
-	if err != nil {
-		switch {
-		case errors.Is(err, model.ErrDatabase):
-			common.SysLog(fmt.Sprintf("Login database error for user %s: %v", username, err))
-			common.ApiErrorI18n(c, i18n.MsgDatabaseError)
-		case errors.Is(err, model.ErrUserEmptyCredentials):
+	if common.PasswordLoginEncryptionEnabled && loginRequest.PasswordEncrypted != "" {
+		if loginRequest.EncryptionKeyID == "" {
 			common.ApiErrorI18n(c, i18n.MsgInvalidParams)
-		default:
-			common.ApiErrorI18n(c, i18n.MsgUserUsernameOrPasswordError)
-		}
-		return
-	}
-
-	// 检查是否启用2FA
-	if model.IsTwoFAEnabled(user.Id) {
-		// 设置pending session，等待2FA验证
-		session := sessions.Default(c)
-		session.Set("pending_username", user.Username)
-		session.Set("pending_user_id", user.Id)
-		err := session.Save()
-		if err != nil {
-			common.ApiErrorI18n(c, i18n.MsgUserSessionSaveFailed)
 			return
 		}
+		password, err = common.DecryptPassword(loginRequest.PasswordEncrypted, loginRequest.EncryptionKeyID)
+		if err != nil {
+			common.ApiErrorI18n(c, i18n.MsgUserUsernameOrPasswordError)
+			return
+		}
+	}
+	if accessToken == "" && (username == "" || password == "") {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	passwordAttempted := false
+	var user model.User
 
-		c.JSON(http.StatusOK, gin.H{
-			"message": i18n.T(c, i18n.MsgUserRequire2FA),
-			"success": true,
-			"data": map[string]interface{}{
-				"require_2fa": true,
-			},
-		})
+	// Preserve password login as the primary path. A supplied access token is
+	// only used when password authentication is unavailable or unsuccessful.
+	if common.PasswordLoginEnabled && username != "" && password != "" {
+		passwordAttempted = true
+		user = model.User{
+			Username: username,
+			Password: password,
+		}
+		err = user.ValidateAndFill()
+		if err == nil {
+			accessToken = ""
+		} else if errors.Is(err, model.ErrDatabase) {
+			common.SysLog(fmt.Sprintf("Login database error for user %s: %v", username, err))
+			common.ApiErrorI18n(c, i18n.MsgDatabaseError)
+			return
+		}
+	}
+
+	if accessToken != "" {
+		var tokenUser *model.User
+		tokenUser, err = validateLoginAccessToken(accessToken)
+		if err != nil {
+			if errors.Is(err, model.ErrDatabase) {
+				common.SysLog(fmt.Sprintf("Access token login database error: %v", err))
+				common.ApiErrorI18n(c, i18n.MsgDatabaseError)
+			} else {
+				common.ApiErrorI18n(c, i18n.MsgUserUsernameOrPasswordError)
+			}
+			return
+		}
+		if tokenUser == nil {
+			common.ApiErrorI18n(c, i18n.MsgUserUsernameOrPasswordError)
+			return
+		}
+		user = *tokenUser
+		c.Set(loginViaAccessTokenContextKey, true)
+	} else if !passwordAttempted {
+		if !common.PasswordLoginEnabled {
+			common.ApiErrorI18n(c, i18n.MsgUserPasswordLoginDisabled)
+		} else {
+			common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		}
+		return
+	} else if err != nil {
+		common.ApiErrorI18n(c, i18n.MsgUserUsernameOrPasswordError)
 		return
 	}
 
 	setupLogin(&user, c)
 }
 
+// normalizeLoginAccessToken accepts the raw token and the common Bearer form
+// used by dashboard clients, while rejecting malformed multi-part values.
+func normalizeLoginAccessToken(raw string) string {
+	parts := strings.Fields(strings.TrimSpace(raw))
+	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		return parts[1]
+	}
+	if len(parts) != 1 {
+		return ""
+	}
+	return parts[0]
+}
+
+// validateLoginAccessToken supports both NewAPI dashboard sessions and
+// personal access tokens. Session tokens are checked against the server-side
+// session record before a fresh login session is issued.
+func validateLoginAccessToken(token string) (*model.User, error) {
+	identity, internal, err := service.ParseDashboardAccessToken(token)
+	if internal {
+		if err != nil {
+			return nil, err
+		}
+		if _, _, err = service.ValidateLoginSession(identity); err != nil {
+			return nil, err
+		}
+		return model.GetUserById(identity.UserID, false)
+	}
+	return model.ValidateAccessToken(token)
+}
+
 // loginMethodFromContext 根据请求路径推导登录方式，用于登录审计日志。
 func loginMethodFromContext(c *gin.Context) string {
+	if viaAccessToken, ok := c.Get(loginViaAccessTokenContextKey); ok {
+		if enabled, ok := viaAccessToken.(bool); ok && enabled {
+			return "access_token"
+		}
+	}
+	if method := c.GetString("login_method"); method != "" {
+		return method
+	}
 	switch c.FullPath() {
 	case "/api/user/login":
 		return "password"
@@ -122,59 +210,86 @@ func loginMethodFromContext(c *gin.Context) string {
 func recordLoginAudit(user *model.User, c *gin.Context) {
 	method := loginMethodFromContext(c)
 	ip := c.ClientIP()
-	extra := map[string]interface{}{
-		"login_method": method,
-		"user_agent":   c.Request.UserAgent(),
+	extra := model.AuditOther{
+		LoginMethod: method,
+		UserAgent:   c.Request.UserAgent(),
 	}
 	content := fmt.Sprintf("Logged in successfully via %s", method)
-	model.RecordLoginLog(user.Id, user.Username, content, ip, "login", map[string]interface{}{
+	params := map[string]any{
 		"method": method,
-	}, extra)
+	}
+	if verifiedMethod := c.GetString("login_verification_method"); verifiedMethod != "" {
+		params["verification_method"] = verifiedMethod
+	}
+	model.RecordLoginLog(user.Id, user.Role, user.Username, content, ip, "login", params, extra, c)
 }
 
-// setup session & cookies and then return user info
+// setupLogin evaluates the shared login policy after primary authentication.
+// Only a completed Passkey ceremony may go directly to session issuance.
 func setupLogin(user *model.User, c *gin.Context) {
-	model.UpdateUserLastLoginAt(user.Id)
-	session := sessions.Default(c)
-	session.Set("id", user.Id)
-	session.Set("username", user.Username)
-	session.Set("role", user.Role)
-	session.Set("status", user.Status)
-	session.Set("group", user.Group)
-	err := session.Save()
+	challenge, err := service.StartLoginVerification(user, loginMethodFromContext(c))
 	if err != nil {
-		common.ApiErrorI18n(c, i18n.MsgUserSessionSaveFailed)
+		writeSecurityOperationError(c, err)
 		return
 	}
+	if challenge != nil {
+		setAuthNoStore(c)
+		common.ApiSuccess(c, challenge)
+		return
+	}
+	setupLoginAtAuthVersion(user, user.AuthVersion, c)
+}
+
+func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin.Context) {
+	if user == nil || user.Id <= 0 || user.Status != common.UserStatusEnabled {
+		common.ApiErrorI18n(c, i18n.MsgAuthUserBanned)
+		return
+	}
+	currentUser, err := model.GetSelfUserById(user.Id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	var bundle *service.AuthBundle
+	if expectedAuthVersion > 0 {
+		bundle, err = service.CreateLoginSessionAtAuthVersion(
+			user.Id,
+			expectedAuthVersion,
+			loginMethodFromContext(c),
+			c.ClientIP(),
+			c.Request.UserAgent(),
+		)
+	} else {
+		bundle, err = service.CreateLoginSession(
+			user.Id,
+			loginMethodFromContext(c),
+			c.ClientIP(),
+			c.Request.UserAgent(),
+		)
+	}
+	if err != nil {
+		writeAuthSessionError(c, err)
+		return
+	}
+	writeLoginResponse(c, currentUser, bundle)
+}
+
+func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBundle) {
+	c.Set("login_method", bundle.Session.LoginMethod)
+	model.UpdateUserLastLoginAt(user.Id)
+	service.WriteRefreshCookie(c, bundle.RefreshToken)
+	setAuthNoStore(c)
 	recordLoginAudit(user, c)
 	c.JSON(http.StatusOK, gin.H{
 		"message": "",
 		"success": true,
-		"data": map[string]any{
-			"id":           user.Id,
-			"username":     user.Username,
-			"display_name": user.DisplayName,
-			"role":         user.Role,
-			"status":       user.Status,
-			"group":        user.Group,
+		"data": gin.H{
+			"access_token":      bundle.AccessToken,
+			"token_type":        bundle.TokenType,
+			"access_expires_at": bundle.AccessExpiresAt,
+			"session":           bundle.Session,
+			"user":              buildSelfUserData(user),
 		},
-	})
-}
-
-func Logout(c *gin.Context) {
-	session := sessions.Default(c)
-	session.Clear()
-	err := session.Save()
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"message": err.Error(),
-			"success": false,
-		})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"message": "",
-		"success": true,
 	})
 }
 
@@ -188,8 +303,14 @@ func Register(c *gin.Context) {
 		return
 	}
 	var user model.User
-	err := json.NewDecoder(c.Request.Body).Decode(&user)
+	err := common.DecodeJson(c.Request.Body, &user)
 	if err != nil {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	user.Username = strings.TrimSpace(user.Username)
+	user.Email = model.NormalizeEmail(user.Email)
+	if user.Username == "" {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
@@ -206,8 +327,20 @@ func Register(c *gin.Context) {
 			common.ApiErrorI18n(c, i18n.MsgUserVerificationCodeError)
 			return
 		}
+		if err := model.EnsureEmailAvailable(user.Email, 0); err != nil {
+			if errors.Is(err, model.ErrEmailAlreadyTaken) {
+				common.ApiErrorI18n(c, i18n.MsgUserEmailAlreadyTaken)
+				return
+			}
+			common.ApiErrorI18n(c, i18n.MsgDatabaseError)
+			return
+		}
 	}
-	exist, err := model.CheckUserExistOrDeleted(user.Username, user.Email)
+	emailForExistCheck := ""
+	if common.EmailVerificationEnabled {
+		emailForExistCheck = user.Email
+	}
+	exist, err := model.CheckUserExistOrDeleted(user.Username, emailForExistCheck)
 	if err != nil {
 		common.ApiErrorI18n(c, i18n.MsgDatabaseError)
 		common.SysLog(fmt.Sprintf("CheckUserExistOrDeleted error: %v", err))
@@ -219,17 +352,35 @@ func Register(c *gin.Context) {
 	}
 	affCode := user.AffCode // this code is the inviter's code, not the user's own code
 	inviterId, _ := model.GetUserIdByAffCode(affCode)
+	clientIP := c.ClientIP()
+	if err := model.CheckRegisterIPAvailable(clientIP); err != nil {
+		if errors.Is(err, model.ErrIPRegisterLimitReached) {
+			common.ApiErrorI18n(c, i18n.MsgUserIPRegisterLimitReached)
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
 	cleanUser := model.User{
 		Username:    user.Username,
 		Password:    user.Password,
 		DisplayName: user.Username,
 		InviterId:   inviterId,
 		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
+		RegisterIP:  clientIP,
 	}
 	if common.EmailVerificationEnabled {
 		cleanUser.Email = user.Email
 	}
 	if err := cleanUser.Insert(inviterId); err != nil {
+		if errors.Is(err, model.ErrEmailAlreadyTaken) {
+			common.ApiErrorI18n(c, i18n.MsgUserEmailAlreadyTaken)
+			return
+		}
+		if errors.Is(err, model.ErrIPRegisterLimitReached) {
+			common.ApiErrorI18n(c, i18n.MsgUserIPRegisterLimitReached)
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -276,22 +427,61 @@ func Register(c *gin.Context) {
 	return
 }
 
+func attachEffectiveGroupRatios(users []*model.User) {
+	for _, user := range users {
+		userSetting := user.GetSetting()
+		assignedGroups := service.ParseUserGroups(user.Group)
+		ratios := make(map[string]float64, len(assignedGroups)+len(userSetting.UserGroupRatios))
+		for _, group := range assignedGroups {
+			ratios[group] = service.GetUserGroupRatioWithSetting(userSetting, user.Group, group)
+		}
+		for group, ratio := range userSetting.UserGroupRatios {
+			ratios[group] = ratio
+		}
+		user.EffectiveGroupRatios = ratios
+	}
+}
+
+func attachUserRPM(users []*model.User) {
+	if len(users) == 0 {
+		return
+	}
+	userIDs := make([]int, len(users))
+	for i, u := range users {
+		userIDs[i] = u.Id
+	}
+	rpmMap, mpmMap := service.GetUsersRPMAndMPM(userIDs)
+	for _, u := range users {
+		u.RPM = rpmMap[u.Id]
+		u.MPM = mpmMap[u.Id]
+	}
+}
+
 func GetAllUsers(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
-	users, total, err := model.GetAllUsers(pageInfo, c.Query("sort_by"), c.Query("sort_order"), c.GetInt("id"), c.GetInt("role"))
+	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
+	users, total, err := model.GetAllUsers(pageInfo, sortOptions)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	clearManagedUserPasswords(users)
-	attachEffectiveGroupRatios(users)
-	hidePrivateContactsForNonRoot(c.GetInt("role"), users)
 
+	attachEffectiveGroupRatios(users)
+	attachUserRPM(users)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
 
 	common.ApiSuccess(c, pageInfo)
 	return
+}
+
+func GetTodayConsumptionUsers(c *gin.Context) {
+	candidates, err := model.GetTodayConsumptionUsers()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, candidates)
 }
 
 func SearchUsers(c *gin.Context) {
@@ -310,15 +500,15 @@ func SearchUsers(c *gin.Context) {
 		}
 	}
 	pageInfo := common.GetPageQuery(c)
-	users, total, err := model.SearchUsers(keyword, group, role, status, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), c.Query("sort_by"), c.Query("sort_order"), c.GetInt("id"), c.GetInt("role"))
+	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
+	users, total, err := model.SearchUsers(keyword, group, role, status, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), sortOptions)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	clearManagedUserPasswords(users)
-	attachEffectiveGroupRatios(users)
-	hidePrivateContactsForNonRoot(c.GetInt("role"), users)
 
+	attachEffectiveGroupRatios(users)
+	attachUserRPM(users)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
 	common.ApiSuccess(c, pageInfo)
@@ -338,68 +528,6 @@ func canManageTargetRole(myRole int, targetRole int) bool {
 	return myRole == common.RoleRootUser || myRole > targetRole
 }
 
-func clearManagedUserPasswords(users []*model.User) {
-	for _, user := range users {
-		if user != nil {
-			user.Password = ""
-			user.OriginalPassword = ""
-		}
-	}
-}
-
-func hidePrivateContactsForNonRoot(role int, users []*model.User) {
-	if role >= common.RoleRootUser {
-		return
-	}
-	for _, user := range users {
-		user.WeChatContact = ""
-		user.QQContact = ""
-	}
-}
-
-func attachEffectiveGroupRatios(users []*model.User) {
-	for _, user := range users {
-		userSetting := user.GetSetting()
-		assignedGroups := service.ParseUserGroups(user.Group)
-		ratios := make(map[string]float64, len(assignedGroups)+len(userSetting.UserGroupRatios))
-		for _, group := range assignedGroups {
-			ratios[group] = service.GetUserGroupRatioWithSetting(userSetting, user.Group, group)
-		}
-		for group, ratio := range userSetting.UserGroupRatios {
-			ratios[group] = ratio
-		}
-		user.EffectiveGroupRatios = ratios
-	}
-}
-
-func canViewUserInScope(c *gin.Context, user *model.User) bool {
-	myRole := c.GetInt("role")
-	if myRole >= common.RoleRootUser {
-		return true
-	}
-	if user.Id == c.GetInt("id") {
-		return true
-	}
-	if myRole >= common.RoleAdminUser {
-		return !user.IsHidden
-	}
-	return false
-}
-
-func canManageUserInScope(c *gin.Context, user *model.User) bool {
-	myRole := c.GetInt("role")
-	if !canManageTargetRole(myRole, user.Role) {
-		return false
-	}
-	if myRole >= common.RoleRootUser {
-		return true
-	}
-	if myRole >= common.RoleAdminUser {
-		return user.InviterId == c.GetInt("id")
-	}
-	return user.Id == c.GetInt("id")
-}
-
 func GetUser(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -411,59 +539,18 @@ func GetUser(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if !canViewUserInScope(c, user) {
+	myRole := c.GetInt("role")
+	if !canManageTargetRole(myRole, user.Role) {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionSameLevel)
 		return
 	}
-	if c.GetInt("role") == common.RoleAdminUser {
-		if err := model.ApplyAdminVirtualQuotaToUser(c.GetInt("id"), user); err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	}
-	if c.GetInt("role") < common.RoleRootUser {
-		user.WeChatContact = ""
-		user.QQContact = ""
-	}
+	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
+	attachEffectiveGroupRatios([]*model.User{user})
+	attachUserRPM([]*model.User{user})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data":    user,
-	})
-	return
-}
-
-func GenerateAccessToken(c *gin.Context) {
-	id := c.GetInt("id")
-	user, err := model.GetUserById(id, true)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	// get rand int 28-32
-	randI := common.GetRandomInt(4)
-	key, err := common.GenerateRandomKey(29 + randI)
-	if err != nil {
-		common.ApiErrorI18n(c, i18n.MsgGenerateFailed)
-		common.SysLog("failed to generate key: " + err.Error())
-		return
-	}
-	user.SetAccessToken(key)
-
-	if model.DB.Where("access_token = ?", user.AccessToken).First(user).RowsAffected != 0 {
-		common.ApiErrorI18n(c, i18n.MsgUuidDuplicate)
-		return
-	}
-
-	if err := user.Update(false); err != nil {
-		common.ApiError(c, err)
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    user.AccessToken,
 	})
 	return
 }
@@ -524,57 +611,18 @@ func GetAffCode(c *gin.Context) {
 func GetSelf(c *gin.Context) {
 	id := c.GetInt("id")
 	userRole := c.GetInt("role")
-	user, err := model.GetUserById(id, false)
+	user, err := model.GetSelfUserById(id)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	// Hide admin remarks: set to empty to trigger omitempty tag, ensuring the remark field is not included in JSON returned to regular users
-	user.Remark = ""
-
-	// 计算用户权限信息
+	responseData := buildSelfUserData(user)
+	// The authenticated role is loaded from GetUserCache. It should equal the
+	// row role, but use it for capabilities so GetSelf and login/refresh remain
+	// consistent with the authorization decision made for this request.
 	permissions := calculateUserPermissions(userRole)
-
-	// 获取用户设置并提取sidebar_modules
-	userSetting := user.GetSetting()
-	displayQuota := user.Quota
-	displayUsedQuota := user.UsedQuota
-	if virtualQuota, err := model.GetUserVirtualQuota(user.Id); err == nil && user.Quota <= 0 {
-		displayQuota = virtualQuota.RemainingQuota()
-		displayUsedQuota = virtualQuota.UsedQuota
-	} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		common.ApiError(c, err)
-		return
-	}
-
-	// 构建响应数据，包含用户信息和权限
-	responseData := map[string]interface{}{
-		"id":                user.Id,
-		"username":          user.Username,
-		"display_name":      user.DisplayName,
-		"role":              user.Role,
-		"status":            user.Status,
-		"email":             user.Email,
-		"github_id":         user.GitHubId,
-		"discord_id":        user.DiscordId,
-		"oidc_id":           user.OidcId,
-		"wechat_id":         user.WeChatId,
-		"telegram_id":       user.TelegramId,
-		"group":             user.Group,
-		"quota":             displayQuota,
-		"used_quota":        displayUsedQuota,
-		"request_count":     user.RequestCount,
-		"aff_code":          user.AffCode,
-		"aff_count":         user.AffCount,
-		"aff_quota":         user.AffQuota,
-		"aff_history_quota": user.AffHistoryQuota,
-		"inviter_id":        user.InviterId,
-		"linux_do_id":       user.LinuxDOId,
-		"setting":           user.Setting,
-		"stripe_customer":   user.StripeCustomer,
-		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
-		"permissions":       permissions,                // 新增权限字段
-	}
+	permissions["admin_permissions"] = authz.Capabilities(id, userRole)
+	responseData["permissions"] = permissions
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -584,31 +632,74 @@ func GetSelf(c *gin.Context) {
 	return
 }
 
+// buildSelfUserData is the single safe dashboard-user DTO used by GetSelf,
+// login and refresh. It intentionally excludes password, management PAT and
+// administrator-only remarks.
+func buildSelfUserData(user *model.User) map[string]any {
+	userSetting := user.GetSetting()
+	settingStr := user.Setting
+	if user.Role < common.RoleAdminUser && settingStr != "" {
+		sanitizedSetting := userSetting
+		sanitizedSetting.UserGroupChannels = nil
+		sanitizedSetting.DisabledGroups = nil
+		sanitizedSetting.UserChannelModelRules = nil
+		if data, err := common.Marshal(sanitizedSetting); err == nil {
+			settingStr = string(data)
+		}
+	}
+	permissions := calculateUserPermissions(user.Role)
+	permissions["admin_permissions"] = authz.Capabilities(user.Id, user.Role)
+	return map[string]any{
+		"id":                user.Id,
+		"username":          user.Username,
+		"display_name":      user.DisplayName,
+		"has_password":      user.HasPassword,
+		"role":              user.Role,
+		"status":            user.Status,
+		"email":             user.Email,
+		"github_id":         user.GitHubId,
+		"discord_id":        user.DiscordId,
+		"oidc_id":           user.OidcId,
+		"wechat_id":         user.WeChatId,
+		"telegram_id":       user.TelegramId,
+		"group":             user.Group,
+		"quota":             user.Quota,
+		"used_quota":        user.UsedQuota,
+		"request_count":     user.RequestCount,
+		"aff_code":          user.AffCode,
+		"aff_count":         user.AffCount,
+		"aff_quota":         user.AffQuota,
+		"aff_history_quota": user.AffHistoryQuota,
+		"inviter_id":        user.InviterId,
+		"linux_do_id":       user.LinuxDOId,
+		"setting":           settingStr,
+		"stripe_customer":   user.StripeCustomer,
+		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
+		"permissions":       permissions,
+	}
+}
+
 // 计算用户权限的辅助函数
-func calculateUserPermissions(userRole int) map[string]interface{} {
-	permissions := map[string]interface{}{}
+func calculateUserPermissions(userRole int) map[string]any {
+	permissions := map[string]any{}
 
 	// 根据用户角色计算权限
 	if userRole == common.RoleRootUser {
 		// 超级管理员不需要边栏设置功能
 		permissions["sidebar_settings"] = false
-		permissions["sidebar_modules"] = map[string]interface{}{}
+		permissions["sidebar_modules"] = map[string]any{}
 	} else if userRole == common.RoleAdminUser {
-		// 管理员可以设置边栏，但不包含 root-only 管理功能
+		// 管理员可以设置边栏，但不包含系统设置功能
 		permissions["sidebar_settings"] = true
-		permissions["sidebar_modules"] = map[string]interface{}{
-			"admin": map[string]interface{}{
-				"channel":      false,
-				"models":       false,
-				"redemption":   false,
-				"subscription": false,
-				"setting":      false,
+		permissions["sidebar_modules"] = map[string]any{
+			"admin": map[string]any{
+				"setting": false, // 管理员不能访问系统设置
 			},
 		}
 	} else {
 		// 普通用户只能设置个人功能，不包含管理员区域
 		permissions["sidebar_settings"] = true
-		permissions["sidebar_modules"] = map[string]interface{}{
+		permissions["sidebar_modules"] = map[string]any{
 			"admin": false, // 普通用户不能访问管理员区域
 		}
 	}
@@ -618,17 +709,17 @@ func calculateUserPermissions(userRole int) map[string]interface{} {
 
 // 根据用户角色生成默认的边栏配置
 func generateDefaultSidebarConfig(userRole int) string {
-	defaultConfig := map[string]interface{}{}
+	defaultConfig := map[string]any{}
 
 	// 聊天区域 - 所有用户都可以访问
-	defaultConfig["chat"] = map[string]interface{}{
+	defaultConfig["chat"] = map[string]any{
 		"enabled":    true,
 		"playground": true,
 		"chat":       true,
 	}
 
 	// 控制台区域 - 所有用户都可以访问
-	defaultConfig["console"] = map[string]interface{}{
+	defaultConfig["console"] = map[string]any{
 		"enabled":    true,
 		"detail":     true,
 		"token":      true,
@@ -638,7 +729,7 @@ func generateDefaultSidebarConfig(userRole int) string {
 	}
 
 	// 个人中心区域 - 所有用户都可以访问
-	defaultConfig["personal"] = map[string]interface{}{
+	defaultConfig["personal"] = map[string]any{
 		"enabled":  true,
 		"topup":    true,
 		"personal": true,
@@ -646,34 +737,30 @@ func generateDefaultSidebarConfig(userRole int) string {
 
 	// 管理员区域 - 根据角色决定
 	if userRole == common.RoleAdminUser {
-		// 管理员可以访问部分管理员区域，渠道/模型/订阅/兑换码/系统设置为 root-only
-		defaultConfig["admin"] = map[string]interface{}{
-			"enabled":      true,
-			"channel":      false,
-			"models":       false,
-			"deployment":   true,
-			"redemption":   false,
-			"subscription": false,
-			"user":         true,
-			"setting":      false,
+		// 管理员可以访问管理员区域，但不能访问系统设置
+		defaultConfig["admin"] = map[string]any{
+			"enabled":    true,
+			"channel":    true,
+			"models":     true,
+			"redemption": true,
+			"user":       true,
+			"setting":    false, // 管理员不能访问系统设置
 		}
 	} else if userRole == common.RoleRootUser {
 		// 超级管理员可以访问所有功能
-		defaultConfig["admin"] = map[string]interface{}{
-			"enabled":      true,
-			"channel":      true,
-			"models":       true,
-			"deployment":   true,
-			"redemption":   true,
-			"subscription": true,
-			"user":         true,
-			"setting":      true,
+		defaultConfig["admin"] = map[string]any{
+			"enabled":    true,
+			"channel":    true,
+			"models":     true,
+			"redemption": true,
+			"user":       true,
+			"setting":    true,
 		}
 	}
 	// 普通用户不包含admin区域
 
 	// 转换为JSON字符串
-	configBytes, err := json.Marshal(defaultConfig)
+	configBytes, err := common.Marshal(defaultConfig)
 	if err != nil {
 		common.SysLog("生成默认边栏配置失败: " + err.Error())
 		return ""
@@ -692,32 +779,28 @@ func GetUserModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	groups := service.GetRoleUsableGroups(c.GetInt("role"), user.Group)
-	var models []string
-	for group := range groups {
-		for _, g := range model.GetGroupEnabledModels(group) {
-			if !common.StringsContains(models, g) {
-				models = append(models, g)
-			}
+	groups := service.GetUserUsableGroupsWithSetting(user.GetSetting(), user.Group)
+	group := c.Query("group")
+	var groupsToQuery []string
+	switch {
+	case group == "":
+		for g := range groups {
+			groupsToQuery = append(groupsToQuery, g)
+		}
+	case group == "auto":
+		if _, ok := groups[group]; ok {
+			groupsToQuery = service.GetUserAutoGroupWithSetting(user.GetSetting(), user.Group)
+		}
+	default:
+		if _, ok := groups[group]; ok {
+			groupsToQuery = []string{group}
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    models,
+		"data":    service.GetGroupsEnabledModels(groupsToQuery),
 	})
-	return
-}
-
-func GetPerCallModelPrices(c *gin.Context) {
-	pricing := model.GetPricing()
-	abilities, err := model.GetAllEnableAbilityWithChannels()
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	result := buildPerCallModelCatalog(pricing, abilities)
-	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
 }
 
 type perCallModelCatalogItem struct {
@@ -727,36 +810,65 @@ type perCallModelCatalogItem struct {
 	Groups         []string `json:"groups"`
 }
 
-// buildPerCallModelCatalog keeps the group eligibility strict while sourcing
-// each eligible group's model list from its enabled channels.
+var (
+	perCallCatalogCache     []perCallModelCatalogItem
+	perCallCatalogCacheTime time.Time
+	perCallCatalogMutex     sync.RWMutex
+)
+
+func InvalidatePerCallCatalogCache() {
+	perCallCatalogMutex.Lock()
+	defer perCallCatalogMutex.Unlock()
+	perCallCatalogCache = nil
+	perCallCatalogCacheTime = time.Time{}
+}
+
+func GetPerCallModelPrices(c *gin.Context) {
+	perCallCatalogMutex.RLock()
+	if perCallCatalogCache != nil && time.Since(perCallCatalogCacheTime) < 5*time.Second {
+		cached := perCallCatalogCache
+		perCallCatalogMutex.RUnlock()
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": cached})
+		return
+	}
+	perCallCatalogMutex.RUnlock()
+
+	pricing := model.GetPricing()
+	abilities, err := model.GetAllEnableAbilityWithChannels()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	result := buildPerCallModelCatalog(pricing, abilities)
+
+	perCallCatalogMutex.Lock()
+	perCallCatalogCache = result
+	perCallCatalogCacheTime = time.Now()
+	perCallCatalogMutex.Unlock()
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
+}
+
 func buildPerCallModelCatalog(pricing []model.Pricing, abilities []model.AbilityWithChannel) []perCallModelCatalogItem {
 	globalPrices := make(map[string]model.Pricing)
 	for _, item := range pricing {
-		if item.QuotaType == 1 && billing_setting.GetBillingMode(item.ModelName) != billing_setting.BillingModeTieredExpr {
+		if item.QuotaType == 1 {
 			globalPrices[item.ModelName] = item
 		}
 	}
 
-	eligibleGroups := make(map[string]struct{})
+	groupsByModel := make(map[string]map[string]struct{})
 	for _, ability := range abilities {
 		item, ok := globalPrices[ability.Model]
 		if !ok {
 			continue
 		}
 		if common.StringsContains(item.EnableGroup, ability.Group) || common.StringsContains(item.EnableGroup, "all") {
-			eligibleGroups[ability.Group] = struct{}{}
+			if groupsByModel[ability.Model] == nil {
+				groupsByModel[ability.Model] = make(map[string]struct{})
+			}
+			groupsByModel[ability.Model][ability.Group] = struct{}{}
 		}
-	}
-
-	groupsByModel := make(map[string]map[string]struct{})
-	for _, ability := range abilities {
-		if _, ok := eligibleGroups[ability.Group]; !ok || billing_setting.GetBillingMode(ability.Model) == billing_setting.BillingModeTieredExpr {
-			continue
-		}
-		if groupsByModel[ability.Model] == nil {
-			groupsByModel[ability.Model] = make(map[string]struct{})
-		}
-		groupsByModel[ability.Model][ability.Group] = struct{}{}
 	}
 
 	result := make([]perCallModelCatalogItem, 0, len(groupsByModel))
@@ -766,11 +878,11 @@ func buildPerCallModelCatalog(pricing []model.Pricing, abilities []model.Ability
 			groups = append(groups, group)
 		}
 		sort.Strings(groups)
-		item, hasGlobalPrice := globalPrices[modelName]
+		item := globalPrices[modelName]
 		result = append(result, perCallModelCatalogItem{
 			Model:          modelName,
 			Price:          item.ModelPrice,
-			HasGlobalPrice: hasGlobalPrice,
+			HasGlobalPrice: true,
 			Groups:         groups,
 		})
 	}
@@ -788,12 +900,25 @@ func normalizeUserModelPriceRules(rules []dto.UserModelPriceRule, userGroup stri
 		return nil, err
 	}
 	modelsByGroup := make(map[string]map[string]struct{})
-	for _, item := range buildPerCallModelCatalog(model.GetPricing(), abilities) {
-		for _, group := range item.Groups {
+	allKnownModels := make(map[string]struct{})
+
+	// 1. Collect all models for each group from enabled abilities
+	for _, ability := range abilities {
+		if modelsByGroup[ability.Group] == nil {
+			modelsByGroup[ability.Group] = make(map[string]struct{})
+		}
+		modelsByGroup[ability.Group][ability.Model] = struct{}{}
+		allKnownModels[ability.Model] = struct{}{}
+	}
+
+	// 2. Supplement models from pricing
+	for _, item := range model.GetPricing() {
+		allKnownModels[item.ModelName] = struct{}{}
+		for _, group := range item.EnableGroup {
 			if modelsByGroup[group] == nil {
 				modelsByGroup[group] = make(map[string]struct{})
 			}
-			modelsByGroup[group][item.Model] = struct{}{}
+			modelsByGroup[group][item.ModelName] = struct{}{}
 		}
 	}
 
@@ -813,8 +938,15 @@ func normalizeUserModelPriceRules(rules []dto.UserModelPriceRule, userGroup stri
 		models := make([]string, 0, len(rawRule.Models))
 		for _, rawModelName := range rawRule.Models {
 			modelName := strings.TrimSpace(rawModelName)
-			if _, ok := modelsByGroup[group][modelName]; !ok {
-				return nil, fmt.Errorf("model %s is not billed per call", modelName)
+			if modelName == "" {
+				continue
+			}
+			groupModels, hasGroupModels := modelsByGroup[group]
+			_, modelInGroup := groupModels[modelName]
+			_, modelInAll := modelsByGroup["all"][modelName]
+			_, modelKnown := allKnownModels[modelName]
+			if hasGroupModels && len(groupModels) > 0 && !modelInGroup && !modelInAll && !modelKnown {
+				return nil, fmt.Errorf("model %s is not available in group %s", modelName, group)
 			}
 			key := group + "\x00" + modelName
 			if _, ok := seen[key]; ok {
@@ -832,177 +964,255 @@ func normalizeUserModelPriceRules(rules []dto.UserModelPriceRule, userGroup stri
 	return normalized, nil
 }
 
-func normalizeUserModelPrices(prices map[string]float64) (map[string]float64, error) {
-	if prices == nil {
-		return nil, nil
-	}
-	enabledModels := model.GetEnabledModels()
-	enabled := make(map[string]struct{}, len(enabledModels))
-	for _, modelName := range enabledModels {
-		enabled[strings.TrimSpace(modelName)] = struct{}{}
-	}
-	normalized := make(map[string]float64, len(prices))
-	for rawModelName, price := range prices {
-		modelName := strings.TrimSpace(rawModelName)
-		if modelName == "" || math.IsNaN(price) || math.IsInf(price, 0) || price < 0 {
-			return nil, fmt.Errorf("invalid per-call price for model %s", rawModelName)
-		}
-		if _, ok := enabled[modelName]; !ok {
-			return nil, fmt.Errorf("model %s is not enabled", modelName)
-		}
-		if billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr {
-			return nil, fmt.Errorf("model %s is not billed per call", modelName)
-		}
-		if _, ok := ratio_setting.GetModelPrice(modelName, false); !ok {
-			return nil, fmt.Errorf("model %s is not billed per call", modelName)
-		}
-		normalized[modelName] = price
-	}
-	if len(normalized) == 0 {
-		return nil, nil
-	}
-	return normalized, nil
-}
-
 func UpdateUser(c *gin.Context) {
 	var request struct {
 		model.User
 		UserGroupRatios     map[string]float64       `json:"user_group_ratios"`
-		UserModelPrices     map[string]float64       `json:"user_model_prices"`
-		UserModelPriceRules []dto.UserModelPriceRule `json:"user_model_price_rules"`
-		Quota               *int                     `json:"quota"`
+		UserModelPrices           map[string]float64          `json:"user_model_prices"`
+		UserModelPriceRules       []dto.UserModelPriceRule    `json:"user_model_price_rules"`
+		DisabledGroups            *[]string                   `json:"disabled_groups"`
+		UserGroupChannels         map[string][]int               `json:"user_group_channels"`
+		UserChannelModelRules     []dto.UserChannelModelRule     `json:"user_channel_model_rules"`
+		UserDisabledChannelModels map[string][]string            `json:"user_disabled_channel_models"`
+		UserPerCallThresholds     []dto.UserPerCallThresholdRule `json:"user_per_call_thresholds"`
 	}
-	err := json.NewDecoder(c.Request.Body).Decode(&request)
+	err := common.DecodeJson(c.Request.Body, &request)
 	updatedUser := request.User
 	if err != nil || updatedUser.Id == 0 {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	originUser, err := model.GetUserById(updatedUser.Id, true)
+	updatedUser.Username = strings.TrimSpace(updatedUser.Username)
+	if updatedUser.Username == "" {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	if err := common.Validate.StructExcept(&updatedUser, "Password"); err != nil {
+		common.ApiErrorI18n(c, i18n.MsgUserInputInvalid, map[string]any{"Error": err.Error()})
+		return
+	}
+	originUser, err := model.GetUserById(updatedUser.Id, false)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	// Older management pages could submit the password hash returned in a row.
-	// Treat that exact stored value as unchanged, but still validate real new passwords.
-	if updatedUser.Password == "" || updatedUser.Password == originUser.Password {
-		updatedUser.Password = "$I_LOVE_U" // make Validator happy :)
-	}
-	if err := common.Validate.Struct(&updatedUser); err != nil {
-		common.ApiErrorI18n(c, i18n.MsgUserInputInvalid, map[string]any{"Error": err.Error()})
+	if updatedUser.Role != common.RoleGuestUser && updatedUser.Role != originUser.Role {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
+	updatedUser.Role = originUser.Role
 	myRole := c.GetInt("role")
-	if !canManageUserInScope(c, originUser) {
+	if !canManageTargetRole(myRole, originUser.Role) {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
-		return
-	}
-	if myRole < common.RoleRootUser {
-		updatedUser.WeChatContact = originUser.WeChatContact
-		updatedUser.QQContact = originUser.QQContact
-	}
-	if !canManageTargetRole(myRole, updatedUser.Role) {
-		common.ApiErrorI18n(c, i18n.MsgUserCannotCreateHigherLevel)
 		return
 	}
 	if updatedUser.Password == "$I_LOVE_U" {
 		updatedUser.Password = "" // rollback to what it should be
 	}
-	if request.Quota != nil && *request.Quota < 0 {
-		common.ApiErrorMsg(c, "quota must be non-negative")
-		return
+	if myRole >= common.RoleAdminUser {
+		allGroups := service.ParseUserGroups(updatedUser.Group)
+		for group := range request.UserGroupRatios {
+			group = strings.TrimSpace(group)
+			if group != "" && ratio_setting.ContainsGroupRatio(group) {
+				allGroups = append(allGroups, group)
+			}
+		}
+		for _, rule := range request.UserModelPriceRules {
+			group := strings.TrimSpace(rule.Group)
+			if group != "" && ratio_setting.ContainsGroupRatio(group) {
+				allGroups = append(allGroups, group)
+			}
+		}
+		updatedUser.Group = service.JoinUserGroupsWithDefault(allGroups)
+	} else {
+		updatedUser.Group = service.JoinUserGroupsWithDefault(service.ParseUserGroups(updatedUser.Group))
 	}
-	updatedUser.Group = service.JoinUserGroupsWithDefault(service.ParseUserGroups(updatedUser.Group))
-	if len(updatedUser.Group) > model.UserGroupMaxLength {
+	if len(updatedUser.Group) > 512 {
 		common.ApiErrorMsg(c, "user group is too long")
 		return
 	}
-	var nextSetting *dto.UserSetting
 	if (request.UserModelPrices != nil || request.UserModelPriceRules != nil) && myRole < common.RoleRootUser {
 		common.ApiErrorMsg(c, "only root users can set per-call model prices")
 		return
 	}
-	var normalizedUserModelPrices map[string]float64
 	var normalizedUserModelPriceRules []dto.UserModelPriceRule
-	if request.UserModelPrices != nil {
-		normalizedUserModelPrices, err = normalizeUserModelPrices(request.UserModelPrices)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	}
 	if request.UserModelPriceRules != nil {
-		normalizedUserModelPriceRules, err = normalizeUserModelPriceRules(request.UserModelPriceRules, updatedUser.Group)
+		normalizedRules, err := normalizeUserModelPriceRules(request.UserModelPriceRules, updatedUser.Group)
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
+		normalizedUserModelPriceRules = normalizedRules
 	}
-	if request.UserGroupRatios != nil || request.UserModelPrices != nil || request.UserModelPriceRules != nil {
-		currentSetting := originUser.GetSetting()
-		if request.UserModelPrices != nil {
-			currentSetting.UserModelPrices = normalizedUserModelPrices
+	if request.UserGroupRatios != nil || request.UserModelPriceRules != nil || request.UserModelPrices != nil || request.DisabledGroups != nil || request.UserGroupChannels != nil || request.UserChannelModelRules != nil || request.UserDisabledChannelModels != nil || request.UserPerCallThresholds != nil {
+		userSetting := originUser.GetSetting()
+		if request.UserPerCallThresholds != nil {
+			cleanThresholds := make([]dto.UserPerCallThresholdRule, 0, len(request.UserPerCallThresholds))
+			for _, r := range request.UserPerCallThresholds {
+				if r.MinInputTokens < 0 || len(r.Models) == 0 {
+					continue
+				}
+				seenModels := make(map[string]struct{}, len(r.Models))
+				cleanModels := make([]string, 0, len(r.Models))
+				for _, m := range r.Models {
+					m = strings.TrimSpace(m)
+					if m == "" {
+						continue
+					}
+					if _, exists := seenModels[m]; !exists {
+						seenModels[m] = struct{}{}
+						cleanModels = append(cleanModels, m)
+					}
+				}
+				if len(cleanModels) > 0 {
+					cleanThresholds = append(cleanThresholds, dto.UserPerCallThresholdRule{
+						Models:         cleanModels,
+						MinInputTokens: r.MinInputTokens,
+					})
+				}
+			}
+			userSetting.UserPerCallThresholds = cleanThresholds
+		}
+		if request.UserChannelModelRules != nil || request.UserDisabledChannelModels != nil {
+			cleanRules := make([]dto.UserChannelModelRule, 0)
+			for _, r := range request.UserChannelModelRules {
+				if r.ChannelId > 0 && len(r.Models) > 0 {
+					cleanModels := make([]string, 0, len(r.Models))
+					for _, m := range r.Models {
+						m = strings.TrimSpace(m)
+						if m != "" {
+							cleanModels = append(cleanModels, m)
+						}
+					}
+					if len(cleanModels) > 0 {
+						cleanRules = append(cleanRules, dto.UserChannelModelRule{
+							ChannelId: r.ChannelId,
+							Models:    cleanModels,
+							Group:     strings.TrimSpace(r.Group),
+							Remark:    strings.TrimSpace(r.Remark),
+						})
+					}
+				}
+			}
+			for chStr, models := range request.UserDisabledChannelModels {
+				chId, _ := strconv.Atoi(strings.TrimPrefix(chStr, "ch#"))
+				if chId > 0 && len(models) > 0 {
+					cleanModels := make([]string, 0, len(models))
+					for _, m := range models {
+						m = strings.TrimSpace(m)
+						if m != "" {
+							cleanModels = append(cleanModels, m)
+						}
+					}
+					if len(cleanModels) > 0 {
+						cleanRules = append(cleanRules, dto.UserChannelModelRule{
+							ChannelId: chId,
+							Models:    cleanModels,
+						})
+					}
+				}
+			}
+			userSetting.UserChannelModelRules = cleanRules
+		}
+		if request.UserGroupChannels != nil {
+			cleanChannels := make(map[string][]int)
+			for g, cids := range request.UserGroupChannels {
+				g = strings.TrimSpace(g)
+				if g == "" {
+					continue
+				}
+				// 过滤去重并保留有效正整数 ID
+				seen := make(map[int]struct{})
+				validIds := make([]int, 0, len(cids))
+				for _, cid := range cids {
+					if cid > 0 {
+						if _, ok := seen[cid]; !ok {
+							seen[cid] = struct{}{}
+							validIds = append(validIds, cid)
+						}
+					}
+				}
+				if len(validIds) > 0 {
+					cleanChannels[g] = validIds
+				}
+			}
+			if len(cleanChannels) == 0 {
+				userSetting.UserGroupChannels = nil
+			} else {
+				userSetting.UserGroupChannels = cleanChannels
+			}
+		}
+		if request.DisabledGroups != nil {
+			// 过滤去重 disabled_groups
+			seen := make(map[string]struct{}, len(*request.DisabledGroups))
+			cleanDisabled := make([]string, 0, len(*request.DisabledGroups))
+			for _, g := range *request.DisabledGroups {
+				g = strings.TrimSpace(g)
+				if g != "" {
+					if _, ok := seen[g]; !ok {
+						seen[g] = struct{}{}
+						cleanDisabled = append(cleanDisabled, g)
+					}
+				}
+			}
+			userSetting.DisabledGroups = cleanDisabled
 		}
 		if request.UserModelPriceRules != nil {
-			currentSetting.UserModelPriceRules = normalizedUserModelPriceRules
-			currentSetting.UserModelPrices = nil
+			userSetting.UserModelPriceRules = normalizedUserModelPriceRules
+			userSetting.UserModelPrices = nil
 		}
 		if request.UserGroupRatios != nil {
-			allowedRatioGroups := allowedUserRatioGroups(updatedUser.Group)
 			for group, ratio := range request.UserGroupRatios {
-				if ratio < 0 {
-					common.ApiErrorMsg(c, "user group ratio must be not less than 0")
+				if ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+					common.ApiErrorMsg(c, "user group ratio must be a non-negative finite number")
 					return
 				}
-				if _, ok := allowedRatioGroups[group]; !ok {
+				if !service.GroupInUserUsableGroups(updatedUser.Group, group) && !ratio_setting.ContainsGroupRatio(group) {
 					delete(request.UserGroupRatios, group)
 				}
 			}
-			if err := validateManagedUserGroupRatios(c, request.UserGroupRatios); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			currentSetting.UserGroupRatios = request.UserGroupRatios
-			if len(currentSetting.UserGroupRatios) == 0 {
-				currentSetting.UserGroupRatios = nil
+			if len(request.UserGroupRatios) == 0 {
+				userSetting.UserGroupRatios = nil
+			} else {
+				userSetting.UserGroupRatios = request.UserGroupRatios
 			}
 		}
-		nextSetting = &currentSetting
+		updatedUser.SetSetting(userSetting)
 	}
 	updatePassword := updatedUser.Password != ""
-	virtualAdminId := 0
-	if myRole < common.RoleRootUser {
-		virtualAdminId = c.GetInt("id")
-	}
-	if err := updatedUser.EditManaged(
-		updatePassword,
-		nextSetting,
-		request.Quota,
-		virtualAdminId,
-	); err != nil {
+	authzTouched := false
+	if err := model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
+			return err
+		}
+		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
+		authzTouched = touched
+		return err
+	}); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	auditParams := map[string]interface{}{
-		"username": originUser.Username,
-		"id":       updatedUser.Id,
-	}
-	if request.Quota != nil {
-		auditParams["quota_to"] = logger.LogQuota(*request.Quota)
-		if virtualAdminId > 0 {
-			auditParams["quota_type"] = "virtual_remaining"
-		} else {
-			auditParams["quota_from"] = logger.LogQuota(originUser.Quota)
-			auditParams["quota_type"] = "actual"
+	if authzTouched {
+		if err := authz.ReloadPolicy(); err != nil {
+			common.ApiError(c, err)
+			return
 		}
 	}
-	if request.UserModelPrices != nil {
-		auditParams["custom_model_price_count"] = len(normalizedUserModelPrices)
+	if updatedUser.AuthVersion > originUser.AuthVersion {
+		if _, err := model.RevokeAllUserSessions(updatedUser.Id, "admin_user_update"); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
-	if request.UserModelPriceRules != nil {
-		auditParams["custom_model_price_rule_count"] = len(normalizedUserModelPriceRules)
+	if err := model.PublishUserAuthCache(updatedUser.Id); err != nil {
+		common.ApiError(c, err)
+		return
 	}
-	recordManageAuditFor(c, updatedUser.Id, "user.update", auditParams)
+	_ = model.UpdateUserSettingCache(updatedUser.Id, updatedUser.Setting)
+	recordManageAuditFor(c, updatedUser.Id, "user.update", map[string]any{
+		"username": originUser.Username,
+		"id":       updatedUser.Id,
+	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1029,7 +1239,8 @@ func AdminClearUserBinding(c *gin.Context) {
 		return
 	}
 
-	if !canManageUserInScope(c, user) {
+	myRole := c.GetInt("role")
+	if !canManageTargetRole(myRole, user.Role) {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionSameLevel)
 		return
 	}
@@ -1039,7 +1250,7 @@ func AdminClearUserBinding(c *gin.Context) {
 		return
 	}
 
-	recordManageAuditFor(c, user.Id, "user.binding_clear", map[string]interface{}{
+	recordManageAuditFor(c, user.Id, "user.binding_clear", map[string]any{
 		"bindingType": bindingType,
 		"username":    user.Username,
 	})
@@ -1051,15 +1262,25 @@ func AdminClearUserBinding(c *gin.Context) {
 }
 
 func UpdateSelf(c *gin.Context) {
-	var requestData map[string]interface{}
-	err := json.NewDecoder(c.Request.Body).Decode(&requestData)
-	if err != nil {
+	var requestData map[string]any
+	if err := common.DecodeJson(c.Request.Body, &requestData); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 
+	passwordRequested := false
+	if value, exists := requestData["password"]; exists && value != nil {
+		password, isString := value.(string)
+		passwordRequested = !isString || password != ""
+	}
+	succeeded, notificationFailed := false, false
+	if passwordRequested {
+		defer func() {
+			recordUserSecurityAudit(c, c.GetInt("id"), "user.password_change", map[string]any{"success": succeeded, "notification_failed": notificationFailed})
+		}()
+	}
 	// 检查是否是用户设置更新请求 (sidebar_modules 或 language)
-	if sidebarModules, sidebarExists := requestData["sidebar_modules"]; sidebarExists {
+	if sidebarModules, sidebarExists := requestData["sidebar_modules"]; sidebarExists && !passwordRequested {
 		userId := c.GetInt("id")
 		user, err := model.GetUserById(userId, false)
 		if err != nil {
@@ -1075,9 +1296,7 @@ func UpdateSelf(c *gin.Context) {
 			currentSetting.SidebarModules = sidebarModulesStr
 		}
 
-		// 保存更新后的设置
-		user.SetSetting(currentSetting)
-		if err := user.Update(false); err != nil {
+		if err := model.UpdateUserSetting(user.Id, currentSetting); err != nil {
 			common.ApiErrorI18n(c, i18n.MsgUpdateFailed)
 			return
 		}
@@ -1087,7 +1306,7 @@ func UpdateSelf(c *gin.Context) {
 	}
 
 	// 检查是否是语言偏好更新请求
-	if language, langExists := requestData["language"]; langExists {
+	if language, langExists := requestData["language"]; langExists && !passwordRequested {
 		userId := c.GetInt("id")
 		user, err := model.GetUserById(userId, false)
 		if err != nil {
@@ -1103,9 +1322,7 @@ func UpdateSelf(c *gin.Context) {
 			currentSetting.Language = langStr
 		}
 
-		// 保存更新后的设置
-		user.SetSetting(currentSetting)
-		if err := user.Update(false); err != nil {
+		if err := model.UpdateUserSetting(user.Id, currentSetting); err != nil {
 			common.ApiErrorI18n(c, i18n.MsgUpdateFailed)
 			return
 		}
@@ -1116,21 +1333,17 @@ func UpdateSelf(c *gin.Context) {
 
 	// 原有的用户信息更新逻辑
 	var user model.User
-	requestDataBytes, err := json.Marshal(requestData)
+	requestDataBytes, err := common.Marshal(requestData)
 	if err != nil {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
-	err = json.Unmarshal(requestDataBytes, &user)
-	if err != nil {
+	if err = common.Unmarshal(requestDataBytes, &user); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 
-	if user.Password == "" {
-		user.Password = "$I_LOVE_U" // make Validator happy :)
-	}
-	if err := common.Validate.Struct(&user); err != nil {
+	if err := common.Validate.StructExcept(&user, "Password"); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgInvalidInput)
 		return
 	}
@@ -1141,44 +1354,61 @@ func UpdateSelf(c *gin.Context) {
 		Password:    user.Password,
 		DisplayName: user.DisplayName,
 	}
-	if user.Password == "$I_LOVE_U" {
-		user.Password = "" // rollback to what it should be
-		cleanUser.Password = ""
+	if user.Password != "" {
+		identity, ok := middleware.GetSessionAuthIdentity(c)
+		if !ok {
+			writeSecurityOperationError(c, service.ErrAuthTokenInvalid)
+			return
+		}
+		current, err := model.GetUserById(identity.UserID, true)
+		if err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		firstPassword := current.Password == ""
+		scope := service.VerificationScopePasswordChange
+		if firstPassword {
+			scope = service.VerificationScopePasswordSet
+		}
+		if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: scope}) == nil {
+			return
+		}
+		cleanUser.OriginalPassword = user.OriginalPassword
+		if err := model.ChangeUserPassword(identity, &cleanUser, firstPassword); err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		succeeded = true
+		notificationFailed = service.NotifyAccountSecurityChange(current.Email, "Password updated") != nil
+		if err := model.PublishUserAuthCache(cleanUser.Id); err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		bundle, err := service.AdvanceCurrentSessionToUserVersion(identity, "password_changed")
+		if err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+			"data": gin.H{
+				"access_token":         bundle.AccessToken,
+				"token_type":           bundle.TokenType,
+				"access_expires_at":    bundle.AccessExpiresAt,
+				"session":              bundle.Session,
+				"has_password":         true,
+				"notification_warning": notificationFailed,
+			},
+		})
+		return
 	}
-	updatePassword, err := checkUpdatePassword(user.OriginalPassword, user.Password, cleanUser.Id)
-	if err != nil {
+	if err := cleanUser.Update(false); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if err := cleanUser.Update(updatePassword); err != nil {
-		common.ApiError(c, err)
-		return
-	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
-	return
-}
-
-func checkUpdatePassword(originalPassword string, newPassword string, userId int) (updatePassword bool, err error) {
-	var currentUser *model.User
-	currentUser, err = model.GetUserById(userId, true)
-	if err != nil {
-		return
-	}
-
-	// 密码不为空,需要验证原密码
-	// 支持第一次账号绑定时原密码为空的情况
-	if !common.ValidatePasswordAndHash(originalPassword, currentUser.Password) && currentUser.Password != "" {
-		err = fmt.Errorf("原密码错误")
-		return
-	}
-	if newPassword == "" {
-		return
-	}
-	updatePassword = true
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
 	return
 }
 
@@ -1193,21 +1423,17 @@ func DeleteUser(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if !canManageUserInScope(c, originUser) {
+	myRole := c.GetInt("role")
+	if myRole <= originUser.Role {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
 		return
 	}
-	// Keep user data recoverable and make existing sessions fail closed through
-	// the cache invalidation performed by DeleteUserById.
-	err = model.DeleteUserById(id)
+	err = model.HardDeleteUserById(id)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if err := model.InvalidateUserTokensCache(id); err != nil {
-		common.SysLog(fmt.Sprintf("failed to invalidate tokens cache for user %d: %s", id, err.Error()))
-	}
-	recordManageAuditFor(c, originUser.Id, "user.delete", map[string]interface{}{
+	recordManageAuditFor(c, originUser.Id, "user.delete", map[string]any{
 		"username": originUser.Username,
 		"id":       originUser.Id,
 	})
@@ -1219,35 +1445,35 @@ func DeleteUser(c *gin.Context) {
 }
 
 func DeleteSelf(c *gin.Context) {
-	id := c.GetInt("id")
-	user, _ := model.GetUserById(id, false)
-
-	if user.Role == common.RoleRootUser {
-		common.ApiErrorI18n(c, i18n.MsgUserCannotDeleteRootUser)
+	setAuthNoStore(c)
+	succeeded := false
+	defer func() {
+		recordUserSecurityAudit(c, c.GetInt("id"), "user.account_delete", map[string]any{"success": succeeded})
+	}()
+	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopeAccountDelete}) == nil {
 		return
 	}
-
-	err := model.DeleteUserById(id)
-	if err != nil {
-		common.ApiError(c, err)
+	identity, _ := middleware.GetSessionAuthIdentity(c)
+	if err := model.DeleteUserForSession(identity); err != nil {
+		if errors.Is(err, model.ErrCannotDeleteRootUser) {
+			common.ApiErrorI18n(c, i18n.MsgUserCannotDeleteRootUser)
+			return
+		}
+		writeSecurityOperationError(c, err)
 		return
 	}
+	succeeded = true
+	service.ClearRefreshCookie(c)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
+		"data":    gin.H{},
 	})
-	return
 }
 
 func CreateUser(c *gin.Context) {
-	var request struct {
-		model.User
-		UserGroupRatios     map[string]float64       `json:"user_group_ratios"`
-		UserModelPrices     map[string]float64       `json:"user_model_prices"`
-		UserModelPriceRules []dto.UserModelPriceRule `json:"user_model_price_rules"`
-	}
-	err := json.NewDecoder(c.Request.Body).Decode(&request)
-	user := request.User
+	var user model.User
+	err := common.DecodeJson(c.Request.Body, &user)
 	user.Username = strings.TrimSpace(user.Username)
 	if err != nil || user.Username == "" || user.Password == "" {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
@@ -1260,39 +1486,10 @@ func CreateUser(c *gin.Context) {
 	if user.DisplayName == "" {
 		user.DisplayName = user.Username
 	}
-	user.Group = service.JoinUserGroupsWithDefault(service.ParseUserGroups(user.Group))
-	if len(user.Group) > model.UserGroupMaxLength {
-		common.ApiErrorMsg(c, "user group is too long")
-		return
-	}
 	myRole := c.GetInt("role")
-	if (request.UserModelPrices != nil || request.UserModelPriceRules != nil) && myRole < common.RoleRootUser {
-		common.ApiErrorMsg(c, "only root users can set per-call model prices")
-		return
-	}
-	var normalizedUserModelPrices map[string]float64
-	var normalizedUserModelPriceRules []dto.UserModelPriceRule
-	if request.UserModelPrices != nil {
-		normalizedUserModelPrices, err = normalizeUserModelPrices(request.UserModelPrices)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	}
-	if request.UserModelPriceRules != nil {
-		normalizedUserModelPriceRules, err = normalizeUserModelPriceRules(request.UserModelPriceRules, user.Group)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	}
 	if user.Role >= myRole {
 		common.ApiErrorI18n(c, i18n.MsgUserCannotCreateHigherLevel)
 		return
-	}
-	inviterId := 0
-	if myRole < common.RoleRootUser {
-		inviterId = c.GetInt("id")
 	}
 	// Even for admin users, we cannot fully trust them!
 	cleanUser := model.User{
@@ -1300,56 +1497,31 @@ func CreateUser(c *gin.Context) {
 		Password:    user.Password,
 		DisplayName: user.DisplayName,
 		Role:        user.Role, // 保持管理员设置的角色
-		Group:       user.Group,
-		InviterId:   inviterId,
 	}
-	if err := cleanUser.Insert(0); err != nil {
+	authzTouched := false
+	if err := model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := cleanUser.InsertWithTx(tx, 0); err != nil {
+			return err
+		}
+		touched, err := updateAdminPermissionsForUserInTx(c, tx, cleanUser.Id, cleanUser.Role, user.AdminPermissions)
+		authzTouched = touched
+		return err
+	}); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if request.UserGroupRatios != nil || request.UserModelPrices != nil || request.UserModelPriceRules != nil {
-		userSetting := cleanUser.GetSetting()
-		if request.UserGroupRatios != nil {
-			allowedRatioGroups := allowedUserRatioGroups(cleanUser.Group)
-			for group, ratio := range request.UserGroupRatios {
-				if ratio < 0 {
-					common.ApiErrorMsg(c, "user group ratio must be not less than 0")
-					return
-				}
-				if _, ok := allowedRatioGroups[group]; !ok {
-					delete(request.UserGroupRatios, group)
-				}
-			}
-			if err := validateManagedUserGroupRatios(c, request.UserGroupRatios); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			userSetting.UserGroupRatios = request.UserGroupRatios
-		}
-		if request.UserModelPrices != nil {
-			userSetting.UserModelPrices = normalizedUserModelPrices
-		}
-		if request.UserModelPriceRules != nil {
-			userSetting.UserModelPriceRules = normalizedUserModelPriceRules
-			userSetting.UserModelPrices = nil
-		}
-		if err := model.UpdateUserSetting(cleanUser.Id, userSetting); err != nil {
+	if authzTouched {
+		if err := authz.ReloadPolicy(); err != nil {
 			common.ApiError(c, err)
 			return
 		}
 	}
+	cleanUser.FinishInsert(0)
 
-	auditParams := map[string]interface{}{
+	recordManageAuditFor(c, cleanUser.Id, "user.create", map[string]any{
 		"username": cleanUser.Username,
 		"role":     cleanUser.Role,
-	}
-	if request.UserModelPrices != nil {
-		auditParams["custom_model_price_count"] = len(normalizedUserModelPrices)
-	}
-	if request.UserModelPriceRules != nil {
-		auditParams["custom_model_price_rule_count"] = len(normalizedUserModelPriceRules)
-	}
-	recordManageAuditFor(c, cleanUser.Id, "user.create", auditParams)
+	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1357,33 +1529,20 @@ func CreateUser(c *gin.Context) {
 	return
 }
 
-func allowedUserRatioGroups(userGroup string) map[string]struct{} {
-	allowedGroups := make(map[string]struct{})
-	for _, group := range service.ParseUserGroups(userGroup) {
-		allowedGroups[group] = struct{}{}
-	}
-	for group := range setting.GetUserUsableGroupsCopy() {
-		allowedGroups[group] = struct{}{}
-	}
-	return allowedGroups
-}
-
-func validateManagedUserGroupRatios(c *gin.Context, ratios map[string]float64) error {
-	if len(ratios) == 0 || c.GetInt("role") != common.RoleAdminUser {
-		return nil
-	}
-	admin, err := model.GetUserById(c.GetInt("id"), true)
-	if err != nil {
-		return err
-	}
-	adminSetting := admin.GetSetting()
-	for group, userRatio := range ratios {
-		adminRatio := service.GetUserGroupRatioWithSetting(adminSetting, admin.Group, group)
-		if userRatio <= adminRatio {
-			return fmt.Errorf("user group ratio for %s must be greater than admin ratio %.6g", group, adminRatio)
+func updateAdminPermissionsForUserInTx(c *gin.Context, tx *gorm.DB, userID int, userRole int, permissions map[string]map[string]bool) (bool, error) {
+	if permissions == nil {
+		if userRole < common.RoleAdminUser && c.GetInt("role") == common.RoleRootUser {
+			return true, authz.ClearUserAuthorizationInTx(tx, userID)
 		}
+		return false, nil
 	}
-	return nil
+	if c.GetInt("role") != common.RoleRootUser {
+		return false, fmt.Errorf("only root can update admin permissions")
+	}
+	if userRole < common.RoleAdminUser {
+		return true, authz.ClearUserAuthorizationInTx(tx, userID)
+	}
+	return true, authz.SetUserPermissionsInTx(tx, userID, permissions)
 }
 
 type ManageRequest struct {
@@ -1396,10 +1555,14 @@ type ManageRequest struct {
 // ManageUser Only admin user can do this
 func ManageUser(c *gin.Context) {
 	var req ManageRequest
-	err := json.NewDecoder(c.Request.Body).Decode(&req)
+	err := common.DecodeJson(c.Request.Body, &req)
 
 	if err != nil {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
+	if req.Action == "add_quota" {
+		manageUserQuota(c, req)
 		return
 	}
 	user := model.User{
@@ -1412,7 +1575,7 @@ func ManageUser(c *gin.Context) {
 		return
 	}
 	myRole := c.GetInt("role")
-	if !canManageUserInScope(c, &user) {
+	if !canManageTargetRole(myRole, user.Role) {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
 		return
 	}
@@ -1425,16 +1588,6 @@ func ManageUser(c *gin.Context) {
 		}
 	case "enable":
 		user.Status = common.UserStatusEnabled
-	case "hide", "unhide":
-		if myRole != common.RoleRootUser {
-			common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
-			return
-		}
-		user.IsHidden = req.Action == "hide"
-		if err := model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("is_hidden", user.IsHidden).Error; err != nil {
-			common.ApiError(c, err)
-			return
-		}
 	case "delete":
 		if user.Role == common.RoleRootUser {
 			common.ApiErrorI18n(c, i18n.MsgUserCannotDeleteRootUser)
@@ -1452,6 +1605,16 @@ func ManageUser(c *gin.Context) {
 		if err := model.InvalidateUserTokensCache(user.Id); err != nil {
 			common.SysLog(fmt.Sprintf("failed to invalidate tokens cache for user %d: %s", user.Id, err.Error()))
 		}
+		recordManageAuditFor(c, user.Id, "user.manage", map[string]any{
+			"action":   req.Action,
+			"username": user.Username,
+			"id":       user.Id,
+		})
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "",
+		})
+		return
 	case "promote":
 		if myRole != common.RoleRootUser {
 			common.ApiErrorI18n(c, i18n.MsgUserAdminCannotPromote)
@@ -1472,172 +1635,59 @@ func ManageUser(c *gin.Context) {
 			return
 		}
 		user.Role = common.RoleCommonUser
-	case "add_quota":
-		if myRole == common.RoleAdminUser {
-			if err := manageVirtualQuotaForInvitedUser(c, user.Id, req); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			c.JSON(http.StatusOK, gin.H{
-				"success": true,
-				"message": "",
-			})
-			return
-		}
-		switch req.Mode {
-		case "add":
-			if req.Value <= 0 {
-				common.ApiErrorI18n(c, i18n.MsgUserQuotaChangeZero)
-				return
-			}
-			if err := model.IncreaseUserQuota(user.Id, req.Value, true); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			recordManageAuditFor(c, user.Id, "user.quota_add", map[string]interface{}{
-				"quota": logger.LogQuota(req.Value),
-			})
-		case "subtract":
-			if req.Value <= 0 {
-				common.ApiErrorI18n(c, i18n.MsgUserQuotaChangeZero)
-				return
-			}
-			if err := model.DecreaseUserQuota(user.Id, req.Value, true); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			recordManageAuditFor(c, user.Id, "user.quota_subtract", map[string]interface{}{
-				"quota": logger.LogQuota(req.Value),
-			})
-		case "override":
-			oldQuota := user.Quota
-			if err := model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("quota", req.Value).Error; err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			recordManageAuditFor(c, user.Id, "user.quota_override", map[string]interface{}{
-				"from": logger.LogQuota(oldQuota),
-				"to":   logger.LogQuota(req.Value),
-			})
-		default:
-			common.ApiErrorI18n(c, i18n.MsgInvalidParams)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"success": true,
-			"message": "",
-		})
+	default:
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 
-	if err := user.Update(false); err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	// 禁用 / 角色调整后，强制失效用户缓存与其全部令牌缓存，
-	// 避免在 Redis TTL 过期前仍使用旧状态（尤其是禁用后仍可发起请求的问题）。
-	// InvalidateUserCache 会让下一次 GetUserCache 从数据库重新加载，
-	// InvalidateUserTokensCache 则确保令牌侧的缓存也同步刷新。
-	if req.Action == "disable" || req.Action == "promote" || req.Action == "demote" {
-		if err := model.InvalidateUserCache(user.Id); err != nil {
-			common.SysLog(fmt.Sprintf("failed to invalidate user cache for user %d: %s", user.Id, err.Error()))
+	if req.Action == "demote" {
+		if err := model.DB.Transaction(func(tx *gorm.DB) error {
+			if err := user.UpdateWithTx(tx, false); err != nil {
+				return err
+			}
+			return authz.ClearUserAuthorizationInTx(tx, user.Id)
+		}); err != nil {
+			common.ApiError(c, err)
+			return
 		}
-		if err := model.InvalidateUserTokensCache(user.Id); err != nil {
-			common.SysLog(fmt.Sprintf("failed to invalidate tokens cache for user %d: %s", user.Id, err.Error()))
+		if err := authz.ReloadPolicy(); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if err := model.PublishUserAuthCache(user.Id); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if _, err := model.RevokeAllUserSessions(user.Id, "admin_demote"); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	} else {
+		if err := user.Update(false); err != nil {
+			common.ApiError(c, err)
+			return
 		}
 	}
-	recordManageAuditFor(c, user.Id, "user.manage", map[string]interface{}{
+	// Update/UpdateWithTx has already published the new user hash and revoked
+	// browser sessions exactly once. Only PAT/relay token caches still need an
+	// explicit invalidation; deleting the user hash here would discard the
+	// freshly published auth-version floor.
+	if err := model.InvalidateUserTokensCache(user.Id); err != nil {
+		common.SysLog(fmt.Sprintf("failed to invalidate tokens cache for user %d: %s", user.Id, err.Error()))
+	}
+	recordManageAuditFor(c, user.Id, "user.manage", map[string]any{
 		"action":   req.Action,
 		"username": user.Username,
 		"id":       user.Id,
 	})
 	clearUser := model.User{
-		Role:     user.Role,
-		Status:   user.Status,
-		IsHidden: user.IsHidden,
+		Role:   user.Role,
+		Status: user.Status,
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data":    clearUser,
-	})
-	return
-}
-
-func manageVirtualQuotaForInvitedUser(c *gin.Context, userId int, req ManageRequest) error {
-	adminId := c.GetInt("id")
-	virtualQuota, err := model.GetUserVirtualQuota(userId)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		virtualQuota = &model.UserVirtualQuota{AdminId: adminId, UserId: userId}
-	} else if err != nil {
-		return err
-	}
-	currentQuota := virtualQuota.Quota
-	nextQuota := currentQuota
-	switch req.Mode {
-	case "add":
-		if req.Value <= 0 {
-			return errors.New("quota change must be greater than 0")
-		}
-		nextQuota += req.Value
-	case "subtract":
-		if req.Value <= 0 {
-			return errors.New("quota change must be greater than 0")
-		}
-		nextQuota -= req.Value
-	case "override":
-		nextQuota = req.Value
-	default:
-		return errors.New("invalid quota mode")
-	}
-	if err := model.SetUserVirtualQuota(adminId, userId, nextQuota); err != nil {
-		return err
-	}
-	recordManageAuditFor(c, userId, "user.virtual_quota_update", map[string]interface{}{
-		"from": logger.LogQuota(currentQuota),
-		"to":   logger.LogQuota(nextQuota),
-		"mode": req.Mode,
-	})
-	return nil
-}
-
-type emailBindRequest struct {
-	Email string `json:"email"`
-	Code  string `json:"code"`
-}
-
-func EmailBind(c *gin.Context) {
-	var req emailBindRequest
-	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
-		common.ApiError(c, errors.New("invalid request body"))
-		return
-	}
-	email := req.Email
-	code := req.Code
-	if !common.VerifyCodeWithKey(email, code, common.EmailVerificationPurpose) {
-		common.ApiErrorI18n(c, i18n.MsgUserVerificationCodeError)
-		return
-	}
-	session := sessions.Default(c)
-	id := session.Get("id")
-	user := model.User{
-		Id: id.(int),
-	}
-	err := user.FillUserById()
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	user.Email = email
-	// no need to check if this email already taken, because we have used verification code to check it
-	err = user.Update(false)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
 	})
 	return
 }
@@ -1708,11 +1758,9 @@ func TopUp(c *gin.Context) {
 	}
 	quota, err := model.Redeem(req.Key, id)
 	if err != nil {
-		if errors.Is(err, model.ErrRedeemFailed) {
-			common.ApiErrorI18n(c, i18n.MsgRedeemFailed)
-			return
-		}
-		common.ApiError(c, err)
+		// 不向用户暴露兑换失败的细分原因，避免攻击者根据错误类型判断兑换码状态。
+		common.ApiErrorI18n(c, i18n.MsgRedeemFailed)
+		logger.LogError(c, fmt.Sprintf("failed to redeem key %s for user %d: %s", req.Key, id, err.Error()))
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -1830,14 +1878,13 @@ func UpdateUserSetting(c *gin.Context) {
 		upstreamModelUpdateNotifyEnabled = *req.UpstreamModelUpdateNotifyEnabled
 	}
 
-	// 构建设置
-	settings := dto.UserSetting{
-		NotifyType:                       req.QuotaWarningType,
-		QuotaWarningThreshold:            req.QuotaWarningThreshold,
-		UpstreamModelUpdateNotifyEnabled: upstreamModelUpdateNotifyEnabled,
-		AcceptUnsetRatioModel:            req.AcceptUnsetModelRatioModel,
-		RecordIpLog:                      req.RecordIpLog,
-	}
+	// 构建设置：必须完整保留既有的管理员与系统配置（如用户专属模型按次价格规则、用户分组倍率、禁用分组、专属渠道、侧边栏等）
+	settings := existingSettings
+	settings.NotifyType = req.QuotaWarningType
+	settings.QuotaWarningThreshold = req.QuotaWarningThreshold
+	settings.UpstreamModelUpdateNotifyEnabled = upstreamModelUpdateNotifyEnabled
+	settings.AcceptUnsetRatioModel = req.AcceptUnsetModelRatioModel
+	settings.RecordIpLog = req.RecordIpLog
 
 	// 如果是webhook类型,添加webhook相关设置
 	if req.QuotaWarningType == dto.NotifyTypeWebhook {
@@ -1870,8 +1917,7 @@ func UpdateUserSetting(c *gin.Context) {
 	}
 
 	// 更新用户设置
-	user.SetSetting(settings)
-	if err := user.Update(false); err != nil {
+	if err := model.UpdateUserSetting(user.Id, settings); err != nil {
 		common.ApiErrorI18n(c, i18n.MsgUpdateFailed)
 		return
 	}
