@@ -217,15 +217,14 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 
 func ListModels(c *gin.Context, modelType int) {
 	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
-	if !acceptUnsetRatioModel {
-		userId := c.GetInt("id")
-		if userId > 0 {
-			userSettings, _ := model.GetUserSetting(userId, false)
-			if userSettings.AcceptUnsetRatioModel {
-				acceptUnsetRatioModel = true
-			}
+	var userSettings dto.UserSetting
+	if userId := c.GetInt("id"); userId > 0 {
+		userSettings, _ = model.GetUserSetting(userId, false)
+		if !acceptUnsetRatioModel && userSettings.AcceptUnsetRatioModel {
+			acceptUnsetRatioModel = true
 		}
 	}
+	pricedByGroup := buildUserPerCallPricedModelsByGroup(userSettings)
 
 	userModelNames := make([]string, 0)
 	groups, err := getModelListGroups(c)
@@ -248,18 +247,32 @@ func ListModels(c *gin.Context, modelType int) {
 			tokenModelLimit = map[string]bool{}
 		}
 	}
-	models := service.GetGroupsEnabledModels(ownerGroups)
-	for _, modelName := range models {
-		if modelLimitEnable {
-			matchingName := ratio_setting.RoutingMatchModelName(modelName)
-			if !tokenModelLimit[modelName] && !tokenModelLimit[matchingName] {
+
+	seen := make(map[string]bool)
+	for _, g := range ownerGroups {
+		groupModels := service.GetGroupsEnabledModels([]string{g})
+		pricedSet, hasPerCallRules := pricedByGroup[g]
+		for _, modelName := range groupModels {
+			if seen[modelName] {
 				continue
 			}
+			// 若该分组为该用户设置了「按次模型单独定价」，则只能拉取已设置价格的模型
+			if hasPerCallRules && !isModelInPricedSet(pricedSet, modelName) {
+				continue
+			}
+			if modelLimitEnable {
+				matchingName := ratio_setting.RoutingMatchModelName(modelName)
+				if !tokenModelLimit[modelName] && !tokenModelLimit[matchingName] {
+					continue
+				}
+			}
+			hasUserPrice := (hasPerCallRules && isModelInPricedSet(pricedSet, modelName)) || isUserGlobalPricedModel(userSettings, modelName)
+			if !acceptUnsetRatioModel && !hasUserPrice && !helper.HasModelBillingConfig(modelName) {
+				continue
+			}
+			seen[modelName] = true
+			userModelNames = append(userModelNames, modelName)
 		}
-		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
-			continue
-		}
-		userModelNames = append(userModelNames, modelName)
 	}
 
 	ownerByModel := map[string]string{}

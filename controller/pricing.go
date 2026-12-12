@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
@@ -128,6 +129,30 @@ func GetPricing(c *gin.Context) {
 	if !isAdmin {
 		usableGroup = service.GetUserUsableGroupsWithSetting(userSetting, group)
 		pricing = filterPricingByUsableGroups(pricing, usableGroup)
+		// 若用户在某分组配置了「按次模型单独定价」，则该分组只允许展示已设置价格的模型
+		pricedByGroup := buildUserPerCallPricedModelsByGroup(userSetting)
+		if len(pricedByGroup) > 0 {
+			restricted := make([]model.Pricing, 0, len(pricing))
+			for _, item := range pricing {
+				keptGroups := make([]string, 0, len(item.EnableGroup))
+				for _, g := range item.EnableGroup {
+					if pricedSet, hasPerCallRules := pricedByGroup[g]; hasPerCallRules {
+						if isModelInPricedSet(pricedSet, item.ModelName) {
+							keptGroups = append(keptGroups, g)
+						}
+					} else {
+						keptGroups = append(keptGroups, g)
+					}
+				}
+				if len(keptGroups) == 0 {
+					continue
+				}
+				itemCopy := item
+				itemCopy.EnableGroup = keptGroups
+				restricted = append(restricted, itemCopy)
+			}
+			pricing = restricted
+		}
 		// check groupRatio contains usableGroup
 		for group := range ratio_setting.GetGroupRatioCopy() {
 			if _, ok := usableGroup[group]; !ok {
@@ -140,6 +165,16 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 	pricing = applyUserModelPriceRules(pricing, userSetting, group)
+	// 非管理员不展示任何未配置计费规则的模型（无倍率、无单次价且无用户专属定价）
+	if !isAdmin && !operation_setting.SelfUseModeEnabled {
+		billed := make([]model.Pricing, 0, len(pricing))
+		for _, item := range pricing {
+			if item.ModelRatio > 0 || item.ModelPrice > 0 || len(item.UserGroupPrices) > 0 {
+				billed = append(billed, item)
+			}
+		}
+		pricing = billed
+	}
 
 	c.JSON(200, gin.H{
 		"success":            true,
