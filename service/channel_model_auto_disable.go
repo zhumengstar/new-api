@@ -14,9 +14,13 @@ import (
 )
 
 const (
-	channelModelProbeInterval     = 3 * time.Minute
-	channelModelFailWindow        = 10 * time.Minute
-	channelModelMinFailToDisable  = 5
+	channelModelProbeInterval         = 3 * time.Minute
+	channelModelFailWindow            = 10 * time.Minute
+	channelModelMinFailToDisable      = 5
+	channelModelBurstWindow           = 5 * time.Minute
+	channelModelConsecutiveToDisable  = 8
+	channelModelMinSamplesForFailRate = 15
+	channelModelFailRateThreshold     = 0.65
 )
 
 var (
@@ -32,14 +36,18 @@ type autoDisableModelKey struct {
 }
 
 type channelModelFailState struct {
-	count       int
-	firstFailAt int64
-	lastFailAt  int64
+	count            int
+	consecutiveCount int
+	okCount          int
+	firstFailAt      int64
+	windowStartAt    int64
+	lastFailAt       int64
 }
 
 var (
 	channelModelFailMu    sync.Mutex
 	channelModelFailStats = make(map[autoDisableModelKey]channelModelFailState)
+	channelModelCanarySet = make(map[autoDisableModelKey]int64) // 半开金丝雀探测态：放行真实用户请求测活
 )
 
 // RegisterChannelModelProbeFunc 注册渠道单模型测活回调，供 3 分钟定期测活恢复协程调用
@@ -203,14 +211,28 @@ func ShouldTrackFrequentModelError(err *types.NewAPIError) bool {
 	return err.StatusCode >= 400 || isHardModelFailure(err)
 }
 
-// RecordChannelModelSuccess 记录单模型请求成功，清零其连续失败计数
+// RecordChannelModelSuccess 记录单模型请求成功：清零连续失败计数、解除金丝雀探测态并累计滑窗成功数
 func RecordChannelModelSuccess(channelId int, modelName string) {
 	modelName = strings.TrimSpace(modelName)
 	if channelId <= 0 || modelName == "" {
 		return
 	}
+	now := time.Now().Unix()
+	key := autoDisableModelKey{channelId: channelId, modelName: modelName}
+	burstSec := int64(channelModelBurstWindow / time.Second)
+
 	channelModelFailMu.Lock()
-	delete(channelModelFailStats, autoDisableModelKey{channelId: channelId, modelName: modelName})
+	delete(channelModelCanarySet, key)
+	state, exists := channelModelFailStats[key]
+	if !exists || state.windowStartAt == 0 || (now-state.windowStartAt) > burstSec {
+		delete(channelModelFailStats, key)
+	} else {
+		state.consecutiveCount = 0
+		state.firstFailAt = 0
+		state.count = 0
+		state.okCount++
+		channelModelFailStats[key] = state
+	}
 	channelModelFailMu.Unlock()
 }
 
@@ -235,24 +257,68 @@ func AutoDisableChannelOrModel(channelError types.ChannelError, modelName string
 	now := time.Now().Unix()
 	key := autoDisableModelKey{channelId: channelError.ChannelId, modelName: modelName}
 	shouldDisable := false
+	disableTag := ""
 	windowSec := int64(channelModelFailWindow / time.Second)
+	burstSec := int64(channelModelBurstWindow / time.Second)
 
 	channelModelFailMu.Lock()
+	// 1. 半开金丝雀探测态：放行后的真实用户请求若再次失败，立即重新红色禁用
+	if canaryAt, inCanary := channelModelCanarySet[key]; inCanary {
+		delete(channelModelCanarySet, key)
+		if now-canaryAt <= int64((15*time.Minute)/time.Second) {
+			shouldDisable = true
+			disableTag = "金丝雀真实请求测活失败，重新红色禁用"
+		}
+	}
+
 	state, exists := channelModelFailStats[key]
-	if !exists || state.firstFailAt == 0 {
+	if !exists || (state.windowStartAt == 0) || (now-state.windowStartAt) > burstSec {
+		// 重置 5 分钟滑窗统计，同时保留原有 10 分钟连续无成功状态
+		prevFirstFail := int64(0)
+		prevCount := 0
+		prevConsec := 0
+		if exists {
+			prevFirstFail = state.firstFailAt
+			prevCount = state.count
+			prevConsec = state.consecutiveCount
+		}
 		state = channelModelFailState{
-			count:       1,
-			firstFailAt: now,
-			lastFailAt:  now,
+			count:            prevCount + 1,
+			consecutiveCount: prevConsec + 1,
+			okCount:          0,
+			firstFailAt:      prevFirstFail,
+			windowStartAt:    now,
+			lastFailAt:       now,
+		}
+		if state.firstFailAt == 0 {
+			state.firstFailAt = now
 		}
 	} else {
 		state.count++
+		state.consecutiveCount++
+		if state.firstFailAt == 0 {
+			state.firstFailAt = now
+		}
 		state.lastFailAt = now
 	}
 
-	// 必须满足：连续无任何成功已持续 >= 10 分钟，且累计报错 >= 5 次（任意成功都会通过 RecordChannelModelSuccess 清零状态）
-	if state.count >= channelModelMinFailToDisable && (now-state.firstFailAt) >= windowSec {
-		shouldDisable = true
+	if !shouldDisable {
+		total := state.consecutiveCount + state.okCount
+		failRate := float64(state.consecutiveCount) / float64(max(total, 1))
+		switch {
+		case state.consecutiveCount >= channelModelConsecutiveToDisable:
+			shouldDisable = true
+			disableTag = fmt.Sprintf("连续报错 %d 次触发红色禁用", state.consecutiveCount)
+		case total >= channelModelMinSamplesForFailRate && failRate >= channelModelFailRateThreshold:
+			shouldDisable = true
+			disableTag = fmt.Sprintf("5分钟滑窗高失败率 %.0f%% (%d/%d) 触发红色禁用", failRate*100, state.consecutiveCount, total)
+		case state.count >= channelModelMinFailToDisable && (now-state.firstFailAt) >= windowSec:
+			shouldDisable = true
+			disableTag = "连续10分钟以上全报错无成功触发红色禁用"
+		}
+	}
+
+	if shouldDisable {
 		delete(channelModelFailStats, key)
 	} else {
 		if len(channelModelFailStats) > 8192 {
@@ -270,6 +336,9 @@ func AutoDisableChannelOrModel(channelError types.ChannelError, modelName string
 		return
 	}
 
+	if disableTag != "" {
+		reason = disableTag + ": " + reason
+	}
 	if _, _, _, disableErr := model.AutoDisableChannelModel(channelError.ChannelId, modelName, reason); disableErr != nil {
 		common.SysError(fmt.Sprintf("[ModelAutoDisable] channel #%d model %s failed: %v", channelError.ChannelId, modelName, disableErr))
 	}
@@ -290,13 +359,6 @@ func ProbeAndRecoverChannelModels(ctx context.Context) (int, int) {
 	}
 	if len(due) == 0 {
 		return 0, 0
-	}
-
-	probeFn := getChannelModelProbeFunc()
-	if probeFn == nil {
-		// 兜底：若未注册测活回调，按旧逻辑恢复
-		n, _ := model.RecoverExpiredChannelModels()
-		return n, 0
 	}
 
 	var (
@@ -343,34 +405,18 @@ func ProbeAndRecoverChannelModels(ctx context.Context) (int, int) {
 				return
 			}
 
-			perCall := isChannelModelPerCall(ch, item.Model)
-			// 3. 按次计费模型每次测活都会产生真实扣费，只有确认已停用超过 30 分钟以上才允许低频测活
-			if perCall && (time.Now().Unix()-item.DisabledAt) < int64((30*time.Minute)/time.Second) {
-				nextAt := item.DisabledAt + int64((30*time.Minute)/time.Second)
-				_ = model.BumpChannelModelProbeFailed(item.ChannelId, item.Model, "", item.StrikeCount, nextAt)
+			// 3. 定时到期后不再发起花钱的假请求自测，而是直接放行真实用户请求做金丝雀测活（0 额外测试费用）：
+			//    - 若下一笔真实请求成功 → RecordChannelModelSuccess 彻底恢复正常
+			//    - 若下一笔真实请求失败 → AutoDisableChannelOrModel 立即再次红色禁用并指数退避
+			if recErr := model.RecoverChannelModel(item.ChannelId, item.Model); recErr != nil {
+				common.SysError(fmt.Sprintf("[ModelAutoEnable] 渠道 #%d 模型 %s 金丝雀放行失败: %v", item.ChannelId, item.Model, recErr))
 				return
 			}
-
-			probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			probeErr := probeFn(probeCtx, item.ChannelId, item.Model)
-			cancel()
-
-			if probeErr == nil {
-				if recErr := model.RecoverChannelModel(item.ChannelId, item.Model); recErr != nil {
-					common.SysError(fmt.Sprintf("[ModelAutoEnable] 渠道 #%d 模型 %s 恢复失败: %v", item.ChannelId, item.Model, recErr))
-					return
-				}
-				recovered.Add(1)
-				common.SysLog(fmt.Sprintf("[ModelAutoEnable] 渠道 #%d 模型 %s 定期测活通过，已自动恢复启用", item.ChannelId, item.Model))
-				return
-			}
-
-			stillFail.Add(1)
-			nextStrike := item.StrikeCount + 1
-			cooldown := model.NextProbeCooldown(nextStrike, perCall, probeErr.Error())
-			nextAt := time.Now().Unix() + int64(cooldown/time.Second)
-			_ = model.BumpChannelModelProbeFailed(item.ChannelId, item.Model, probeErr.Error(), nextStrike, nextAt)
-			common.SysLog(fmt.Sprintf("[ModelAutoProbeFailed] 渠道 #%d 模型 %s 测活未通过 (strike=%d, per_call=%v)，%v 后再次测活；原因: %s", item.ChannelId, item.Model, nextStrike, perCall, cooldown, probeErr.Error()))
+			channelModelFailMu.Lock()
+			channelModelCanarySet[autoDisableModelKey{channelId: item.ChannelId, modelName: item.Model}] = time.Now().Unix()
+			channelModelFailMu.Unlock()
+			recovered.Add(1)
+			common.SysLog(fmt.Sprintf("[ModelAutoEnable] 渠道 #%d 模型 %s 冷却到期，已放行真实用户请求做金丝雀测活（0自测费）", item.ChannelId, item.Model))
 		}()
 	}
 
@@ -435,6 +481,6 @@ func StartChannelModelAutoRecovery() {
 				_, _ = ProbeAndRecoverChannelModels(context.Background())
 			}
 		}()
-		common.SysLog("channel model auto-recovery probe worker started (backoff=10m..6h, per_call=30m..12h, tick=60s)")
+		common.SysLog("channel model auto-recovery canary worker started (canary_real_traffic, backoff=10m..6h, tick=60s)")
 	})
 }
