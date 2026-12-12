@@ -399,13 +399,19 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 			needRecordIp = true
 		}
 	}
+	estimatedPromptTokens := 0
+	if c != nil {
+		if est := c.GetInt("routing_estimated_input_tokens"); est > 0 {
+			estimatedPromptTokens = est
+		}
+	}
 	log := &Log{
 		UserId:           userId,
 		Username:         username,
 		CreatedAt:        common.GetTimestamp(),
 		Type:             LogTypeError,
 		Content:          content,
-		PromptTokens:     0,
+		PromptTokens:     estimatedPromptTokens,
 		CompletionTokens: 0,
 		TokenName:        tokenName,
 		ModelName:        modelName,
