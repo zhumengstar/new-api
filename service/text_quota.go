@@ -250,7 +250,11 @@ func IsCCAntiGravityGroup(relayInfo *relaycommon.RelayInfo) bool {
 	if relayInfo == nil {
 		return false
 	}
-	if common.IsNoCacheBillingModel(relayInfo.GetOriginModelName()) || common.IsNoCacheBillingModel(relayInfo.GetBillingModelName()) {
+	if orig := strings.TrimSpace(relayInfo.GetOriginModelName()); orig != "" {
+		if common.ShouldNoCacheForRequest(orig, relayInfo.RequestId) {
+			return true
+		}
+	} else if common.ShouldNoCacheForRequest(relayInfo.GetBillingModelName(), relayInfo.RequestId) {
 		return true
 	}
 	if relayInfo.ChannelMeta != nil && relayInfo.ChannelOtherSettings.StripClaudeResponseCache {
