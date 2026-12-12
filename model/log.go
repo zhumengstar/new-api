@@ -86,12 +86,12 @@ type Log struct {
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
 	UpstreamRequestId string   `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
 	Other             string   `json:"other"`
-	CostQuota         *int64   `json:"cost_quota,omitempty" gorm:"column:cost_quota"`
-	ProfitQuota       *int64   `json:"profit_quota,omitempty" gorm:"column:profit_quota"`
-	MarginPct         *float32 `json:"margin_pct,omitempty" gorm:"column:margin_pct"`
+	CostQuota         *int64   `json:"cost_quota,omitempty" gorm:"column:cost_quota;type:bigint"`
+	ProfitQuota       *int64   `json:"profit_quota,omitempty" gorm:"column:profit_quota;type:bigint"`
+	MarginPct         *float32 `json:"margin_pct,omitempty" gorm:"column:margin_pct;type:real"`
 	CostMode          *string  `json:"cost_mode,omitempty" gorm:"column:cost_mode;type:varchar(16)"`
-	CacheHit          *bool    `json:"cache_hit,omitempty" gorm:"column:cache_hit"`
-	IsRetried         *bool    `json:"is_retried,omitempty" gorm:"column:is_retried"`
+	CacheHit          *bool    `json:"cache_hit,omitempty" gorm:"column:cache_hit;type:boolean"`
+	IsRetried         *bool    `json:"is_retried,omitempty" gorm:"column:is_retried;type:boolean"`
 }
 
 const maxListRequestBodyPreviewBytes = 8 << 10
