@@ -73,7 +73,7 @@ wait_healthy 3006 BLUE
 
 echo "[4/7] Switching nginx traffic 3005 -> 3006 (both containers alive)..."
 sed -i "s/127.0.0.1:3005/127.0.0.1:3006/g" "${NGINX_UPSTREAM}"
-nginx -s reload || systemctl reload nginx
+nginx -t && nginx -s reload
 sleep 2
 
 drain_port 3005 new-api-green
@@ -91,7 +91,7 @@ wait_healthy 3005 GREEN
 
 echo "[6/7] Switching nginx traffic 3006 -> 3005 (both containers alive)..."
 sed -i "s/127.0.0.1:3006/127.0.0.1:3005/g" "${NGINX_UPSTREAM}"
-nginx -s reload || systemctl reload nginx
+nginx -t && nginx -s reload
 sleep 2
 
 drain_port 3006 new-api-blue
