@@ -432,6 +432,11 @@ func resolveChannelEffectiveCostRatio(ch *Channel, group string) float64 {
 	return 1.0
 }
 
+// defaultPerCallThresholdBaseRatio 定义按次 min_input_tokens 与用户级 user_per_call_thresholds 的基准按量倍率。
+// 当剩余最便宜可用按量渠道倍率变化（如接入 0.10x 或 0.20x 故障后只剩 0.25x）时，
+// 有效阈值自动按 baseRatio / minNormalRatio 阶梯动态缩放。
+const defaultPerCallThresholdBaseRatio = 0.20
+
 func computeMultiStageThreshold(baseMinTokens int, minNormalRatio float64) int {
 	if baseMinTokens <= 0 {
 		return 0
@@ -440,8 +445,7 @@ func computeMultiStageThreshold(baseMinTokens int, minNormalRatio float64) int {
 		// 存在 0x 自建免成本按量渠道时，始终优先免费按量渠道
 		return 1 << 30
 	}
-	// min_input_tokens 以 0.1x 渠道为基准；当 0.1x 不可用/报错，剩余最便宜按量渠道为 0.18x/0.2x/0.25x 时自动按比例下调阈值
-	scaled := int(float64(baseMinTokens) * (0.10 / minNormalRatio))
+	scaled := int(float64(baseMinTokens) * (defaultPerCallThresholdBaseRatio / minNormalRatio))
 	if scaled < 1000 {
 		return 1000
 	}
@@ -643,18 +647,22 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			if rule != nil {
 				switch rule.Mode {
 				case "per_call":
+					effUserThresh := userThreshold
+					if hasUserThreshold && minNormalRatio >= 0 {
+						effUserThresh = computeMultiStageThreshold(userThreshold, minNormalRatio)
+					}
 					if rule.MinInputTokens > 0 && rule.StrictMinInput {
 						effThresh := rule.MinInputTokens
 						if minNormalRatio >= 0 {
 							effThresh = computeMultiStageThreshold(rule.MinInputTokens, minNormalRatio)
 						}
-						if hasUserThreshold && userThreshold > effThresh {
-							effThresh = userThreshold
+						if hasUserThreshold && effUserThresh > effThresh {
+							effThresh = effUserThresh
 						}
 						if estimatedInputTokens < effThresh {
 							continue
 						}
-					} else if hasUserThreshold && estimatedInputTokens < userThreshold {
+					} else if hasUserThreshold && estimatedInputTokens < effUserThresh {
 						nonStrictPerCallFallback = append(nonStrictPerCallFallback, chId)
 						continue
 					}
@@ -715,12 +723,16 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			effectiveThreshold = computeMultiStageThreshold(c.baseMinTokens, minNormalRatio)
 		}
 		if hasUserThreshold {
+			effUserThresh := userThreshold
+			if minNormalRatio >= 0 {
+				effUserThresh = computeMultiStageThreshold(userThreshold, minNormalRatio)
+			}
 			if c.strict {
-				if userThreshold > effectiveThreshold {
-					effectiveThreshold = userThreshold
+				if effUserThresh > effectiveThreshold {
+					effectiveThreshold = effUserThresh
 				}
 			} else {
-				effectiveThreshold = userThreshold
+				effectiveThreshold = effUserThresh
 			}
 		}
 		if estimatedInputTokens >= effectiveThreshold {
@@ -801,7 +813,7 @@ func HasMatchingPerCallChannelForInput(group string, modelName string, userId in
 	for _, baseMin := range perCallMinTokens {
 		eff := computeMultiStageThreshold(baseMin, minNormalRatio)
 		if hasUserThreshold {
-			eff = userThreshold
+			eff = computeMultiStageThreshold(userThreshold, minNormalRatio)
 		}
 		if estimatedInputTokens >= eff {
 			return true
