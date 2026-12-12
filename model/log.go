@@ -84,8 +84,14 @@ type Log struct {
 	Group             string `json:"group" gorm:"index"`
 	Ip                string `json:"ip" gorm:"index;default:''"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
-	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
-	Other             string `json:"other"`
+	UpstreamRequestId string   `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
+	Other             string   `json:"other"`
+	CostQuota         *int64   `json:"cost_quota,omitempty" gorm:"column:cost_quota"`
+	ProfitQuota       *int64   `json:"profit_quota,omitempty" gorm:"column:profit_quota"`
+	MarginPct         *float32 `json:"margin_pct,omitempty" gorm:"column:margin_pct"`
+	CostMode          *string  `json:"cost_mode,omitempty" gorm:"column:cost_mode;type:varchar(16)"`
+	CacheHit          *bool    `json:"cache_hit,omitempty" gorm:"column:cache_hit"`
+	IsRetried         *bool    `json:"is_retried,omitempty" gorm:"column:is_retried"`
 }
 
 const maxListRequestBodyPreviewBytes = 8 << 10
@@ -419,6 +425,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
 	}
+	populateLogPrecomputedFields(log)
 	err := createLog(log)
 	if err != nil {
 		logger.LogError(c, "failed to record log: "+err.Error())
@@ -483,6 +490,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
 	}
+	populateLogPrecomputedFields(log)
 	err := createLog(log)
 	if err != nil {
 		logger.LogError(c, "failed to record log: "+err.Error())

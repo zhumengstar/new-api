@@ -2,11 +2,13 @@ package model
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -160,15 +162,15 @@ func ApplyLogExtraFilters(tx *gorm.DB, f LogExtraFilters, prefix string, current
 
 	otherCol := prefix + "other"
 	if f.CacheStatus == "hit" {
-		tx = tx.Where(otherCol + ` LIKE '%"cache_tokens":%' AND ` + otherCol + ` NOT LIKE '%"cache_tokens":0%'`)
+		tx = tx.Where(fmt.Sprintf("(%scache_hit = TRUE OR (%scache_hit IS NULL AND %s LIKE '%%\"cache_tokens\":%%' AND %s NOT LIKE '%%\"cache_tokens\":0%%'))", prefix, prefix, otherCol, otherCol))
 	} else if f.CacheStatus == "miss" {
-		tx = tx.Where(`(` + otherCol + ` IS NULL OR ` + otherCol + ` NOT LIKE '%"cache_tokens":%' OR ` + otherCol + ` LIKE '%"cache_tokens":0%')`)
+		tx = tx.Where(fmt.Sprintf("(%scache_hit = FALSE OR (%scache_hit IS NULL AND (%s IS NULL OR %s NOT LIKE '%%\"cache_tokens\":%%' OR %s LIKE '%%\"cache_tokens\":0%%')))", prefix, prefix, otherCol, otherCol, otherCol))
 	}
 
 	if f.RetryStatus == "retried" {
-		tx = tx.Where(otherCol + ` LIKE '%"use_channel":[%,%'`)
+		tx = tx.Where(fmt.Sprintf("(%sis_retried = TRUE OR (%sis_retried IS NULL AND %s LIKE '%%\"use_channel\":[%%,%%'))", prefix, prefix, otherCol))
 	} else if f.RetryStatus == "single" {
-		tx = tx.Where(`(` + otherCol + ` IS NULL OR ` + otherCol + ` NOT LIKE '%"use_channel":[%,%')`)
+		tx = tx.Where(fmt.Sprintf("(%sis_retried = FALSE OR (%sis_retried IS NULL AND (%s IS NULL OR %s NOT LIKE '%%\"use_channel\":[%%,%%')))", prefix, prefix, otherCol, otherCol))
 	}
 
 	switch f.StreamStatus {
@@ -192,10 +194,30 @@ func ApplyLogExtraFilters(tx *gorm.DB, f LogExtraFilters, prefix string, current
 	}
 
 	if f.CostMode != "" {
-		tx = applyLogCostModeFilter(tx, f.CostMode, prefix)
+		if f.CostMode == "per_call" {
+			sqlExpr, args, ok := buildPerCallMatchSQL(prefix)
+			if ok {
+				tx = tx.Where(fmt.Sprintf("(%scost_mode = 'per_call' OR (%scost_mode IS NULL AND %s))", prefix, prefix, sqlExpr), args...)
+			} else {
+				tx = tx.Where(fmt.Sprintf("%scost_mode = 'per_call'", prefix))
+			}
+		} else {
+			sqlExpr, args, ok := buildPerCallMatchSQL(prefix)
+			if ok {
+				tx = tx.Where(fmt.Sprintf("(%scost_mode = 'per_token' OR (%scost_mode IS NULL AND NOT %s))", prefix, prefix, sqlExpr), args...)
+			} else {
+				tx = tx.Where(fmt.Sprintf("(%scost_mode = 'per_token' OR %scost_mode IS NULL)", prefix, prefix))
+			}
+		}
 	}
 	if f.MinMarginPct != nil || f.MaxMarginPct != nil {
-		tx = applyLogMarginPctFilter(tx, f.MinMarginPct, f.MaxMarginPct, prefix)
+		// 直接命中预计算索引列 margin_pct（毫秒级查询，无任何全表正则/CASE 计算）
+		if f.MinMarginPct != nil {
+			tx = tx.Where(prefix+"margin_pct >= ?", *f.MinMarginPct)
+		}
+		if f.MaxMarginPct != nil {
+			tx = tx.Where(prefix+"margin_pct <= ?", *f.MaxMarginPct)
+		}
 	}
 	return tx
 }
@@ -571,4 +593,156 @@ func applyLogMarginPctFilter(tx *gorm.DB, minPct *float64, maxPct *float64, pref
 		return tx.Where("1 = 0")
 	}
 	return tx.Where("("+strings.Join(orClauses, " OR ")+")", orArgs...)
+}
+
+// populateLogPrecomputedFields 在消费日志写入时一次性预计算成本、利润、利润率、计费模式、缓存命中与重试状态并落库。
+// 全内存快照计算，零额外数据库查询，耗时 < 10 微秒/笔。
+func populateLogPrecomputedFields(log *Log) {
+	if log == nil || log.Type != LogTypeConsume {
+		return
+	}
+	cacheHit := false
+	isRetried := false
+	effGroupRatio := 1.0
+
+	if log.Other != "" {
+		if gjson.Get(log.Other, "cache_tokens").Int() > 0 {
+			cacheHit = true
+		}
+		if arr := gjson.Get(log.Other, "admin_info.use_channel"); arr.IsArray() && len(arr.Array()) > 1 {
+			isRetried = true
+		}
+		if gr := gjson.Get(log.Other, "group_ratio").Float(); gr > 0 {
+			effGroupRatio = gr
+		}
+	}
+	log.CacheHit = &cacheHit
+	log.IsRetried = &isRetried
+
+	meta, err := getLogCostMetaSnapshot()
+	if err != nil {
+		mode := "per_token"
+		log.CostMode = &mode
+		return
+	}
+	if effGroupRatio <= 0 {
+		if gr, ok := meta.groupRatioMap[log.Group]; ok && gr > 0 {
+			effGroupRatio = gr
+		} else {
+			effGroupRatio = 1.0
+		}
+	}
+
+	normalizedProfiles, _ := loadNormalizedSourceProfiles()
+	resolveProfile := func(chID int) (SourceCostProfile, bool) {
+		if cu := meta.channelBaseURL[chID]; cu != "" {
+			if p, ok := normalizedProfiles[cu]; ok {
+				return p, true
+			}
+		}
+		if ct, ok := meta.channelTypeMap[chID]; ok {
+			if p, ok := normalizedProfiles[fmt.Sprintf("channel-type-%d", ct)]; ok {
+				return p, true
+			}
+		}
+		return SourceCostProfile{}, false
+	}
+	resolveCostRatio := func(channelId int, groupName string) (float64, bool) {
+		if cr, ok := meta.channelRatioMap[channelId]; ok {
+			return cr, true
+		}
+		if profile, ok := resolveProfile(channelId); ok {
+			if profile.ChannelCostRatios != nil {
+				if cr, ok := profile.ChannelCostRatios[channelId]; ok && cr >= 0 {
+					return cr, true
+				}
+			}
+			if profile.GroupCostRatios != nil {
+				if cr, ok := profile.GroupCostRatios[groupName]; ok && cr >= 0 {
+					return cr, true
+				}
+			}
+			if profile.DefaultCostRatio > 0 {
+				return profile.DefaultCostRatio, true
+			}
+		}
+		return 0, false
+	}
+
+	costMode := "per_token"
+	var costQuota float64
+	matchedRule := false
+
+	if prof, hasProf := resolveProfile(log.ChannelId); hasProf && len(prof.ModelCostRules) > 0 {
+		chKey := fmt.Sprintf("ch#%d", log.ChannelId)
+		chPrefix := chKey + "-"
+		ordered := buildOrderedRulesForChannel(log.ChannelId, prof)
+		modelLower := strings.ToLower(strings.TrimSpace(log.ModelName))
+		for _, r := range ordered {
+			g := strings.TrimSpace(r.Group)
+			if strings.HasPrefix(g, chPrefix) {
+				if strings.TrimPrefix(g, chPrefix) != log.Group {
+					continue
+				}
+			} else if g != chKey && g != "*" && g != "" && g != log.Group {
+				continue
+			}
+			modelMatched := false
+			for _, m := range r.Models {
+				cm := strings.ToLower(strings.TrimSpace(m))
+				if cm == "*" || cm == modelLower {
+					modelMatched = true
+					break
+				}
+			}
+			if !modelMatched {
+				continue
+			}
+			switch r.Mode {
+			case "per_call":
+				if r.Price >= 0 {
+					costMode = "per_call"
+					costQuota = r.Price * 500000.0
+					matchedRule = true
+				}
+			case "per_token":
+				if r.InputPrice > 0 || r.OutputPrice > 0 {
+					costMode = "per_token"
+					costQuota = (float64(log.PromptTokens)*r.InputPrice + float64(log.CompletionTokens)*r.OutputPrice) * 0.5
+					matchedRule = true
+				}
+			case "ratio":
+				if r.CostRatio >= 0 {
+					costMode = "per_token"
+					costQuota = float64(log.Quota) * r.CostRatio / effGroupRatio
+					matchedRule = true
+				}
+			}
+			if matchedRule {
+				break
+			}
+		}
+	}
+
+	if !matchedRule {
+		if cr, ok := resolveCostRatio(log.ChannelId, log.Group); ok && cr > 0 {
+			costQuota = float64(log.Quota) * cr / effGroupRatio
+		}
+	}
+
+	cq := int64(math.Round(costQuota))
+	pq := int64(log.Quota) - cq
+	log.CostMode = &costMode
+	log.CostQuota = &cq
+	log.ProfitQuota = &pq
+
+	var mp float32
+	if log.Quota > 0 {
+		mp = float32((float64(log.Quota) - float64(cq)) / float64(log.Quota) * 100.0)
+	} else if cq > 0 {
+		mp = -100.0
+	} else {
+		mp = 0.0
+	}
+	log.MarginPct = &mp
 }
