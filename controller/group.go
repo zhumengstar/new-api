@@ -80,9 +80,11 @@ func GetGroups(c *gin.Context) {
 func GetUserGroups(c *gin.Context) {
 	usableGroups := make(map[string]map[string]any)
 	userGroup := ""
-	userId := c.GetInt("id")
-	userGroup, _ = model.GetUserGroup(userId, false)
-	userSetting, _ := model.GetUserSetting(userId, false)
+	var userSetting dto.UserSetting
+	if userId := c.GetInt("id"); userId > 0 {
+		userGroup, _ = model.GetUserGroup(userId, false)
+		userSetting, _ = model.GetUserSetting(userId, false)
+	}
 	userUsableGroups := service.GetUserUsableGroupsWithSetting(userSetting, userGroup)
 	for groupName, _ := range ratio_setting.GetGroupRatioCopy() {
 		// UserUsableGroups contains the groups that the user can use
