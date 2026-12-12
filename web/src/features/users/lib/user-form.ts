@@ -316,13 +316,61 @@ export function transformFormDataToPayload(
  * through as-is (the backend already returns a full matrix); it is filled against
  * the catalog at render time in UsersMutateDrawer.
  */
+export function mergeAndSortPriceRules<
+  T extends { group: string; models: string[]; price: number },
+>(rules: T[]): T[] {
+  const map = new Map<string, T>()
+  for (const rule of rules) {
+    const group = (rule.group || '').trim()
+    const price = Number(rule.price)
+    if (!group || !Number.isFinite(price) || price < 0) continue
+    const key = `${group}::${Number(price.toFixed(8))}`
+    const existing = map.get(key)
+    if (existing) {
+      const seen = new Set(existing.models)
+      for (const m of rule.models || []) {
+        const trimmed = m.trim()
+        if (trimmed && !seen.has(trimmed)) {
+          existing.models.push(trimmed)
+          seen.add(trimmed)
+        }
+      }
+    } else {
+      const deduped: string[] = []
+      const seen = new Set<string>()
+      for (const m of rule.models || []) {
+        const trimmed = m.trim()
+        if (trimmed && !seen.has(trimmed)) {
+          deduped.push(trimmed)
+          seen.add(trimmed)
+        }
+      }
+      if (deduped.length > 0) {
+        map.set(key, {
+          ...rule,
+          group,
+          models: deduped,
+          price,
+        })
+      }
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    const g = a.group.localeCompare(b.group, 'zh-CN')
+    if (g !== 0) return g
+    return a.price - b.price
+  })
+}
+
 export function transformUserToFormDefaults(user: User): UserFormValues {
   const groups = (user.group || DEFAULT_GROUP)
     .split(',')
     .map((g) => g.trim())
     .filter(Boolean)
   const groupRatios = parseUserGroupRatios(user.setting)
-  const priceRules = parseUserModelPriceRules(user.setting, groups[0] || 'default')
+  const priceRules = mergeAndSortPriceRules(
+    parseUserModelPriceRules(user.setting, groups[0] || 'default')
+  )
   const disabledGroups = parseUserDisabledGroups(user.setting)
   const groupChannels = parseUserGroupChannels(user.setting)
   const channelModelRules = parseUserChannelModelRules(user.setting)

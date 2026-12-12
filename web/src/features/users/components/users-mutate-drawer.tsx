@@ -125,6 +125,7 @@ import {
   USER_FORM_DEFAULT_VALUES,
   transformFormDataToPayload,
   transformUserToFormDefaults,
+  mergeAndSortPriceRules,
   inferGroupFamily,
   sortGroupsByFamilyAndRatio,
 } from '../lib'
@@ -412,14 +413,17 @@ export function UsersMutateDrawer({
       toast.error(t('A model cannot have more than one price rule in the same group'))
       return
     }
-    form.setValue('user_model_price_rules', [
-      ...currentRules,
-      {
-        group: draftPriceGroup,
-        models: [...draftPriceModels],
-        price: priceNum,
-      },
-    ])
+    form.setValue(
+      'user_model_price_rules',
+      mergeAndSortPriceRules([
+        ...currentRules,
+        {
+          group: draftPriceGroup,
+          models: [...draftPriceModels],
+          price: priceNum,
+        },
+      ])
+    )
 
     // If the group is not yet assigned to the user, automatically add it
     const currentGroups = (form.getValues('group') || '')
@@ -456,6 +460,13 @@ export function UsersMutateDrawer({
       'user_model_price_rules',
       currentRules.map((item, i) => (i === index ? { ...item, price: newPrice } : item))
     )
+  }
+
+  const handleNormalizePriceRules = () => {
+    const currentRules = form.getValues('user_model_price_rules') || []
+    if (currentRules.length > 0) {
+      form.setValue('user_model_price_rules', mergeAndSortPriceRules(currentRules))
+    }
   }
 
   const handleStartEditRuleModels = (index: number) => {
@@ -511,8 +522,10 @@ export function UsersMutateDrawer({
 
     form.setValue(
       'user_model_price_rules',
-      currentRules.map((r, i) =>
-        i === index ? { ...r, models: [...editingRuleModels] } : r
+      mergeAndSortPriceRules(
+        currentRules.map((r, i) =>
+          i === index ? { ...r, models: [...editingRuleModels] } : r
+        )
       )
     )
 
@@ -678,7 +691,7 @@ export function UsersMutateDrawer({
           .filter((rule) => rule.models.length > 0)
       }
 
-      finalData.user_model_price_rules = finalPriceRules
+      finalData.user_model_price_rules = mergeAndSortPriceRules(finalPriceRules)
 
       // 确保用户配置的所有非公开分组（包括倍率和按次专属定价中的分组）都包含在 group 列表中
       const currentSelectedGroups = (finalData.group || '')
@@ -1521,30 +1534,31 @@ export function UsersMutateDrawer({
                         )}
                       </div>
 
-                      <div className='rounded-xl border border-border/80 p-3.5 space-y-3.5 bg-card/50'>
-                        {/* Layer 1: Target Group */}
-                        <div className='space-y-1.5'>
-                          <div className='flex items-center justify-between'>
-                            <Label className='text-[11px] font-medium text-muted-foreground'>
-                              {t('Target Group')}
-                            </Label>
-                            {draftPriceGroup && (
-                              <span className='text-[10px] text-muted-foreground font-mono'>
-                                {availableModelsForGroup.length} {t('个可用模型')}
-                              </span>
-                            )}
-                          </div>
-                          <Select
-                            value={draftPriceGroup || undefined}
-                            onValueChange={(val) => {
-                              setDraftPriceGroup(val || '')
-                              setDraftPriceModels([])
-                              setDraftModelPrice('')
-                            }}
-                          >
-                            <SelectTrigger className='h-9 text-xs w-full bg-background'>
-                              <SelectValue placeholder={t('Select Group')} />
-                            </SelectTrigger>
+                      <div className='rounded-lg border border-border/80 p-2.5 space-y-2 bg-card/50'>
+                        {/* Layer 1: Target Group & Price & Add Action (compact) */}
+                        <div className='grid grid-cols-1 sm:grid-cols-12 gap-2 items-end'>
+                          <div className='space-y-1 sm:col-span-5'>
+                            <div className='flex items-center justify-between'>
+                              <Label className='text-[11px] font-medium text-muted-foreground'>
+                                {t('Target Group')}
+                              </Label>
+                              {draftPriceGroup && (
+                                <span className='text-[10px] text-muted-foreground font-mono'>
+                                  {availableModelsForGroup.length} {t('个可用模型')}
+                                </span>
+                              )}
+                            </div>
+                            <Select
+                              value={draftPriceGroup || undefined}
+                              onValueChange={(val) => {
+                                setDraftPriceGroup(val || '')
+                                setDraftPriceModels([])
+                                setDraftModelPrice('')
+                              }}
+                            >
+                              <SelectTrigger className='h-8 text-xs w-full bg-background'>
+                                <SelectValue placeholder={t('Select Group')} />
+                              </SelectTrigger>
                             <SelectContent
                               alignItemWithTrigger={false}
                               className='w-auto min-w-[280px] max-w-[min(460px,calc(100vw-2rem))] p-1 shadow-lg'
@@ -1593,10 +1607,63 @@ export function UsersMutateDrawer({
                               </SelectGroup>
                             </SelectContent>
                           </Select>
+                          </div>
+
+                          <div className='space-y-1 sm:col-span-7'>
+                            <div className='flex items-center justify-between'>
+                              <Label className='text-[11px] font-medium text-muted-foreground'>
+                                {t('Dedicated Price')}
+                              </Label>
+                              {singleSelectedModelMeta && singleSelectedModelMeta.has_global_price && (
+                                <button
+                                  type='button'
+                                  onClick={handleUseReferencePrice}
+                                  className='text-[10px] text-primary hover:underline cursor-pointer flex items-center gap-1 transition-colors'
+                                  title={t('Click to fill system reference price')}
+                                >
+                                  <span>${singleSelectedModelMeta.price}/{t('call')}</span>
+                                  <span className='text-[9px] px-1 rounded bg-primary/10 font-medium'>{t('Fill')}</span>
+                                </button>
+                              )}
+                            </div>
+                            <div className='flex items-center gap-1.5'>
+                              <div className='relative flex-1'>
+                                <span className='absolute left-2 top-1/2 -translate-y-1/2 text-xs font-semibold text-muted-foreground'>
+                                  $
+                                </span>
+                                <Input
+                                  type='number'
+                                  min='0'
+                                  step='0.001'
+                                  className='h-8 pl-5 pr-10 text-xs font-mono bg-background'
+                                  placeholder={t('Price/call')}
+                                  value={draftModelPrice}
+                                  onChange={(e) => setDraftModelPrice(e.target.value)}
+                                />
+                                <span className='absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-muted-foreground font-mono'>
+                                  /{t('call')}
+                                </span>
+                              </div>
+                              <Button
+                                type='button'
+                                size='sm'
+                                className='h-8 px-2.5 text-xs shrink-0'
+                                disabled={
+                                  !draftPriceGroup ||
+                                  draftPriceModels.length === 0 ||
+                                  draftModelPrice === ''
+                                }
+                                onClick={handleAddPriceRule}
+                              >
+                                <Plus className='mr-1 h-3.5 w-3.5' />
+                                {t('Add Rule')}
+                              </Button>
+                            </div>
+                          </div>
                         </div>
 
                         {/* Layer 2: Models Selection */}
-                        <div className='space-y-1.5'>
+                        <div className='space-y-1'>
                           <div className='flex items-center justify-between'>
                             <Label className='text-[11px] font-medium text-muted-foreground'>
                               {t('Per-call Models')}
@@ -1666,64 +1733,10 @@ export function UsersMutateDrawer({
                                   ? t('No models available in this group')
                                   : t('Select one or more models')
                             }
-                            className='min-h-9 text-xs bg-background w-full'
+                            className='min-h-8 text-xs bg-background w-full'
                             maxVisibleChips={3}
                             copyChipOnClick={true}
                           />
-                        </div>
-
-                        {/* Layer 3: Price & Add Action */}
-                        <div className='pt-0.5 space-y-1.5'>
-                          <div className='flex items-center justify-between'>
-                            <Label className='text-[11px] font-medium text-muted-foreground'>
-                              {t('Dedicated Price')}
-                            </Label>
-                            {singleSelectedModelMeta && singleSelectedModelMeta.has_global_price && (
-                              <button
-                                type='button'
-                                onClick={handleUseReferencePrice}
-                                className='text-[10px] text-primary hover:underline cursor-pointer flex items-center gap-1 transition-colors'
-                                title={t('Click to fill system reference price')}
-                              >
-                                <span>{t('System reference:')} ${singleSelectedModelMeta.price}/{t('call')}</span>
-                                <span className='text-[9px] px-1 py-0.2 rounded bg-primary/10 font-medium'>{t('Fill')}</span>
-                              </button>
-                            )}
-                          </div>
-                          <div className='flex items-center gap-2'>
-                            <div className='relative flex-1'>
-                              <span className='absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-muted-foreground'>
-                                $
-                              </span>
-                              <Input
-                                type='number'
-                                min='0'
-                                step='0.001'
-                                className='h-9 pl-6 pr-12 text-xs font-mono bg-background'
-                                placeholder={t('Price/call')}
-                                value={draftModelPrice}
-                                onChange={(e) => setDraftModelPrice(e.target.value)}
-                              />
-                              <span className='absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] text-muted-foreground font-mono'>
-                                /{t('call')}
-                              </span>
-                            </div>
-
-                            <Button
-                              type='button'
-                              size='sm'
-                              className='h-9 px-4 shrink-0'
-                              disabled={
-                                !draftPriceGroup ||
-                                draftPriceModels.length === 0 ||
-                                draftModelPrice === ''
-                              }
-                              onClick={handleAddPriceRule}
-                            >
-                              <Plus className='mr-1.5 h-3.5 w-3.5' />
-                              {t('Add Rule')}
-                            </Button>
-                          </div>
                         </div>
 
                         {/* Configured Rules list */}
@@ -1739,7 +1752,7 @@ export function UsersMutateDrawer({
                           }, 0)
 
                           return (
-                            <div className='space-y-2 border-t border-border/60 pt-3'>
+                            <div className='space-y-1.5 border-t border-border/60 pt-2'>
                               <div className='flex items-center justify-between text-[11px] font-medium text-muted-foreground'>
                                 <div className='flex items-center gap-1.5'>
                                   <span>
@@ -1783,7 +1796,7 @@ export function UsersMutateDrawer({
                                 )}
                               </div>
 
-                              <div className='space-y-2 max-h-60 overflow-y-auto pr-1'>
+                              <div className='space-y-1.5 max-h-72 overflow-y-auto pr-1'>
                                 {configuredRules.map((rule, idx) => {
                                   const isExpanded = !!expandedRuleIndices[idx]
                                   const isEditingThis = editingRuleIndex === idx
@@ -1900,7 +1913,7 @@ export function UsersMutateDrawer({
                                     <div
                                       key={`${rule.group}-${idx}`}
                                       className={cn(
-                                        'rounded-lg bg-background p-2.5 text-xs border shadow-2xs space-y-2 transition-colors',
+                                        'rounded-md bg-background px-2.5 py-1.5 text-xs border shadow-2xs space-y-1 transition-colors',
                                         hasInvalid
                                           ? 'border-amber-400/60 dark:border-amber-700/60 bg-amber-50/20 dark:bg-amber-950/10'
                                           : 'border-border/70 hover:border-border'
@@ -1937,16 +1950,16 @@ export function UsersMutateDrawer({
                                           )}
                                         </div>
 
-                                        <div className='flex items-center gap-1.5 shrink-0'>
-                                          <div className='relative w-24'>
-                                            <span className='absolute left-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground'>
+                                        <div className='flex items-center gap-1 shrink-0'>
+                                          <div className='relative w-28'>
+                                            <span className='absolute left-2 top-1/2 -translate-y-1/2 text-[11px] text-muted-foreground'>
                                               $
                                             </span>
                                             <Input
                                               type='number'
                                               min='0'
                                               step='0.001'
-                                              className='h-7 pl-5 pr-6 text-xs font-mono'
+                                              className='h-6 pl-4.5 pr-7 text-[11px] font-mono'
                                               value={rule.price}
                                               onChange={(e) => {
                                                 const val = Number(e.target.value)
@@ -1954,6 +1967,7 @@ export function UsersMutateDrawer({
                                                   handleUpdatePriceRule(idx, val)
                                                 }
                                               }}
+                                              onBlur={handleNormalizePriceRules}
                                             />
                                             <span className='absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] text-muted-foreground font-mono'>
                                               /{t('call')}
@@ -1963,21 +1977,21 @@ export function UsersMutateDrawer({
                                             type='button'
                                             variant='ghost'
                                             size='icon'
-                                            className='size-7 text-muted-foreground hover:text-primary'
+                                            className='size-6 text-muted-foreground hover:text-primary'
                                             title={t('编辑模型')}
                                             onClick={() => handleStartEditRuleModels(idx)}
                                           >
-                                            <Pencil className='h-3.5 w-3.5' />
+                                            <Pencil className='h-3 w-3' />
                                           </Button>
                                           <Button
                                             type='button'
                                             variant='ghost'
                                             size='icon'
-                                            className='size-7 text-muted-foreground hover:text-destructive'
+                                            className='size-6 text-muted-foreground hover:text-destructive'
                                             title={t('删除规则')}
                                             onClick={() => handleDeletePriceRule(idx)}
                                           >
-                                            <Trash2 className='h-3.5 w-3.5' />
+                                            <Trash2 className='h-3 w-3' />
                                           </Button>
                                         </div>
                                       </div>
