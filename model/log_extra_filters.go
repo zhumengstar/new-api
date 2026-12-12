@@ -369,7 +369,7 @@ func applyLogCostModeFilter(tx *gorm.DB, mode string, prefix string) *gorm.DB {
 
 // buildEffectiveGroupRatioSQL 优先取日志行真实的 other.group_ratio（已包含 user_group_ratio 专属折扣），
 // 缺失时回退到全局分组倍率，确保利润率百分比与前端单行展示的 (+XX%) 100% 一致！
-func buildEffectiveGroupRatioSQL(prefix string, meta *logCostMetaSnapshot) (string, []any) {
+func buildEffectiveGroupRatioSQL(prefix string, meta logChannelCostSnapshot) (string, []any) {
 	otherCol := prefix + "other"
 	groupCol := prefix + logGroupCol
 	var args []any
