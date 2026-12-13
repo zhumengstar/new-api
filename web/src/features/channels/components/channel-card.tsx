@@ -121,63 +121,64 @@ function ChannelCardComponent({
           </div>
         </div>
 
-        {/* Body: left column (id/name + quota, ratio, balance) paired with a right-aligned
-          column (priority/weight + response/test time). */}
-        <div className='flex items-start justify-between gap-3'>
-          {/* Left column */}
-          <div className='flex min-w-0 flex-1 flex-col gap-3 overflow-hidden'>
+        {/* Body: on mobile stack name full-width above a clean 2-col metrics grid;
+          on sm+ keep the classic two-column split layout. */}
+        <div className='flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between'>
+          {/* Left column (full width on mobile) */}
+          <div className='flex min-w-0 flex-1 flex-col gap-2.5 overflow-hidden'>
             <div className='min-w-0 text-sm'>
               {!isTagRow && (
                 <div className={labelClass}>
                   #{sensitiveVisible ? row.original.id : SENSITIVE_MASK}
                 </div>
               )}
-              {nameCell}
+              <div className='break-words'>{nameCell}</div>
             </div>
-            <div className='min-w-0'>
-              <div className={cn('mb-1', labelClass)}>
-                {fieldLabels.used_quota}
+            <div className='grid grid-cols-2 gap-x-3 gap-y-2.5 sm:flex sm:flex-col sm:gap-3'>
+              <div className='min-w-0'>
+                <div className={cn('mb-0.5 sm:mb-1', labelClass)}>
+                  {fieldLabels.used_quota}
+                </div>
+                <div className='min-w-0 overflow-hidden text-sm'>
+                  {usedQuotaCell ?? (
+                    <span className='text-muted-foreground'>-</span>
+                  )}
+                </div>
               </div>
-              <div className='min-w-0 overflow-hidden text-sm'>
-                {usedQuotaCell ?? (
-                  <span className='text-muted-foreground'>-</span>
-                )}
+              <div className='min-w-0'>
+                <div className={cn('mb-0.5 sm:mb-1', labelClass)}>
+                  {fieldLabels.channel_ratio}
+                </div>
+                <div className='min-w-0 overflow-hidden text-sm'>
+                  {channelRatioCell ?? (
+                    <span className='text-muted-foreground'>-</span>
+                  )}
+                </div>
               </div>
-            </div>
-            <div className='min-w-0'>
-              <div className={cn('mb-1', labelClass)}>
-                {fieldLabels.channel_ratio}
-              </div>
-              <div className='min-w-0 overflow-hidden text-sm'>
-                {channelRatioCell ?? (
-                  <span className='text-muted-foreground'>-</span>
-                )}
-              </div>
-            </div>
-            <div className='min-w-0'>
-              <div className={cn('mb-1', labelClass)}>
-                {fieldLabels.balance}
-              </div>
-              <div className='min-w-0 overflow-hidden text-sm'>
-                {balanceCell ?? (
-                  <span className='text-muted-foreground'>-</span>
-                )}
+              <div className='col-span-2 min-w-0 sm:col-span-1'>
+                <div className={cn('mb-0.5 sm:mb-1', labelClass)}>
+                  {fieldLabels.balance}
+                </div>
+                <div className='min-w-0 overflow-hidden text-sm'>
+                  {balanceCell ?? (
+                    <span className='text-muted-foreground'>-</span>
+                  )}
+                </div>
               </div>
             </div>
           </div>
 
-          {/* Right column (sits on the right, content left-aligned). A single
-            grid with content-sized columns keeps Priority/Weight and
-            Response/Last Tested aligned without wasting horizontal space. */}
-          <div className='grid shrink-0 grid-cols-[auto_auto] items-center gap-x-3 gap-y-1'>
+          {/* Right column: clean 2-col metrics grid on mobile (full width, easy to tap),
+            compact auto-sized grid on sm+. */}
+          <div className='bg-muted/20 grid shrink-0 grid-cols-2 items-center gap-x-3 gap-y-1.5 rounded-lg border border-border/50 p-2.5 sm:grid-cols-[auto_auto] sm:gap-y-1 sm:rounded-none sm:border-0 sm:bg-transparent sm:p-0'>
             <span className={labelClass}>{t('Priority')}</span>
             <span className={labelClass}>{t('Weight')}</span>
             <div className='flex justify-start'>{priorityCell}</div>
             <div className='flex justify-start'>{weightCell}</div>
-            <span className={cn('mt-2', labelClass)}>
+            <span className={cn('mt-1.5 sm:mt-2', labelClass)}>
               {fieldLabels.response_time}
             </span>
-            <span className={cn('mt-2', labelClass)}>
+            <span className={cn('mt-1.5 sm:mt-2', labelClass)}>
               {fieldLabels.test_time}
             </span>
             <div className='overflow-hidden text-sm'>
@@ -189,10 +190,10 @@ function ChannelCardComponent({
           </div>
         </div>
 
-        {/* Last row: groups span the full width, showing every group arranged in vertical column */}
+        {/* Last row: wrap groups cleanly on mobile to save vertical space */}
         <div className='min-w-0'>
           {groups.length > 0 ? (
-            <div className='flex flex-col items-start gap-1.5'>
+            <div className='flex flex-row flex-wrap items-start gap-1.5 sm:flex-col'>
               {groups.map((g) => {
                 const isAuto = g === 'auto'
                 const canEdit = isAdmin && !isAuto
