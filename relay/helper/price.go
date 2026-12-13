@@ -581,6 +581,39 @@ func EvaluateChannelCost(info *relaycommon.RelayInfo, channel *model.Channel, pr
 
 // ValidateChannelCostLimit 校验针对特定渠道的请求是否亏本
 func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channel, promptTokens int, optionalArgs ...interface{}) error {
+	// 对独立单渠道按次成本分组（如 GeminiEnterprise）：不做死板 token 限制，改为实时「只要不会亏本就放行」硬护栏
+	if info != nil && channel != nil && strings.EqualFold(strings.TrimSpace(info.UsingGroup), "GeminiEnterprise") {
+		originModel := info.GetOriginModelName()
+		if rule := model.ResolveChannelModelCostRule(channel, info.UsingGroup, originModel); rule != nil && rule.Mode == "per_call" && rule.Price > 0 {
+			if userPrice, ok := model.ResolveUserModelPerCallPrice(info.UserId, info.UsingGroup, originModel); ok {
+				if userPrice < rule.Price {
+					return fmt.Errorf("当前模型单次售价 ($%.4f) 低于通道成本 ($%.4f)，已拦截防亏本", userPrice, rule.Price)
+				}
+				return nil
+			}
+			// 按量付费用户：估算本笔最低营收（保守不计输出），只要 >= 通道按次成本就放行
+			estIn := promptTokens
+			if info.GetEstimatePromptTokens() > estIn {
+				estIn = info.GetEstimatePromptTokens()
+			}
+			gRatio := ratio_setting.GetGroupRatio(info.UsingGroup)
+			if gRatio <= 0 {
+				gRatio = 1.0
+			}
+			if u, err := model.GetUserCache(info.UserId); err == nil && u != nil {
+				gRatio = service.GetUserGroupRatioWithSetting(u.GetSetting(), u.Group, info.UsingGroup)
+			}
+			mRatio, _, _ := ratio_setting.GetModelRatio(originModel)
+			if mRatio <= 0 {
+				mRatio = 1.0
+			}
+			estUserRev := (float64(estIn) * (mRatio * 2.0) / 1_000_000.0) * gRatio
+			if estUserRev < rule.Price {
+				return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", estUserRev, rule.Price)
+			}
+			return nil
+		}
+	}
 	if !IsCCAntigravityPerCallGroup(info) {
 		return nil
 	}
