@@ -523,6 +523,42 @@ func IsGeminiPooledGroup(group string) bool {
 	return strings.Contains(strings.ToLower(strings.TrimSpace(group)), "gemini")
 }
 
+// ResolveUserModelPerCallPrice 获取指定用户在某分组某模型上的专属按次售价（USD/次）。
+func ResolveUserModelPerCallPrice(userId int, group string, modelName string) (float64, bool) {
+	if userId <= 0 || strings.TrimSpace(modelName) == "" {
+		return 0, false
+	}
+	u, err := GetUserCache(userId)
+	if err != nil || u == nil {
+		return 0, false
+	}
+	setting := u.GetSetting()
+	if len(setting.UserModelPriceRules) == 0 {
+		return 0, false
+	}
+	targetModel := strings.ToLower(strings.TrimSpace(modelName))
+	normTarget := strings.ToLower(strings.TrimSpace(ratio_setting.RoutingMatchModelName(modelName)))
+	for _, rule := range setting.UserModelPriceRules {
+		if rule.Price <= 0 || len(rule.Models) == 0 {
+			continue
+		}
+		rg := strings.TrimSpace(rule.Group)
+		if rg != "" && rg != "*" && rg != group {
+			continue
+		}
+		for _, m := range rule.Models {
+			lm := strings.ToLower(strings.TrimSpace(m))
+			if lm == "" {
+				continue
+			}
+			if lm == targetModel || lm == normTarget || lm == "*" {
+				return rule.Price, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func ResolveUserPerCallMinInputTokens(userId int, modelName string) (int, bool) {
 	if userId <= 0 {
 		return 0, false
@@ -643,6 +679,7 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		var breakEvenPerCallFallback []costCandidate
 		const fallbackUserRatioBaseline = 0.30
 		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, fallbackUserRatioBaseline)
+		userPerCallPrice, isUserPerCall := ResolveUserModelPerCallPrice(userId, group, modelName)
 
 		for _, chId := range channels {
 			ch, ok := channelsIDM[chId]
@@ -667,9 +704,14 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 							effThresh = effUserThresh
 						}
 						if effectiveInputForRouting < effThresh {
-							// 平时严格遵守 min_input_tokens；仅当所有按量渠道都已不可用即将报 503 时，
-							// 若预估用户营收 >= 按次单价（至少不亏钱），则加入兜底池挽回成交
-							if rule.Price > 0 && estUserRev >= rule.Price {
+							// 若用户本身是按次付费且渠道单价严格低于用户售价，仍允许按最低成本比价；
+							// 若用户是按量付费，仅在无可用按量渠道时作为不亏钱兜底
+							if isUserPerCall && rule.Price > 0 && rule.Price < userPerCallPrice {
+								estCost = rule.Price
+								allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
+								continue
+							}
+							if !isUserPerCall && rule.Price > 0 && estUserRev >= rule.Price {
 								breakEvenPerCallFallback = append(breakEvenPerCallFallback, costCandidate{chId: chId, cost: rule.Price})
 							}
 							continue
@@ -688,6 +730,11 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 				}
 			} else {
 				estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, resolveChannelEffectiveCostRatio(ch, group))
+			}
+			// 按次付费用户硬性防亏损护栏：任意渠道预估成本 >= 用户按次售价时直接排除
+			// 效果：小请求自动走更便宜的按量渠道（利润最大化），大请求自动走更便宜的按次渠道（封顶防亏损）
+			if isUserPerCall && estCost >= userPerCallPrice {
+				continue
 			}
 			allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
 		}
