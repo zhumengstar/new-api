@@ -156,48 +156,44 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
           compact={props.compactMobile}
           className={props.className}
           actions={
-            <div className='flex w-full flex-col gap-1.5'>
-              <div className='flex w-full flex-nowrap items-center justify-end gap-1 overflow-x-auto'>
-                {props.actionStart}
-                {props.showAutoRefresh !== false && (
-                  <AutoRefreshControl showManualButton />
-                )}
-                <DataTableViewOptions table={props.table} />
-              </div>
-              <div className='flex w-full flex-nowrap items-center gap-1.5 [&>*:first-child]:min-w-0 [&>*:first-child]:flex-1'>
-                {props.actionEnd}
-                <DrawerTrigger asChild>
-                  <Button
-                    type='button'
-                    variant='outline'
-                    size='sm'
-                    aria-label={t('Filter')}
-                    className={cn(
-                      'text-muted-foreground hover:text-foreground h-8 shrink-0 gap-1 px-2.5 text-xs font-normal',
-                      activeMobileFilterCount > 0 &&
-                        'border-primary/50 text-primary font-medium'
-                    )}
-                  >
-                    {t('Filter')}
-                    {activeMobileFilterCount > 0 && (
-                      <Badge className='ml-0.5 size-4 justify-center p-0 text-[10px] leading-none'>
-                        {activeMobileFilterCount}
-                      </Badge>
-                    )}
-                  </Button>
-                </DrawerTrigger>
+            <div className='flex min-w-0 flex-nowrap items-center gap-1.5 [&>*]:shrink-0'>
+              {props.actionStart}
+              {props.showAutoRefresh !== false && (
+                <AutoRefreshControl showManualButton />
+              )}
+              <DataTableViewOptions table={props.table} />
+              {props.actionEnd}
+              <DrawerTrigger asChild>
                 <Button
                   type='button'
+                  variant='outline'
                   size='sm'
-                  className='h-8 min-w-[60px] shrink-0 px-3 text-xs font-medium'
-                  onClick={props.onSearch}
-                  disabled={props.searchLoading}
-                  aria-busy={props.searchLoading}
+                  aria-label={t('Filter')}
+                  className={cn(
+                    'text-muted-foreground hover:text-foreground h-8 shrink-0 gap-1 px-2.5 text-xs font-normal whitespace-nowrap',
+                    activeMobileFilterCount > 0 &&
+                      'border-primary/50 text-primary font-medium'
+                  )}
                 >
-                  {props.searchLoading && <Loader2 className='mr-1 size-3 animate-spin' />}
-                  {t('Search')}
+                  {t('Filter')}
+                  {activeMobileFilterCount > 0 && (
+                    <Badge className='ml-0.5 size-4 justify-center p-0 text-[10px] leading-none'>
+                      {activeMobileFilterCount}
+                    </Badge>
+                  )}
                 </Button>
-              </div>
+              </DrawerTrigger>
+              <Button
+                type='button'
+                size='sm'
+                className='h-8 min-w-[56px] shrink-0 px-3 text-xs font-medium whitespace-nowrap'
+                onClick={props.onSearch}
+                disabled={props.searchLoading}
+                aria-busy={props.searchLoading}
+              >
+                {props.searchLoading && <Loader2 className='mr-1 size-3 animate-spin' />}
+                {t('Search')}
+              </Button>
             </div>
           }
         >

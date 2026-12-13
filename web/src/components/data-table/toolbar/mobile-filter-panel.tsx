@@ -46,37 +46,27 @@ export function DataTableMobileFilterPanel(
       open={open}
       onOpenChange={setOpen}
       className={cn(
-        'bg-card/50 flex min-w-0 flex-col rounded-lg border p-2.5',
-        open && (props.compact ? 'gap-2.5' : 'gap-2'),
+        'bg-card/50 flex min-w-0 flex-col rounded-lg border p-2',
+        open && 'gap-2',
         props.className
       )}
     >
       <CollapsibleContent>{props.children}</CollapsibleContent>
-      <div
-        className={cn(
-          props.compact
-            ? 'grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-2'
-            : 'flex items-center justify-end gap-1.5'
-        )}
-      >
+      <div className='flex min-w-0 flex-nowrap items-center gap-1.5'>
         <CollapsibleTrigger
           aria-label={open ? t('Collapse') : t('Expand')}
           render={
             <Button
               variant='ghost'
               size='icon'
-              className={cn(
-                'text-muted-foreground hover:text-foreground',
-                props.compact ? 'size-9' : 'mr-auto size-7'
-              )}
+              className='text-muted-foreground hover:text-foreground size-8 shrink-0'
             />
           }
         >
           <ChevronDown
             aria-hidden='true'
             className={cn(
-              'transition-transform duration-200',
-              props.compact ? 'size-4' : 'size-3.5',
+              'size-4 transition-transform duration-200',
               open && 'rotate-180'
             )}
           />
@@ -84,11 +74,7 @@ export function DataTableMobileFilterPanel(
         <div
           role='group'
           aria-label={t('Actions')}
-          className={cn(
-            'flex items-center justify-end gap-1.5',
-            props.compact &&
-              'min-w-0 flex-wrap [&>button]:h-auto [&>button]:min-h-9 [&>button]:max-w-full [&>button]:[overflow-wrap:anywhere] [&>button]:whitespace-normal'
-          )}
+          className='flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto'
         >
           {props.actions}
         </div>
