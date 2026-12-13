@@ -468,6 +468,50 @@ func seedChannelModelFailuresFromLogs() {
 	}
 }
 
+// RecordChannelModelHungTimeout 记录单模型长期挂起/空输出超时（completion_tokens=0 且耗时>=60s）：
+// - 单次超时 >= 120s 或 15 分钟内累计 >= 2 次 (>=60s)，立即触发模型级爆红禁用并交由定时金丝雀自动复活。
+var (
+	channelModelHungMu    sync.Mutex
+	channelModelHungStats = make(map[autoDisableModelKey][]int64)
+)
+
+func RecordChannelModelHungTimeout(channelId int, modelName string, useTimeSeconds int) {
+	if channelId <= 0 || strings.TrimSpace(modelName) == "" || useTimeSeconds < 60 {
+		return
+	}
+	now := time.Now().Unix()
+	key := autoDisableModelKey{channelId: channelId, modelName: modelName}
+	shouldDisable := useTimeSeconds >= 120
+	reason := fmt.Sprintf("长期空输出超时触发红色禁用: 耗时 %ds, 输出 0 token", useTimeSeconds)
+
+	if !shouldDisable {
+		channelModelHungMu.Lock()
+		prev := channelModelHungStats[key]
+		kept := prev[:0]
+		for _, ts := range prev {
+			if now-ts <= 15*60 {
+				kept = append(kept, ts)
+			}
+		}
+		kept = append(kept, now)
+		if len(kept) >= 2 {
+			shouldDisable = true
+			reason = fmt.Sprintf("15分钟内连续 %d 次空输出超时(>=60s)触发红色禁用: 最新耗时 %ds", len(kept), useTimeSeconds)
+			delete(channelModelHungStats, key)
+		} else {
+			channelModelHungStats[key] = kept
+		}
+		channelModelHungMu.Unlock()
+	}
+
+	if !shouldDisable {
+		return
+	}
+	if _, _, _, err := model.AutoDisableChannelModel(channelId, modelName, reason); err != nil {
+		common.SysError(fmt.Sprintf("[ModelAutoDisable] hung timeout channel #%d model %s failed: %v", channelId, modelName, err))
+	}
+}
+
 // StartChannelModelAutoRecovery 启动模型级自动禁用 3 分钟定期测活恢复协程（每 60 秒巡检到期项）
 func StartChannelModelAutoRecovery() {
 	channelModelRecoveryOnce.Do(func() {
