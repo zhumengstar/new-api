@@ -728,7 +728,15 @@ func populateLogPrecomputedFields(log *Log) {
 
 	if !matchedRule {
 		if cr, ok := resolveCostRatio(log.ChannelId, log.Group); ok && cr > 0 {
-			costQuota = float64(log.Quota) * cr / effGroupRatio
+			isUserPerCall := log.Other != "" && gjson.Get(log.Other, "model_price").Float() > 0
+			if isUserPerCall {
+				// 渠道本身是按量/倍率计费，用户侧是按次计费时，绝不能用 用户按次价 * 渠道倍率 伪造 "$0.003/次"
+				// 应按渠道真实按量单价计算实际 Token 成本
+				costMode = "per_token"
+				costQuota = estimateModelRatioCostUSD(log.ModelName, log.PromptTokens, log.CompletionTokens, cr) * 500000.0
+			} else {
+				costQuota = float64(log.Quota) * cr / effGroupRatio
+			}
 		}
 	}
 
