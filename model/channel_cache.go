@@ -678,7 +678,12 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		var nonStrictPerCallFallback []int
 		var breakEvenPerCallFallback []costCandidate
 		const fallbackUserRatioBaseline = 0.30
-		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, fallbackUserRatioBaseline)
+		// 按次兜底估算采用保守输出 token（<=300），防止高估历史 avgOut 导致小请求（如 270 / 7K / 13K）误进按次渠道倒挂
+		conservativeFallbackOut := avgOut
+		if conservativeFallbackOut > 300 {
+			conservativeFallbackOut = 300
+		}
+		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, fallbackUserRatioBaseline)
 		userPerCallPrice, isUserPerCall := ResolveUserModelPerCallPrice(userId, group, modelName)
 
 		for _, chId := range channels {
@@ -711,7 +716,7 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 								allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
 								continue
 							}
-							if !isUserPerCall && rule.Price > 0 && estUserRev >= rule.Price*1.15 {
+							if !isUserPerCall && rule.Price > 0 && estUserRev >= rule.Price*1.15 && (rule.MinInputTokens <= 0 || effectiveInputForRouting >= rule.MinInputTokens/2) {
 								breakEvenPerCallFallback = append(breakEvenPerCallFallback, costCandidate{chId: chId, cost: rule.Price})
 							}
 							continue

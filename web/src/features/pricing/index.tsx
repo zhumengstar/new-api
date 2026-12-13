@@ -55,20 +55,22 @@ export function Pricing() {
     usdExchangeRate,
   } = usePricingData()
 
-  // 默认只展示当天使用过的分组的模型（无论用户是否登录）；
-  // 非管理员后端已严格取交集，管理员在未显式选择其他分组时默认也只展示今日活跃分组。
+  // 广场分组按「或」关系：非管理员后端已返回 (已配置分组 ∪ 今日活跃分组)；
+  // 前端仅在未配置任何专属分组且有今日活跃分组时收窄默认展示，不隐藏已显式配置的分组。
   const todayActiveSet = useMemo(
     () => new Set(todayActiveGroups || []),
     [todayActiveGroups]
   )
   const displayModels = useMemo(() => {
     if (!models || models.length === 0) return []
-    if (todayActiveSet.size === 0) return models
-    const activeOnly = models.filter((m) =>
-      (m.enable_groups || []).some((g) => todayActiveSet.has(g))
+    const allowedSet = new Set(Object.keys(usableGroup || {}))
+    if (allowedSet.size === 0 && todayActiveSet.size === 0) return models
+    const merged = new Set([...allowedSet, ...todayActiveSet])
+    const matched = models.filter((m) =>
+      (m.enable_groups || []).some((g) => merged.has(g))
     )
-    return activeOnly.length > 0 ? activeOnly : models
-  }, [models, todayActiveSet])
+    return matched.length > 0 ? matched : models
+  }, [models, usableGroup, todayActiveSet])
 
   const {
     searchInput,
@@ -114,13 +116,10 @@ export function Pricing() {
   )
 
   const availableGroups = useMemo(() => {
-    const all = Object.keys(usableGroup || {}).filter(
+    return Object.keys(usableGroup || {}).filter(
       (g) => !EXCLUDED_GROUPS.includes(g)
     )
-    if (todayActiveSet.size === 0) return all
-    const activeOnly = all.filter((g) => todayActiveSet.has(g))
-    return activeOnly.length > 0 ? activeOnly : all
-  }, [usableGroup, todayActiveSet])
+  }, [usableGroup])
 
   const handleClearAll = useCallback(() => {
     clearFilters()
