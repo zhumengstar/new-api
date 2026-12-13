@@ -121,6 +121,7 @@ export function CommonLogsAdvancedFilters({
 }: AdvancedFiltersProps) {
   const activeCount = countActiveAdvancedFilters(filters)
   const [open, setOpen] = useState(activeCount > 0)
+  const [mobileExpanded, setMobileExpanded] = useState(false)
 
   const handleClearAdvanced = () => {
     onPatchAndApply({
@@ -162,8 +163,38 @@ export function CommonLogsAdvancedFilters({
 
   return (
     <div className='w-full'>
-      {/* 快捷分色药丸栏（充分利用整行宽度，手机端单行横向滑动避免占满首屏） */}
-      <div className='bg-muted/25 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5 max-sm:flex-nowrap max-sm:gap-2'>
+      {/* 手机端默认折叠条：避免快捷筛选占据首屏，需要时点一下展开 */}
+      <button
+        type='button'
+        onClick={() => setMobileExpanded((v) => !v)}
+        className='bg-muted/25 hover:bg-muted/40 flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors sm:hidden'
+      >
+        <span className='flex items-center gap-1.5'>
+          <SlidersHorizontal className='text-muted-foreground h-3.5 w-3.5' />
+          <span>快捷筛选</span>
+          {activeCount > 0 && (
+            <span className='bg-primary/15 text-primary rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums'>
+              {activeCount}
+            </span>
+          )}
+        </span>
+        <span className='text-muted-foreground inline-flex items-center gap-1 text-[11px]'>
+          <span>{mobileExpanded ? '收起' : '展开'}</span>
+          {mobileExpanded ? (
+            <ChevronUp className='h-3.5 w-3.5' />
+          ) : (
+            <ChevronDown className='h-3.5 w-3.5' />
+          )}
+        </span>
+      </button>
+
+      {/* 快捷分色药丸栏（桌面端始终显示，手机端仅在展开时显示） */}
+      <div
+        className={cn(
+          'bg-muted/25 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5 max-sm:mt-1.5 max-sm:flex-nowrap max-sm:gap-2',
+          !mobileExpanded && 'max-sm:hidden'
+        )}
+      >
         <div className='flex flex-wrap items-center gap-1.5 max-sm:min-w-0 max-sm:flex-1 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pb-0.5'>
           {/* 成本模式 */}
           <PillButton
