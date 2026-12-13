@@ -234,6 +234,9 @@ func RecordChannelModelSuccess(channelId int, modelName string) {
 		channelModelFailStats[key] = state
 	}
 	channelModelFailMu.Unlock()
+	channelModelHungMu.Lock()
+	delete(channelModelHungStats, key)
+	channelModelHungMu.Unlock()
 }
 
 // AutoDisableChannelOrModel 根据错误级别与 10 分钟全报错无成功规则自动禁用整渠道或单模型（不删模型配置，3分钟定期测活恢复）
@@ -469,40 +472,44 @@ func seedChannelModelFailuresFromLogs() {
 }
 
 // RecordChannelModelHungTimeout 记录单模型长期挂起/空输出超时（completion_tokens=0 且耗时>=60s）：
-// - 单次超时 >= 120s 或 15 分钟内累计 >= 2 次 (>=60s)，立即触发模型级爆红禁用并交由定时金丝雀自动复活。
+// 仅当 15 分钟内连续 >= 3 次出现空输出超时 (>=60s) 时才触发模型级爆红禁用并交由定时金丝雀复活，避免偶发性误杀。
 var (
 	channelModelHungMu    sync.Mutex
 	channelModelHungStats = make(map[autoDisableModelKey][]int64)
 )
 
+const (
+	channelModelHungMinSec     = 60
+	channelModelHungWindowSec  = 15 * 60
+	channelModelHungConsecNeed = 3
+)
+
 func RecordChannelModelHungTimeout(channelId int, modelName string, useTimeSeconds int) {
-	if channelId <= 0 || strings.TrimSpace(modelName) == "" || useTimeSeconds < 60 {
+	if channelId <= 0 || strings.TrimSpace(modelName) == "" || useTimeSeconds < channelModelHungMinSec {
 		return
 	}
 	now := time.Now().Unix()
 	key := autoDisableModelKey{channelId: channelId, modelName: modelName}
-	shouldDisable := useTimeSeconds >= 120
-	reason := fmt.Sprintf("长期空输出超时触发红色禁用: 耗时 %ds, 输出 0 token", useTimeSeconds)
+	shouldDisable := false
+	reason := ""
 
-	if !shouldDisable {
-		channelModelHungMu.Lock()
-		prev := channelModelHungStats[key]
-		kept := prev[:0]
-		for _, ts := range prev {
-			if now-ts <= 15*60 {
-				kept = append(kept, ts)
-			}
+	channelModelHungMu.Lock()
+	prev := channelModelHungStats[key]
+	kept := prev[:0]
+	for _, ts := range prev {
+		if now-ts <= channelModelHungWindowSec {
+			kept = append(kept, ts)
 		}
-		kept = append(kept, now)
-		if len(kept) >= 2 {
-			shouldDisable = true
-			reason = fmt.Sprintf("15分钟内连续 %d 次空输出超时(>=60s)触发红色禁用: 最新耗时 %ds", len(kept), useTimeSeconds)
-			delete(channelModelHungStats, key)
-		} else {
-			channelModelHungStats[key] = kept
-		}
-		channelModelHungMu.Unlock()
 	}
+	kept = append(kept, now)
+	if len(kept) >= channelModelHungConsecNeed {
+		shouldDisable = true
+		reason = fmt.Sprintf("15分钟内连续 %d 次空输出超时(>=%ds)触发红色禁用: 最新耗时 %ds", len(kept), channelModelHungMinSec, useTimeSeconds)
+		delete(channelModelHungStats, key)
+	} else {
+		channelModelHungStats[key] = kept
+	}
+	channelModelHungMu.Unlock()
 
 	if !shouldDisable {
 		return
