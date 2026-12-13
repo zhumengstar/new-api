@@ -404,7 +404,7 @@ export function CommonLogMobileCard<TData>(props: {
             <p className='bg-muted rounded-lg p-4 text-base [overflow-wrap:anywhere] whitespace-pre-wrap'>
               {activeField.value}
             </p>
-            {selectedField === 'model' && model.actualModel && (
+            {isAdmin && selectedField === 'model' && model.actualModel && (
               <div className='space-y-2'>
                 <p className='text-muted-foreground'>{t('Actual Model')}</p>
                 <p className='text-base [overflow-wrap:anywhere]'>
