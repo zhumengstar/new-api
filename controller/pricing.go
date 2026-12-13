@@ -178,19 +178,17 @@ func GetPricing(c *gin.Context) {
 	sort.Strings(todayActiveList)
 
 	isAdmin := c.GetInt("role") >= common.RoleAdminUser
+	allKnownRatios := ratio_setting.GetGroupRatioCopy()
 	if !isAdmin {
 		usableGroup = service.GetUserUsableGroupsWithSetting(userSetting, group)
-		// 非管理员（含未登录用户）只允许选择「被配置的分组 ∩ 当天使用过的分组」
-		if len(todayActiveMap) > 0 {
-			activeUsable := make(map[string]string, len(usableGroup))
-			for g, desc := range usableGroup {
-				if todayActiveMap[g] {
-					activeUsable[g] = desc
-				}
+		// 非管理员（含未登录用户）按「或」关系展示：已给用户配置的分组 ∪ 当天被使用过的合法分组
+		for g := range todayActiveMap {
+			if _, ok := usableGroup[g]; ok {
+				continue
 			}
-			// 若交集非空则严格收敛；刚过零点暂无交集时保留原 usableGroup 避免广场白屏
-			if len(activeUsable) > 0 {
-				usableGroup = activeUsable
+			// 仅纳入系统内合法定义的真实分组，排除异常逗号拼接脏数据
+			if _, existsInRatio := allKnownRatios[g]; existsInRatio {
+				usableGroup[g] = setting.GetUsableGroupDescription(g)
 			}
 		}
 		pricing = filterPricingByUsableGroups(pricing, usableGroup)
