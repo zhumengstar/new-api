@@ -110,7 +110,9 @@ export const ModelPerfBadge = memo(function ModelPerfBadge(
                       Number.isFinite(rate) &&
                       rate >= 0 &&
                       rate <= 100
-                      ? getSuccessRateDotClass(rate)
+                      ? rate > 50
+                        ? 'bg-emerald-500'
+                        : getSuccessRateDotClass(rate)
                       : 'bg-muted-foreground/15'
                   )}
                 />
