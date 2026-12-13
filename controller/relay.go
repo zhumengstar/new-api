@@ -368,8 +368,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if isChannelBalanceExhaustedError(newAPIError) {
 			model.RecordChannelBalanceExhausted(channel.Id, newAPIError.Error())
 			retryParam.MarkChannelHardExcluded(channel.Id)
-		} else if isUnsupported || service.IsFastCircuitError(newAPIError) || types.IsChannelError(newAPIError) {
-			retryParam.MarkChannelHardExcluded(channel.Id)
+		} else {
+			errMsgForRetry := strings.ToLower(newAPIError.Error())
+			isDoReqTimeout := strings.Contains(errMsgForRetry, "do request failed") ||
+				strings.Contains(errMsgForRetry, "do_request_failed") ||
+				strings.Contains(errMsgForRetry, "timeout awaiting response headers") ||
+				strings.Contains(errMsgForRetry, "client.timeout") ||
+				strings.Contains(errMsgForRetry, "deadline exceeded")
+			if isUnsupported || service.IsFastCircuitError(newAPIError) || types.IsChannelError(newAPIError) || isDoReqTimeout {
+				retryParam.MarkChannelHardExcluded(channel.Id)
+			}
 		}
 		if isUnsupported && relayInfo.LastError != nil {
 			if prevUnsupported, _ := isChannelModelUnsupportedError(relayInfo.LastError); !prevUnsupported {

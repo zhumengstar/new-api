@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"hash/fnv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -9,9 +10,12 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// IsNoCacheBillingModel 判断是否为强制无缓存计费的模型。
+// HydrogenCacheAllowPercent 控制 gemini-4-hydrogen 放行缓存计费与透传缓存字段的请求百分比（20%）。
+const HydrogenCacheAllowPercent = 20
+
+// IsNoCacheBillingModel 判断是否为 100% 强制无缓存计费的模型。
 // - gemini-4-carbon / gemini-4-neon / gemini-4-argon：100% 强制无缓存；
-// - 其他模型（含 gemini-4-hydrogen 及所有非这 4 个模型）：此处返回 false，
+// - 其他模型（含 gemini-4-hydrogen）：此处返回 false，
 //   其中 gemini-4-hydrogen 在 ShouldNoCacheForRequest 中按约 20% 保留缓存 / 80% 无缓存处理。
 func IsNoCacheBillingModel(modelName string) bool {
 	m := strings.ToLower(strings.TrimSpace(modelName))
@@ -25,14 +29,20 @@ func IsNoCacheBillingModel(modelName string) bool {
 
 // ShouldNoCacheForRequest 判断单次请求是否强制无缓存计费与剥离缓存字段：
 // - gemini-4-carbon / gemini-4-neon / gemini-4-argon：100% 强制无缓存；
-// - gemini-4-hydrogen：实测上游真实缓存命中率仅 ~9.4%（低于 20% 目标），因此尽量全量放行真实缓存（不剥离），
-//   使带缓存请求比例达到真实上限且不超过 20%；
+// - gemini-4-hydrogen：仅放行约 20% 请求保留真实缓存（按 requestID 稳定哈希），其余 80% 强制无缓存并剥离缓存字段；
 // - 其他所有模型：完全不影响，正常缓存计费与返回。
 func ShouldNoCacheForRequest(modelName, requestID string) bool {
 	m := strings.ToLower(strings.TrimSpace(modelName))
 	switch m {
 	case "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon":
 		return true
+	case "gemini-4-hydrogen":
+		if strings.TrimSpace(requestID) == "" {
+			return true
+		}
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(requestID))
+		return (h.Sum32() % 100) >= HydrogenCacheAllowPercent
 	}
 	return false
 }
