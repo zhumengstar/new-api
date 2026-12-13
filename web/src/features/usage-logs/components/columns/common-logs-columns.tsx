@@ -917,8 +917,10 @@ export function useCommonLogsColumns(
             originalQuota={costResult.originalQuota}
             actualQuota={quota}
             ratio={ratio}
-            actualModelName={costResult.actualModelName}
-            isCalculatedFromModel={costResult.isCalculatedFromModel}
+            actualModelName={isAdmin ? costResult.actualModelName : undefined}
+            isCalculatedFromModel={
+              isAdmin ? costResult.isCalculatedFromModel : false
+            }
           />
         )
       },
