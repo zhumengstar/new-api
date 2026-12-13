@@ -40,6 +40,8 @@ export const usageLogSchema = z.object({
   channel: z.number().default(0),
   channel_name: z.string().nullish().default(''),
   channel_ratio: z.number().nullable().optional(),
+  cost_quota: z.number().nullable().optional(),
+  cost_mode: z.string().nullable().optional(),
   token_id: z.number().default(0),
   group: z.string().default(''),
   ip: z.string().default(''),

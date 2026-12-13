@@ -586,22 +586,20 @@ export function resolveLogChannelCost(
       const estUSD =
         tokenCostUSD > 0
           ? tokenCostUSD
-          : finalRatio != null && originalQuota > 0
-            ? (originalQuota / 500000) * finalRatio
+          : typeof log.cost_quota === 'number' && log.cost_quota >= 0
+            ? log.cost_quota / 500000
             : null
       const label =
         finalRatio != null && finalRatio >= 0
           ? `${formatRatioCompact(finalRatio)}x`
-          : estUSD != null && estUSD > 0
-            ? `${formatCompactUSD(estUSD)}/次`
-            : `入$${inP}/出$${outP}`
+          : `入$${inP}/出$${outP}`
       return {
         badgeLabel: label,
-        mode: 'per_call',
+        mode: 'per_token',
         costRatio: finalRatio,
-        perCallUnitCostUSD: estUSD,
+        perCallUnitCostUSD: null,
         estimatedCostUSD: estUSD,
-        tooltipDetail: `对客按次计费 · 上游设置单价: 入$${inP} / 出$${outP} /M${
+        tooltipDetail: `对客按次计费 · 渠道按量单价: 入$${inP} / 出$${outP} /M${
           finalRatio != null
             ? ` · 渠道成本倍率: ${formatRatioCompact(finalRatio)}x`
             : ''
@@ -646,7 +644,30 @@ export function resolveLogChannelCost(
     }
   }
 
-  // Case 4: Log is billed per-call on user side, but channel cost is configured by costRatio (按量倍率折算次费)
+  // Case 4: 用户侧按次计费，但命中的渠道是按量倍率计费（一个渠道只有一种成本模式，严禁折算成伪造的 "$0.003/次"）
+  if (isLogPerCall && costRatio != null && costRatio >= 0) {
+    const label = `${formatRatioCompact(costRatio)}x`
+    const estTokenUSD =
+      typeof log.cost_quota === 'number' &&
+      log.cost_quota >= 0 &&
+      log.cost_mode !== 'per_call'
+        ? log.cost_quota / 500000
+        : null
+    return {
+      badgeLabel: label,
+      mode: 'ratio',
+      costRatio,
+      perCallUnitCostUSD: null,
+      estimatedCostUSD: estTokenUSD,
+      tooltipDetail: `渠道成本倍率: ${label}${costRatio === 0 ? ' (0成本)' : ''}${
+        estTokenUSD != null
+          ? ` · 按实际 Token 成本: ${formatCompactUSD(estTokenUSD)}`
+          : ' (按实际 Token 消耗计费)'
+      }`,
+    }
+  }
+
+  // Case 4b: 无渠道倍率配置时的兜底按次展示
   if (isLogPerCall) {
     const baseCallPriceUSD =
       typeof other?.model_price === 'number' && other.model_price > 0
@@ -654,22 +675,6 @@ export function resolveLogChannelCost(
         : originalQuota > 0
           ? originalQuota / 500000
           : (other?.fee_quota ?? log.quota ?? 0) / 500000
-
-    if (costRatio != null && costRatio >= 0) {
-      const callCostUSD =
-        baseCallPriceUSD > 0
-          ? Math.round(baseCallPriceUSD * costRatio * 1e6) / 1e6
-          : 0
-      const label = `${formatRatioCompact(costRatio)}x`
-      return {
-        badgeLabel: label,
-        mode: 'per_call',
-        costRatio,
-        perCallUnitCostUSD: callCostUSD,
-        estimatedCostUSD: callCostUSD,
-        tooltipDetail: `按次折算成本: ${formatCompactUSD(callCostUSD)}/次 (基准 ${formatCompactUSD(baseCallPriceUSD)}/次 · 成本倍率 ${formatRatioCompact(costRatio)}x)${costRatio === 0 ? ' (0成本)' : ''}`,
-      }
-    }
 
     if (baseCallPriceUSD > 0) {
       return {
