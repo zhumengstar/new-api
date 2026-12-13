@@ -156,6 +156,7 @@ func main() {
 	controller.RegisterScheduledSystemTasks()
 	controller.RegisterChannelModelProbeHandler()
 	service.StartSystemTaskRunner()
+	model.OnChannelModelHungTimeoutFunc = service.RecordChannelModelHungTimeout
 	service.StartChannelModelAutoRecovery()
 	service.StartChannelNoBalanceProbeTask()
 	service.StartPerCallThresholdAutoTuner()

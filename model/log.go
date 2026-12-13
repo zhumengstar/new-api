@@ -378,6 +378,9 @@ func shouldFilterErrorLog(channelId int, content string) bool {
 	return false
 }
 
+// OnChannelModelHungTimeoutFunc 在单模型出现长期挂起/空输出超时（如 >=60s 且 0 输出）时触发模型级爆红与金丝雀复活。
+var OnChannelModelHungTimeoutFunc func(channelId int, modelName string, useTimeSeconds int)
+
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
 	isStream bool, group string, other *LogOther) {
 	// 401 鉴权失败、无效 Token、禁用策略或预期内无可用渠道阻断绝不入库，防止死循环垃圾流水打爆数据库 logs 表引发 502
@@ -498,6 +501,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	}
 	populateLogPrecomputedFields(log)
 	ClearChannelBalanceExhausted(log.ChannelId)
+	if log.CompletionTokens == 0 && log.UseTime >= 60 && OnChannelModelHungTimeoutFunc != nil {
+		OnChannelModelHungTimeoutFunc(log.ChannelId, log.ModelName, log.UseTime)
+	}
 	err := createLog(log)
 	if err != nil {
 		logger.LogError(c, "failed to record log: "+err.Error())
