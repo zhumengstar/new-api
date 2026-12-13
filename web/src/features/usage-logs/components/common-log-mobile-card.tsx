@@ -151,81 +151,82 @@ export function CommonLogMobileCard<TData>(props: {
       cacheWrite > 0)
 
   return (
-    <div className='min-w-0 space-y-2.5 py-0.5 text-sm leading-5'>
-      <div className='flex min-w-0 items-start justify-between gap-2.5'>
-        {fields.model.visible && (
-          <div className='min-w-0 flex-1'>
+    <div className='min-w-0 space-y-1.5 text-sm leading-5'>
+      {/* Top block: fill left side under Model with Status + Time to eliminate dead space beside the 3-line Cost stack */}
+      <div className='flex min-w-0 items-start justify-between gap-2'>
+        <div className='flex min-w-0 flex-1 flex-col gap-1'>
+          {fields.model.visible && (
             <ModelBadge
               modelName={model.name}
               actualModel={isAdmin ? model.actualModel : undefined}
               wrapText
               onInspect={() => setSelectedField('model')}
             />
-          </div>
-        )}
+          )}
+          {fields.time.visible && (
+            <div className='flex flex-wrap items-center gap-x-2 gap-y-0.5'>
+              <StatusBadge
+                label={t(config.label)}
+                variant={config.color as StatusVariant}
+                copyable={false}
+                showDot
+                className='h-4 px-0 text-[11px]'
+              />
+              <Button
+                variant='ghost'
+                aria-label={`${t('Time')}: ${fields.time.value}`}
+                aria-haspopup='dialog'
+                onClick={() => setSelectedField('time')}
+                className='text-muted-foreground h-auto min-h-4 px-0 py-0 text-[11px] font-normal whitespace-nowrap tabular-nums'
+              >
+                {dayjs.unix(log.created_at).format('MM-DD HH:mm:ss')}
+              </Button>
+            </div>
+          )}
+        </div>
         {fields.cost.visible && costCell && (
-          <div className='ml-auto shrink-0 max-w-[46%] min-w-0 self-start text-right [overflow-wrap:anywhere] [&_.inline-flex]:h-auto [&_.inline-flex]:min-h-6 [&_.inline-flex]:max-w-full [&_.inline-flex]:flex-wrap [&_.inline-flex]:justify-end'>
+          <div className='ml-auto shrink-0 max-w-[46%] min-w-0 self-start text-right [overflow-wrap:anywhere] [&_.inline-flex]:h-auto [&_.inline-flex]:min-h-5 [&_.inline-flex]:max-w-full [&_.inline-flex]:flex-wrap [&_.inline-flex]:justify-end'>
             {flexRender(costCell.column.columnDef.cell, costCell.getContext())}
           </div>
         )}
       </div>
-      <div
-        className='grid min-w-0 grid-cols-2 items-stretch gap-x-3'
-        data-slot='log-time-and-timing'
-      >
-        {fields.time.visible && (
-          <div className='flex min-w-0 flex-col items-start justify-between gap-1'>
-            <StatusBadge
-              label={t(config.label)}
-              variant={config.color as StatusVariant}
-              copyable={false}
-              showDot
-              className='h-5 px-0 text-xs'
-            />
-            <Button
-              variant='ghost'
-              aria-label={`${t('Time')}: ${fields.time.value}`}
-              aria-haspopup='dialog'
-              onClick={() => setSelectedField('time')}
-              className='text-muted-foreground h-auto min-h-6 px-0 py-0 text-xs font-normal whitespace-normal tabular-nums'
-            >
-              {dayjs.unix(log.created_at).format('MM-DD HH:mm:ss')}
-            </Button>
+
+      {/* Compact single-row stream + timing metrics */}
+      {timing &&
+        (props.cells.has('use_time') || props.cells.has('is_stream')) && (
+          <div
+            className='border-border/30 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-t pt-1'
+            data-slot='log-time-and-timing'
+          >
+            {props.cells.has('is_stream') && (
+              <StreamTpsCell
+                compact
+                className='min-h-4 max-w-full min-w-0 justify-start'
+                isStream={log.is_stream}
+                isTask={other?.is_task === true}
+                tokensPerSecond={
+                  log.use_time > 0 && log.completion_tokens > 0
+                    ? log.completion_tokens / log.use_time
+                    : null
+                }
+                streamStatus={resolveEffectiveStreamStatus(log, other)}
+              />
+            )}
+            {props.cells.has('use_time') && (
+              <TimingMetricsCell
+                useTimeSec={log.use_time}
+                completionTokens={log.completion_tokens}
+                frtMs={other?.frt}
+                isStream={log.is_stream}
+                indicator='dot'
+                compact
+                className='min-h-4 max-w-full min-w-0 items-center justify-end [&>div]:justify-end'
+              />
+            )}
           </div>
         )}
-        {timing &&
-          (props.cells.has('use_time') || props.cells.has('is_stream')) && (
-            <div className='col-start-2 flex min-w-0 flex-col items-end gap-1 [overflow-wrap:anywhere]'>
-              {props.cells.has('is_stream') && (
-                <StreamTpsCell
-                  compact
-                  className='min-h-5 max-w-full min-w-0 justify-end'
-                  isStream={log.is_stream}
-                  isTask={other?.is_task === true}
-                  tokensPerSecond={
-                    log.use_time > 0 && log.completion_tokens > 0
-                      ? log.completion_tokens / log.use_time
-                      : null
-                  }
-                  streamStatus={resolveEffectiveStreamStatus(log, other)}
-                />
-              )}
-              {props.cells.has('use_time') && (
-                <TimingMetricsCell
-                  useTimeSec={log.use_time}
-                  completionTokens={log.completion_tokens}
-                  frtMs={other?.frt}
-                  isStream={log.is_stream}
-                  indicator='dot'
-                  compact
-                  className='min-h-6 max-w-full min-w-0 items-center justify-end [&>div]:justify-end'
-                />
-              )}
-            </div>
-          )}
-      </div>
       {visibleMetadata.length > 0 && (
-        <div className='flex min-w-0 flex-col gap-1.5 border-t border-border/40 pt-2 text-xs'>
+        <div className='flex min-w-0 flex-col gap-1 border-t border-border/30 pt-1.5 text-xs'>
           {/* Row 1: User & Token side-by-side */}
           {(fields.user.visible || fields.token.visible) && (
             <div className='grid min-w-0 grid-cols-2 gap-x-3 gap-y-1 items-center'>
@@ -342,7 +343,7 @@ export function CommonLogMobileCard<TData>(props: {
         </div>
       )}
       {showTokens && (
-        <div className='flex flex-wrap items-center gap-1.5 border-t border-border/30 pt-2 text-[11px] [overflow-wrap:anywhere]'>
+        <div className='flex flex-wrap items-center gap-1.5 border-t border-border/30 pt-1.5 text-[11px] [overflow-wrap:anywhere]'>
           <span className='bg-muted/35 text-muted-foreground inline-flex items-center gap-1 rounded px-1.5 py-0.5'>
             <span>{t('Input')}</span>
             <span className='text-foreground font-mono font-medium tabular-nums'>
