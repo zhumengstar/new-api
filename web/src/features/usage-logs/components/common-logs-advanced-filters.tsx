@@ -100,7 +100,7 @@ function PillButton({
       type='button'
       onClick={onClick}
       className={cn(
-        'inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-all',
+        'inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-xs font-medium whitespace-nowrap transition-all',
         active
           ? activeClass
           : idleClass ||
@@ -162,9 +162,9 @@ export function CommonLogsAdvancedFilters({
 
   return (
     <div className='w-full'>
-      {/* 快捷分色药丸栏（充分利用整行宽度，管理员专属） */}
-      <div className='bg-muted/25 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5'>
-        <div className='flex flex-wrap items-center gap-1.5'>
+      {/* 快捷分色药丸栏（充分利用整行宽度，手机端单行横向滑动避免占满首屏） */}
+      <div className='bg-muted/25 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5 max-sm:flex-nowrap max-sm:gap-2'>
+        <div className='flex flex-wrap items-center gap-1.5 max-sm:min-w-0 max-sm:flex-1 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pb-0.5'>
           {/* 成本模式 */}
           <PillButton
             active={filters.costMode === 'per_call'}

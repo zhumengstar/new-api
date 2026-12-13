@@ -151,10 +151,10 @@ export function CommonLogMobileCard<TData>(props: {
       cacheWrite > 0)
 
   return (
-    <div className='min-w-0 space-y-2.5 text-sm leading-5'>
-      <div className='flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2'>
+    <div className='min-w-0 space-y-2.5 py-0.5 text-sm leading-5'>
+      <div className='flex min-w-0 items-start justify-between gap-2.5'>
         {fields.model.visible && (
-          <div className='min-w-0 flex-[1_1_10rem]'>
+          <div className='min-w-0 flex-1'>
             <ModelBadge
               modelName={model.name}
               actualModel={isAdmin ? model.actualModel : undefined}
@@ -164,7 +164,7 @@ export function CommonLogMobileCard<TData>(props: {
           </div>
         )}
         {fields.cost.visible && costCell && (
-          <div className='ml-auto max-w-full min-w-0 self-center [overflow-wrap:anywhere] [&_.inline-flex]:h-auto [&_.inline-flex]:min-h-6 [&_.inline-flex]:max-w-full [&_.inline-flex]:flex-wrap'>
+          <div className='ml-auto shrink-0 max-w-[46%] min-w-0 self-start text-right [overflow-wrap:anywhere] [&_.inline-flex]:h-auto [&_.inline-flex]:min-h-6 [&_.inline-flex]:max-w-full [&_.inline-flex]:flex-wrap [&_.inline-flex]:justify-end'>
             {flexRender(costCell.column.columnDef.cell, costCell.getContext())}
           </div>
         )}

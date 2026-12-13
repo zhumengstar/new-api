@@ -44,7 +44,7 @@ function StatBadge(props: {
     <span
       title={props.title}
       className={cn(
-        'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs shadow-2xs transition-colors',
+        'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs whitespace-nowrap shadow-2xs transition-colors',
         props.cardClass ?? 'border-border/60 bg-muted/25'
       )}
     >
@@ -141,7 +141,7 @@ export function CommonLogsStats() {
   }
 
   return (
-    <div className='flex flex-wrap items-center gap-1.5'>
+    <div className='flex flex-wrap items-center gap-1.5 max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pb-1'>
       <StatBadge
         label={t('Usage')}
         value={sensitiveVisible ? formatLogQuota(stats?.quota || 0) : '••••'}
