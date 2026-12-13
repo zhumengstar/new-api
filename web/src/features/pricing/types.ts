@@ -131,6 +131,7 @@ export type PricingData = {
   usable_group: Record<string, { desc: string; ratio: number }>
   supported_endpoint: Record<string, string>
   auto_groups: string[]
+  today_active_groups?: string[]
 }
 
 export type TokenUnit = 'M' | 'K'

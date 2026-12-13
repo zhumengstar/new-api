@@ -49,10 +49,26 @@ export function Pricing() {
     usableGroup,
     endpointMap,
     autoGroups,
+    todayActiveGroups,
     isLoading,
     priceRate,
     usdExchangeRate,
   } = usePricingData()
+
+  // 默认只展示当天使用过的分组的模型（无论用户是否登录）；
+  // 非管理员后端已严格取交集，管理员在未显式选择其他分组时默认也只展示今日活跃分组。
+  const todayActiveSet = useMemo(
+    () => new Set(todayActiveGroups || []),
+    [todayActiveGroups]
+  )
+  const displayModels = useMemo(() => {
+    if (!models || models.length === 0) return []
+    if (todayActiveSet.size === 0) return models
+    const activeOnly = models.filter((m) =>
+      (m.enable_groups || []).some((g) => todayActiveSet.has(g))
+    )
+    return activeOnly.length > 0 ? activeOnly : models
+  }, [models, todayActiveSet])
 
   const {
     searchInput,
@@ -81,7 +97,7 @@ export function Pricing() {
     availableTags,
     clearFilters,
     clearSearch,
-  } = useFilters(models || [])
+  } = useFilters(displayModels)
 
   const handleModelClick = useCallback((modelName: string) => {
     setSelectedModelName(modelName)
@@ -97,13 +113,14 @@ export function Pricing() {
     [models, selectedModelName]
   )
 
-  const availableGroups = useMemo(
-    () =>
-      Object.keys(usableGroup || {}).filter(
-        (g) => !EXCLUDED_GROUPS.includes(g)
-      ),
-    [usableGroup]
-  )
+  const availableGroups = useMemo(() => {
+    const all = Object.keys(usableGroup || {}).filter(
+      (g) => !EXCLUDED_GROUPS.includes(g)
+    )
+    if (todayActiveSet.size === 0) return all
+    const activeOnly = all.filter((g) => todayActiveSet.has(g))
+    return activeOnly.length > 0 ? activeOnly : all
+  }, [usableGroup, todayActiveSet])
 
   const handleClearAll = useCallback(() => {
     clearFilters()

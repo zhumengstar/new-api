@@ -2,6 +2,9 @@ package controller
 
 import (
 	"maps"
+	"sort"
+	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -13,6 +16,48 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+var (
+	todayActiveGroupsMu        sync.RWMutex
+	todayActiveGroupsCache     map[string]bool
+	todayActiveGroupsFetchedAt time.Time
+)
+
+func getTodayActiveGroupsCached() map[string]bool {
+	todayActiveGroupsMu.RLock()
+	if time.Since(todayActiveGroupsFetchedAt) < 60*time.Second && todayActiveGroupsCache != nil {
+		res := todayActiveGroupsCache
+		todayActiveGroupsMu.RUnlock()
+		return res
+	}
+	todayActiveGroupsMu.RUnlock()
+
+	loc := time.FixedZone("CST", 8*3600)
+	now := time.Now().In(loc)
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).Unix()
+	var groups []string
+	err := model.LOG_DB.Model(&model.Log{}).
+		Where("created_at >= ? AND type = ? AND \"group\" <> ''", dayStart, model.LogTypeConsume).
+		Distinct("\"group\"").
+		Pluck("\"group\"", &groups).Error
+	result := make(map[string]bool, len(groups))
+	if err == nil {
+		for _, g := range groups {
+			if g != "" {
+				result[g] = true
+			}
+		}
+	}
+
+	todayActiveGroupsMu.Lock()
+	if err == nil || todayActiveGroupsCache == nil {
+		todayActiveGroupsCache = result
+		todayActiveGroupsFetchedAt = time.Now()
+	}
+	cached := todayActiveGroupsCache
+	todayActiveGroupsMu.Unlock()
+	return cached
+}
 
 func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string) []model.Pricing {
 	if len(pricing) == 0 {
@@ -125,9 +170,29 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
+	todayActiveMap := getTodayActiveGroupsCached()
+	todayActiveList := make([]string, 0, len(todayActiveMap))
+	for g := range todayActiveMap {
+		todayActiveList = append(todayActiveList, g)
+	}
+	sort.Strings(todayActiveList)
+
 	isAdmin := c.GetInt("role") >= common.RoleAdminUser
 	if !isAdmin {
 		usableGroup = service.GetUserUsableGroupsWithSetting(userSetting, group)
+		// 非管理员（含未登录用户）只允许选择「被配置的分组 ∩ 当天使用过的分组」
+		if len(todayActiveMap) > 0 {
+			activeUsable := make(map[string]string, len(usableGroup))
+			for g, desc := range usableGroup {
+				if todayActiveMap[g] {
+					activeUsable[g] = desc
+				}
+			}
+			// 若交集非空则严格收敛；刚过零点暂无交集时保留原 usableGroup 避免广场白屏
+			if len(activeUsable) > 0 {
+				usableGroup = activeUsable
+			}
+		}
 		pricing = filterPricingByUsableGroups(pricing, usableGroup)
 		// 若用户在某分组配置了「按次模型单独定价」，则该分组只允许展示已设置价格的模型
 		pricedByGroup := buildUserPerCallPricedModelsByGroup(userSetting)
@@ -177,14 +242,15 @@ func GetPricing(c *gin.Context) {
 	}
 
 	c.JSON(200, gin.H{
-		"success":            true,
-		"data":               pricing,
-		"vendors":            model.GetVendors(),
-		"group_ratio":        groupRatio,
-		"usable_group":       usableGroup,
-		"supported_endpoint": model.GetSupportedEndpointMap(),
-		"auto_groups":        service.GetUserAutoGroup(group),
-		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
+		"success":             true,
+		"data":                pricing,
+		"vendors":             model.GetVendors(),
+		"group_ratio":         groupRatio,
+		"usable_group":        usableGroup,
+		"supported_endpoint":  model.GetSupportedEndpointMap(),
+		"auto_groups":         service.GetUserAutoGroup(group),
+		"today_active_groups": todayActiveList,
+		"pricing_version":     "a42d372ccf0b5dd13ecf71203521f9d2",
 	})
 }
 

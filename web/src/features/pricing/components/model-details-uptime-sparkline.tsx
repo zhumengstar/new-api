@@ -107,7 +107,9 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
               <div
                 className={cn(
                   'w-full rounded-sm',
-                  getSuccessRateDotClass(day.uptime_pct),
+                  day.uptime_pct > 50
+                    ? 'bg-emerald-500'
+                    : getSuccessRateDotClass(day.uptime_pct),
                   heightFor(day.uptime_pct)
                 )}
                 aria-hidden
