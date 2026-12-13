@@ -17,10 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
+import { ChevronDown, ChevronUp } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Skeleton } from '@/components/ui/skeleton'
 import { formatQuotaWithCurrency } from '@/lib/currency'
+import { cn } from '@/lib/utils'
 
 import { getUserConsumptionStats } from '../api'
 
@@ -34,6 +37,7 @@ function formatStatQuota(quota: number | undefined): string {
 
 export function UsersConsumptionSummary() {
   const { t } = useTranslation()
+  const [mobileExpanded, setMobileExpanded] = useState(false)
 
   const { data, isLoading } = useQuery({
     queryKey: ['user-consumption-stats'],
@@ -77,9 +81,46 @@ export function UsersConsumptionSummary() {
   } = data
 
   return (
-    <div className='flex flex-col gap-2 rounded-lg border bg-card p-3 text-card-foreground shadow-sm'>
-      {/* Top metrics row */}
-      <div className='flex flex-wrap items-center gap-x-6 gap-y-1.5 text-sm'>
+    <div className='flex flex-col gap-2 rounded-lg border bg-card p-3 text-card-foreground shadow-sm max-sm:gap-1.5 max-sm:p-2.5'>
+      {/* Mobile compact toggle header */}
+      <button
+        type='button'
+        onClick={() => setMobileExpanded((v) => !v)}
+        className='flex w-full items-center justify-between gap-2 text-left text-xs sm:hidden'
+      >
+        <div className='flex min-w-0 flex-1 items-center gap-2 overflow-hidden'>
+          <span className='truncate font-medium tabular-nums'>
+            今日{' '}
+            <span className='font-semibold text-blue-600 dark:text-blue-400'>
+              {formatStatQuota(today_quota)}
+            </span>
+          </span>
+          <span className='text-muted-foreground/40'>·</span>
+          <span className='truncate font-medium tabular-nums'>
+            余额{' '}
+            <span className='font-semibold text-emerald-600 dark:text-emerald-400'>
+              {formatStatQuota(balance_quota)}
+            </span>
+          </span>
+        </div>
+        <span className='text-muted-foreground inline-flex shrink-0 items-center gap-0.5 text-[11px]'>
+          <span>{mobileExpanded ? '收起' : '明细'}</span>
+          {mobileExpanded ? (
+            <ChevronUp className='h-3.5 w-3.5' />
+          ) : (
+            <ChevronDown className='h-3.5 w-3.5' />
+          )}
+        </span>
+      </button>
+
+      {/* Top metrics row (always visible on sm+, toggleable on mobile) */}
+      <div
+        className={cn(
+          'flex flex-wrap items-center gap-x-6 gap-y-1.5 text-sm',
+          !mobileExpanded && 'max-sm:hidden',
+          mobileExpanded && 'max-sm:border-t max-sm:border-border/50 max-sm:pt-2 max-sm:text-xs'
+        )}
+      >
         <div className='flex items-center gap-2'>
           <span className='text-muted-foreground whitespace-nowrap'>
             {t("Today's Consumption (Non-Admin)")}:
@@ -106,8 +147,13 @@ export function UsersConsumptionSummary() {
         </div>
       </div>
 
-      {/* Recent 7 days grid */}
-      <div className='flex flex-wrap items-center gap-2.5 pt-0.5 text-xs'>
+      {/* Recent 7 days grid (always visible on sm+, toggleable on mobile) */}
+      <div
+        className={cn(
+          'flex flex-wrap items-center gap-2.5 pt-0.5 text-xs',
+          !mobileExpanded && 'max-sm:hidden'
+        )}
+      >
         <span className='text-muted-foreground whitespace-nowrap font-medium'>
           {t('Last 7 Days Consumption (Non-Admin)')}:
         </span>

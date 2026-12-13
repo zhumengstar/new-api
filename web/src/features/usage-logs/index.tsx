@@ -186,7 +186,7 @@ function UsageLogsContent() {
         </SectionPageLayout.Title>
         <SectionPageLayout.Actions>
           {canManageScope && (
-            <div className='flex items-center gap-2'>
+            <div className='flex items-center gap-2 max-sm:w-full max-sm:overflow-x-auto max-sm:flex-nowrap max-sm:pb-1'>
               <Button
                 variant='outline'
                 size='sm'
@@ -199,8 +199,8 @@ function UsageLogsContent() {
                 }}
                 className={
                   showErrorLogs
-                    ? 'h-8 text-xs font-medium border-rose-500/35 bg-rose-500/[0.06] text-rose-600 dark:text-rose-400 hover:bg-rose-500/15'
-                    : 'h-8 text-xs font-medium text-muted-foreground hover:text-foreground'
+                    ? 'h-8 shrink-0 whitespace-nowrap text-xs font-medium border-rose-500/35 bg-rose-500/[0.06] text-rose-600 dark:text-rose-400 hover:bg-rose-500/15'
+                    : 'h-8 shrink-0 whitespace-nowrap text-xs font-medium text-muted-foreground hover:text-foreground'
                 }
                 title='切换是否在当前使用日志列表中展示报错日志（type=5）'
               >
@@ -212,7 +212,7 @@ function UsageLogsContent() {
                 {showErrorLogs ? '展示报错' : '不展示报错'}
               </Button>
               <label
-                className='inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium shadow-2xs hover:bg-muted/40 transition-colors select-none'
+                className='inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium whitespace-nowrap shadow-2xs hover:bg-muted/40 transition-colors select-none'
                 title='控制是否记录并落库请求报错日志（type=5），关闭后不再写入错误日志'
               >
                 <Bug className='size-3.5 text-rose-500' />
@@ -230,12 +230,12 @@ function UsageLogsContent() {
                 variant='outline'
                 size='sm'
                 onClick={() => setSensitiveConfigOpen(true)}
-                className='h-8 text-xs font-medium border-amber-500/30 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10'
+                className='h-8 shrink-0 whitespace-nowrap text-xs font-medium border-amber-500/30 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10'
               >
                 <ShieldAlert className='mr-1.5 h-3.5 w-3.5 text-amber-500' />
                 {t('Sensitive Words & Billing', '敏感词与计费设置')}
               </Button>
-              <Tabs value={viewScope} onValueChange={handleViewScopeChange}>
+              <Tabs value={viewScope} onValueChange={handleViewScopeChange} className='shrink-0'>
                 <TabsList>
                   <TabsTrigger value='all'>{t('All')}</TabsTrigger>
                   <TabsTrigger value='self'>{t('Only Mine')}</TabsTrigger>
