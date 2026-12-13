@@ -600,7 +600,7 @@ func ResolveUserPerCallMinInputTokens(userId int, modelName string) (int, bool) 
 	return 0, false
 }
 
-func applyEstimatedInputTokensRouting(channels []int, group string, modelName string, filters []dto.ChannelFilter) []int {
+func applyEstimatedInputTokensRouting(channels []int, group string, modelName string, filters []dto.ChannelFilter, billingGroup string) []int {
 	if len(channels) == 0 {
 		return channels
 	}
@@ -684,7 +684,11 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			conservativeFallbackOut = 300
 		}
 		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, fallbackUserRatioBaseline)
-		userPerCallPrice, isUserPerCall := ResolveUserModelPerCallPrice(userId, group, modelName)
+		userPriceGroup := billingGroup
+		if strings.TrimSpace(userPriceGroup) == "" {
+			userPriceGroup = group
+		}
+		userPerCallPrice, isUserPerCall := ResolveUserModelPerCallPrice(userId, userPriceGroup, modelName)
 
 		for _, chId := range channels {
 			ch, ok := channelsIDM[chId]
@@ -972,7 +976,7 @@ func GetRandomSatisfiedChannelForUserExcluding(
 	// First, filter candidates by constraints
 	channels, _ := filterCandidateIDs(candidatePool, model, filters)
 	channels = filterChannelsByExcludedChannelIds(channels, excludedChannelIds)
-	channels = applyEstimatedInputTokensRouting(channels, routingGroup, model, filters)
+	channels = applyEstimatedInputTokensRouting(channels, routingGroup, model, filters, group)
 
 	if len(channels) == 0 {
 		return nil, nil
