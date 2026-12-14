@@ -277,6 +277,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.LastError = nil
 	hasUpstreamAttempt := false
 	deficitSkips := 0
+	var lastCostGuardErr *types.NewAPIError
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
@@ -284,6 +285,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if channelErr != nil {
 			logger.LogError(c, channelErr.Error())
 			if channel != nil {
+				service.AppendRetryHop(c, service.RetryHopInfo{
+					ChannelId:   channel.Id,
+					ChannelName: channel.Name,
+					Stage:       "get_channel",
+					StatusCode:  channelErr.StatusCode,
+					Error:       channelErr.MaskSensitiveErrorWithStatusCode(),
+				})
 				processChannelAttemptError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), channelErr, false, relayInfo)
 				relayInfo.LastError = channelErr
 				if isChannelBalanceExhaustedError(channelErr) {
@@ -306,6 +314,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		addUsedChannel(c, channel.Id)
 		if limitErr := helper.ValidateChannelCostLimit(relayInfo, channel, relayInfo.GetEstimatePromptTokens()); limitErr != nil {
 			logger.LogWarn(c, fmt.Sprintf("channel #%d (%s) deficit intercepted: %v, attempting next candidate...", channel.Id, channel.Name, limitErr))
+			service.AppendRetryHop(c, service.RetryHopInfo{
+				ChannelId:   channel.Id,
+				ChannelName: channel.Name,
+				Stage:       "cost_guard",
+				StatusCode:  http.StatusBadRequest,
+				Error:       limitErr.Error(),
+			})
+			lastCostGuardErr = types.NewError(limitErr, types.ErrorCodeModelNotFound, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 			retryParam.MarkChannelHardExcluded(channel.Id)
 			cleanBusyErr := types.NewError(
 				errors.New("当前模型通道繁忙或暂不支持该请求，请稍后重试"),
@@ -356,6 +372,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 		}
 		newAPIError = runRelayFormatAttempt()
+		attemptDurationMs := time.Since(attemptStartedAt).Milliseconds()
 
 		if relayInfo.DisarmFirstByteTimer != nil {
 			relayInfo.DisarmFirstByteTimer()
@@ -363,6 +380,16 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		if newAPIError == nil {
+			if len(service.GetRetryChain(c)) > 0 {
+				service.AppendRetryHop(c, service.RetryHopInfo{
+					ChannelId:     channel.Id,
+					ChannelName:   channel.Name,
+					UpstreamModel: relayInfo.GetUpstreamModelName(),
+					Stage:         "success",
+					StatusCode:    http.StatusOK,
+					DurationMs:    attemptDurationMs,
+				})
+			}
 			relayInfo.LastError = nil
 			model.RecordChannelRelayOutcome(channel.Id, true)
 			model.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName(), relayInfo.GetUpstreamModelName())
@@ -372,6 +399,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
+		service.AppendRetryHop(c, service.RetryHopInfo{
+			ChannelId:     channel.Id,
+			ChannelName:   channel.Name,
+			UpstreamModel: relayInfo.GetUpstreamModelName(),
+			Stage:         "upstream",
+			StatusCode:    newAPIError.StatusCode,
+			Error:         newAPIError.MaskSensitiveErrorWithStatusCode(),
+			DurationMs:    attemptDurationMs,
+		})
 		isUnsupported, _ := isChannelModelUnsupportedError(newAPIError)
 		if isChannelBalanceExhaustedError(newAPIError) {
 			model.RecordChannelBalanceExhausted(channel.Id, newAPIError.Error())
@@ -480,7 +516,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		service.RecordChannelControlRequestMetric(c.Request.Context(), relayInfo.TokenGroup, false, int64(len(useChannel)))
 		if shouldRecordFinalRelayError(hasUpstreamAttempt, newAPIError) {
-			recordChannelErrorLog(c, 0, newAPIError, relayInfo)
+			logErr := newAPIError
+			if lastCostGuardErr != nil && strings.Contains(newAPIError.Error(), "当前模型通道繁忙或暂不支持该请求") {
+				logErr = lastCostGuardErr
+			}
+			recordChannelErrorLog(c, 0, logErr, relayInfo)
 		}
 		gopool.Go(func() {
 			perfmetrics.RecordRelaySample(relayInfo, false, 0)
@@ -1180,6 +1220,9 @@ func recordChannelErrorLog(c *gin.Context, channelId int, err *types.NewAPIError
 	other.SetPublic("error_code", err.GetErrorCode())
 	other.SetPublic("status_code", err.StatusCode)
 	other.SetAdmin("use_channel", c.GetStringSlice("use_channel"))
+	if retryChain := service.GetRetryChain(c); len(retryChain) > 0 {
+		other.SetAdmin("retry_chain", retryChain)
+	}
 	isMultiKey := common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)
 	if isMultiKey {
 		other.SetAdmin("is_multi_key", true)

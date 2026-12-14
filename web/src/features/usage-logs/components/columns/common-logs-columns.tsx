@@ -74,6 +74,7 @@ import {
 import type { LogOtherData } from '../../types'
 import { CostComparisonDialog } from '../dialogs/cost-comparison-dialog'
 import { DetailsDialog } from '../dialogs/details-dialog'
+import { RetryChainDialog } from '../dialogs/retry-chain-dialog'
 import { LogCostDisplay, OriginalCostDisplay } from '../log-cost-display'
 import {
   buildChannelSourceLookup,
@@ -417,6 +418,7 @@ export function useCommonLogsColumns(
           const { sensitiveVisible, setAffinityTarget, setAffinityDialogOpen } =
             useUsageLogsContext()
           const navigate = useNavigate()
+          const [retryDialogOpen, setRetryDialogOpen] = useState(false)
           const log = row.original
 
           if (!isDisplayableLogType(log.type)) return null
@@ -427,7 +429,12 @@ export function useCommonLogsColumns(
           const useChannel = Array.isArray(rawUseChannel)
             ? rawUseChannel.map(String).filter(Boolean)
             : []
-          const hasRetryChain = useChannel.length > 1
+          const retryChain = Array.isArray(other?.admin_info?.retry_chain)
+            ? other.admin_info.retry_chain
+            : []
+          const hasRetryChain = useChannel.length > 1 || retryChain.length > 1
+          const showAdminRetryTrigger =
+            isAdmin && (hasRetryChain || retryChain.length > 0)
           const channelChain = hasRetryChain
             ? useChannel.join(' → ')
             : undefined
@@ -538,7 +545,31 @@ export function useCommonLogsColumns(
                         aria-label={`${t('Key')} ${multiKeyIndex}`}
                       />
                     )}
-                    {hasRetryChain && (
+                    {showAdminRetryTrigger ? (
+                      <>
+                        <button
+                          type='button'
+                          className='text-muted-foreground hover:text-foreground hover:bg-amber-500/10 focus-visible:ring-ring inline-flex size-5 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:ring-2 focus-visible:outline-none cursor-pointer'
+                          aria-label={t('Retry Chain')}
+                          title='点击查看全链路报错详情'
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setRetryDialogOpen(true)
+                          }}
+                        >
+                          <GitBranch
+                            className='size-3.5 text-amber-500'
+                            aria-hidden='true'
+                          />
+                        </button>
+                        <RetryChainDialog
+                          log={log}
+                          other={other}
+                          open={retryDialogOpen}
+                          onOpenChange={setRetryDialogOpen}
+                        />
+                      </>
+                    ) : hasRetryChain ? (
                       <Popover>
                         <PopoverTrigger
                           render={
@@ -568,7 +599,7 @@ export function useCommonLogsColumns(
                           </div>
                         </PopoverContent>
                       </Popover>
-                    )}
+                    ) : null}
                     {affinity && (
                       <button
                         type='button'

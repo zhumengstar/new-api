@@ -65,6 +65,60 @@ func appendRequestPath(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other
 	}
 }
 
+const ContextKeyRetryChain = "retry_chain"
+
+// RetryHopInfo records per-attempt routing and error details for admin diagnostics.
+type RetryHopInfo struct {
+	Attempt       int    `json:"attempt"`
+	ChannelId     int    `json:"channel_id"`
+	ChannelName   string `json:"channel_name,omitempty"`
+	UpstreamModel string `json:"upstream_model,omitempty"`
+	Stage         string `json:"stage"`
+	StatusCode    int    `json:"status_code,omitempty"`
+	Error         string `json:"error,omitempty"`
+	DurationMs    int64  `json:"duration_ms,omitempty"`
+}
+
+func truncateRetryHopError(msg string, maxRunes int) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" || maxRunes <= 0 {
+		return msg
+	}
+	runes := []rune(msg)
+	if len(runes) <= maxRunes {
+		return msg
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func AppendRetryHop(ctx *gin.Context, hop RetryHopInfo) {
+	if ctx == nil {
+		return
+	}
+	chain := GetRetryChain(ctx)
+	if hop.Attempt <= 0 {
+		hop.Attempt = len(chain) + 1
+	}
+	hop.Error = truncateRetryHopError(hop.Error, 500)
+	chain = append(chain, hop)
+	ctx.Set(ContextKeyRetryChain, chain)
+}
+
+func GetRetryChain(ctx *gin.Context) []RetryHopInfo {
+	if ctx == nil {
+		return nil
+	}
+	raw, exists := ctx.Get(ContextKeyRetryChain)
+	if !exists || raw == nil {
+		return nil
+	}
+	chain, ok := raw.([]RetryHopInfo)
+	if !ok {
+		return nil
+	}
+	return chain
+}
+
 // AppendRelayLogAdminInfo records relay routing and conversion diagnostics in
 // the admin-only scope shared by successful and failed request logs.
 func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
@@ -72,6 +126,9 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 		return
 	}
 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
+	if retryChain := GetRetryChain(ctx); len(retryChain) > 0 {
+		other.SetAdmin("retry_chain", retryChain)
+	}
 	if relayInfo != nil {
 		if billingModel := relayInfo.GetBillingModelName(); billingModel != "" && billingModel != relayInfo.OriginModelName {
 			other.SetAdmin("billing_model", billingModel)

@@ -752,7 +752,40 @@ export function DetailsDialog(props: DetailsDialogProps) {
           )}
 
           {channelChain && props.isAdmin && (
-            <DetailRow label={t('Retry Chain')} value={channelChain} mono />
+            <DetailRow
+              label={t('Retry Chain')}
+              value={
+                <div className='flex flex-col gap-1.5'>
+                  <span>{channelChain}</span>
+                  {Array.isArray(other?.admin_info?.retry_chain) &&
+                    other.admin_info.retry_chain.length > 0 && (
+                      <div className='flex flex-col gap-1 pt-0.5'>
+                        {other.admin_info.retry_chain.map((hop, idx) => (
+                          <div
+                            key={`${hop.attempt}-${hop.channel_id}-${idx}`}
+                            className='rounded border border-border/60 bg-muted/30 px-2 py-1 text-[11px] leading-snug'
+                          >
+                            <span className='font-semibold'>
+                              #{hop.attempt || idx + 1} 渠道 #{hop.channel_id}
+                            </span>
+                            {hop.status_code ? (
+                              <span className='ml-1.5 text-rose-500'>
+                                [{hop.status_code}]
+                              </span>
+                            ) : null}
+                            {hop.error ? (
+                              <div className='mt-0.5 text-muted-foreground break-all whitespace-pre-wrap'>
+                                {hop.error}
+                              </div>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                </div>
+              }
+              mono
+            />
           )}
 
           {props.log.token_name && (

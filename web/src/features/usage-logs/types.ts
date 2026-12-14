@@ -124,11 +124,23 @@ export interface ToolSurchargeItem {
   price: number
 }
 
+export interface RetryHopInfo {
+  attempt: number
+  channel_id: number
+  channel_name?: string
+  upstream_model?: string
+  stage: 'get_channel' | 'cost_guard' | 'upstream' | 'success' | string
+  status_code?: number
+  error?: string
+  duration_ms?: number
+}
+
 export interface LogOtherData {
   admin_info?: {
     is_multi_key?: boolean
     multi_key_index?: number
     use_channel?: number[]
+    retry_chain?: RetryHopInfo[]
     local_count_tokens?: boolean
     usage_billing_path?: UsageBillingPath | string
     channel_affinity?: ChannelAffinityInfo
