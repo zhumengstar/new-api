@@ -121,3 +121,22 @@ func TestRewriteGeminiHostedImagesAndEstimateTokens(t *testing.T) {
 	require.NotNil(t, respInlineToURL.Candidates[0].Content.Parts[0].FileData)
 	require.True(t, strings.HasPrefix(respInlineToURL.Candidates[0].Content.Parts[0].FileData.FileUri, "https://vip.muling.store/api/images/hosted/"))
 }
+
+func TestNormalizeGeminiStreamChunkMatchesNative(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{}
+
+	// #589 empty parts[] STOP chunk -> normalized to non-empty parts:[{"text":""}]
+	stopChunk := `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP","index":0}],"modelVersion":"[官逆]gemini-4-argon"}`
+	outStop := rewriteGeminiResponseModelString(ctx, info, stopChunk, "gemini-4-argon")
+	require.NotContains(t, outStop, `"parts":[]`)
+	require.Contains(t, outStop, `"parts":[{"text":""}]`)
+	require.Contains(t, outStop, `"modelVersion":"gemini-4-argon"`)
+
+	// #589 empty candidates[] + billing_usage chunk -> normalized with candidate[0] and stripped billing_usage
+	tailChunk := `{"candidates":[],"usageMetadata":{"promptTokenCount":13,"candidatesTokenCount":4,"totalTokenCount":17,"billing_usage":{"source":"gemini_chat"}}}`
+	outTail := rewriteGeminiResponseModelString(ctx, info, tailChunk, "gemini-4-argon")
+	require.NotContains(t, outTail, "billing_usage")
+	require.NotContains(t, outTail, `"candidates":[]`)
+	require.Contains(t, outTail, `"parts":[{"text":""}]`)
+}
