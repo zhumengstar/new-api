@@ -357,6 +357,57 @@ func ensureGeminiInlineImageUsageMetadata(response *dto.GeminiChatResponse) bool
 	return true
 }
 
+// rewriteGeminiHostedImagesAndEstimateTokens fetches external image URLs returned
+// by channels such as #592 (yottsuno.online), hosts them locally under our system's
+// external URL, rewrites fileData.fileUri, and ensures resolution-tier image tokens
+// are included in UsageMetadata and logs consistently with inlineData channels (#444).
+func rewriteGeminiHostedImagesAndEstimateTokens(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) (bool, int) {
+	if response == nil {
+		return false, 0
+	}
+	changed := false
+	extraImageTokens := 0
+	for i := range response.Candidates {
+		for j := range response.Candidates[i].Content.Parts {
+			part := &response.Candidates[i].Content.Parts[j]
+			if part.FileData == nil || part.FileData.FileUri == "" {
+				continue
+			}
+			if !service.ShouldHostUpstreamImage(info, part.FileData.FileUri) {
+				continue
+			}
+			hostedURL, _, mimeType, w, h, err := service.FetchAndHostUpstreamImage(c, info, part.FileData.FileUri)
+			if err != nil {
+				logger.LogWarn(c, fmt.Sprintf("failed to host upstream gemini image url=%s: %v", part.FileData.FileUri, err))
+				continue
+			}
+			part.FileData.FileUri = hostedURL
+			if part.FileData.MimeType == "" && mimeType != "" {
+				part.FileData.MimeType = mimeType
+			}
+			changed = true
+			tok := geminiImageBaseTokensForDimensions(w, h)
+			if tok <= 0 {
+				tok = 1680
+			}
+			extraImageTokens += tok
+		}
+	}
+	if extraImageTokens > 0 && response.UsageMetadata.CandidatesTokenCount < extraImageTokens {
+		response.UsageMetadata.CandidatesTokenCount += extraImageTokens
+		total := response.UsageMetadata.PromptTokenCount +
+			response.UsageMetadata.ToolUsePromptTokenCount +
+			response.UsageMetadata.CandidatesTokenCount +
+			response.UsageMetadata.ThoughtsTokenCount
+		if total > response.UsageMetadata.TotalTokenCount {
+			response.UsageMetadata.TotalTokenCount = total
+		}
+		response.HasUsageMetadata = true
+		changed = true
+	}
+	return changed, extraImageTokens
+}
+
 func geminiResponseInlineImageCount(response *dto.GeminiChatResponse) int {
 	if response == nil {
 		return 0
@@ -520,6 +571,16 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 					}
 					break
 				}
+			}
+		}
+
+		if hostedChanged, hostedImgTok := rewriteGeminiHostedImagesAndEstimateTokens(c, info, &geminiResponse); hostedChanged {
+			if hostedImgTok > 0 {
+				imageCount++
+				imageBaseTokens += hostedImgTok
+			}
+			if newBytes, mErr := common.Marshal(&geminiResponse); mErr == nil {
+				data = string(newBytes)
 			}
 		}
 
@@ -854,6 +915,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 			}
 		}
 	}
+	_, _ = rewriteGeminiHostedImagesAndEstimateTokens(c, info, &geminiResponse)
 	fullTextResponse := responseGeminiChat2OpenAI(c, &geminiResponse)
 	if originModel := info.GetOriginModelName(); originModel != "" {
 		fullTextResponse.Model = originModel

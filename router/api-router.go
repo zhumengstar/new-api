@@ -13,6 +13,7 @@ import (
 )
 
 func SetApiRouter(router *gin.Engine) {
+	router.GET("/api/images/hosted/:filename", controller.ServeHostedImage)
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.RouteTag("api"))
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))

@@ -44,10 +44,29 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 
 	info.UpdateImageCount(gjson.GetBytes(responseBody, "data.#").Int())
 
+	hostedImgTokens := 0
+	var preImageResp dto.ImageResponse
+	if err := common.Unmarshal(responseBody, &preImageResp); err == nil && len(preImageResp.Data) > 0 {
+		for idx, item := range preImageResp.Data {
+			if item.Url != "" && service.ShouldHostUpstreamImage(info, item.Url) {
+				if hostedURL, _, _, _, _, hErr := service.FetchAndHostUpstreamImage(c, info, item.Url); hErr == nil && hostedURL != "" {
+					if updatedBody, sErr := sjson.SetBytes(responseBody, fmt.Sprintf("data.%d.url", idx), hostedURL); sErr == nil {
+						responseBody = updatedBody
+					}
+					hostedImgTokens += 1056
+				}
+			}
+		}
+	}
+
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	normalizeOpenAIUsage(&usageResp.Usage)
+	if usageResp.Usage.CompletionTokens == 0 && hostedImgTokens > 0 {
+		usageResp.Usage.CompletionTokens = hostedImgTokens
+		usageResp.Usage.TotalTokens = usageResp.Usage.PromptTokens + usageResp.Usage.CompletionTokens
+	}
 	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
 	var imageResp dto.ImageResponse
 	if err := common.Unmarshal(responseBody, &imageResp); err == nil && len(imageResp.Data) > 0 {
