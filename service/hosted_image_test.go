@@ -68,3 +68,16 @@ func TestFetchAndHostUpstreamImage(t *testing.T) {
 	_, _, badOK := ResolveHostedImageFile("../etc/passwd")
 	require.False(t, badOK)
 }
+
+func TestEstimateImageOutputTokens(t *testing.T) {
+	require.Equal(t, 747, EstimateImageOutputTokens(512, 512, 0))
+	require.Equal(t, 1120, EstimateImageOutputTokens(1024, 1024, 0))
+	require.Equal(t, 1680, EstimateImageOutputTokens(2048, 2048, 0))
+	require.Equal(t, 2520, EstimateImageOutputTokens(4096, 4096, 0))
+
+	// Byte-size fallback when dimensions are unavailable
+	require.Equal(t, 747, EstimateImageOutputTokens(0, 0, 120*1024))
+	require.Equal(t, 1120, EstimateImageOutputTokens(0, 0, 380*1024))
+	require.Equal(t, 1680, EstimateImageOutputTokens(0, 0, 900*1024))
+	require.Equal(t, 2520, EstimateImageOutputTokens(0, 0, 2*1024*1024))
+}

@@ -49,11 +49,11 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	if err := common.Unmarshal(responseBody, &preImageResp); err == nil && len(preImageResp.Data) > 0 {
 		for idx, item := range preImageResp.Data {
 			if item.Url != "" && service.ShouldHostUpstreamImage(info, item.Url) {
-				if hostedURL, _, _, _, _, hErr := service.FetchAndHostUpstreamImage(c, info, item.Url); hErr == nil && hostedURL != "" {
+				if hostedURL, imgBytes, _, w, h, hErr := service.FetchAndHostUpstreamImage(c, info, item.Url); hErr == nil && hostedURL != "" {
 					if updatedBody, sErr := sjson.SetBytes(responseBody, fmt.Sprintf("data.%d.url", idx), hostedURL); sErr == nil {
 						responseBody = updatedBody
 					}
-					hostedImgTokens += 1056
+					hostedImgTokens += service.EstimateImageOutputTokens(w, h, len(imgBytes))
 				}
 			}
 		}

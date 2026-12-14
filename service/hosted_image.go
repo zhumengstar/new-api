@@ -210,6 +210,41 @@ func FetchAndHostUpstreamImage(c *gin.Context, info *relaycommon.RelayInfo, rawU
 	return hostedURL, imgBytes, mimeType, width, height, nil
 }
 
+// EstimateImageOutputTokens returns Google's official image output token tier
+// (747 / 1120 / 1680 / 2520) from actual pixel dimensions, falling back to
+// actual image byte size if dimensions cannot be decoded.
+func EstimateImageOutputTokens(width, height, byteLen int) int {
+	if width > 0 && height > 0 {
+		maxDim := width
+		if height > maxDim {
+			maxDim = height
+		}
+		switch {
+		case maxDim <= 640:
+			return 747
+		case maxDim <= 1536:
+			return 1120
+		case maxDim <= 3072:
+			return 1680
+		default:
+			return 2520
+		}
+	}
+	if byteLen <= 0 {
+		return 0
+	}
+	switch {
+	case byteLen <= 250*1024:
+		return 747
+	case byteLen <= 600*1024:
+		return 1120
+	case byteLen <= 1536*1024:
+		return 1680
+	default:
+		return 2520
+	}
+}
+
 // ResolveHostedImageFile validates a hosted filename and returns its safe disk path and MIME type.
 func ResolveHostedImageFile(filename string) (string, string, bool) {
 	clean := filepath.Base(strings.TrimSpace(filename))
