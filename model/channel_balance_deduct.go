@@ -83,8 +83,8 @@ func DeductChannelBalanceByCost(channelId int, costUSD float64) {
 
 	if DB != nil {
 		if err := DB.Model(&Channel{}).
-			Where("id IN ? AND balance_updated_time > 0", targetIDs).
-			UpdateColumn("balance", gorm.Expr("balance - ?", costUSD)).Error; err != nil {
+			Where("id IN ? AND balance_updated_time > 0 AND balance > 0", targetIDs).
+			UpdateColumn("balance", gorm.Expr("GREATEST(balance - ?, 0)", costUSD)).Error; err != nil {
 			common.SysLog(fmt.Sprintf("failed to deduct channel balance: channel_id=%d, targets=%v, cost=%.6f, err=%v", channelId, targetIDs, costUSD, err))
 		}
 	}
@@ -92,8 +92,11 @@ func DeductChannelBalanceByCost(channelId int, costUSD float64) {
 	if common.MemoryCacheEnabled {
 		channelSyncLock.Lock()
 		for _, id := range targetIDs {
-			if ch, ok := channelsIDM[id]; ok && ch != nil && ch.BalanceUpdatedTime > 0 {
+			if ch, ok := channelsIDM[id]; ok && ch != nil && ch.BalanceUpdatedTime > 0 && ch.Balance > 0 {
 				ch.Balance -= costUSD
+				if ch.Balance < 0 {
+					ch.Balance = 0
+				}
 			}
 		}
 		channelSyncLock.Unlock()
