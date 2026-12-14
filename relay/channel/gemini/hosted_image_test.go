@@ -71,6 +71,12 @@ func TestRewriteGeminiHostedImagesAndEstimateTokens(t *testing.T) {
 	require.NotNil(t, respDefault.Candidates[0].Content.Parts[0].InlineData)
 	require.Equal(t, base64.StdEncoding.EncodeToString(buf.Bytes()), respDefault.Candidates[0].Content.Parts[0].InlineData.Data)
 	require.Equal(t, expectedTok, respDefault.UsageMetadata.CandidatesTokenCount)
+	genRaw, exists := defaultCtx.Get("generated_images")
+	require.True(t, exists)
+	genList, ok := genRaw.([]service.GeneratedImageInfo)
+	require.True(t, ok)
+	require.Len(t, genList, 1)
+	require.True(t, strings.HasPrefix(genList[0].URL, "https://vip.muling.store/api/images/hosted/"))
 
 	// 2. Explicit URL mode (?response_format=url): upstream URL -> system hosted URL
 	urlCtx, _ := gin.CreateTestContext(httptest.NewRecorder())

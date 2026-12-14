@@ -247,8 +247,30 @@ func SaveHostedImageBytes(c *gin.Context, imgBytes []byte, hintMime string, hint
 	return hostedURL, mimeType, width, height, nil
 }
 
+// AppendGeneratedImageForLog records a generated image preview entry onto gin.Context
+// so DetailsDialog in usage logs can render thumbnails for any image generation
+// (both Base64 and URL responses, across Gemini and OpenAI channels).
+func AppendGeneratedImageForLog(c *gin.Context, item GeneratedImageInfo) {
+	if c == nil || strings.TrimSpace(item.URL) == "" {
+		return
+	}
+	var list []GeneratedImageInfo
+	if raw, exists := c.Get("generated_images"); exists {
+		if existing, ok := raw.([]GeneratedImageInfo); ok {
+			list = existing
+		}
+	}
+	for _, it := range list {
+		if it.URL == item.URL {
+			return
+		}
+	}
+	list = append(list, item)
+	c.Set("generated_images", list)
+}
+
 // HostBase64Image decodes a Base64 image, saves it locally, and returns our system's external URL.
-func HostBase64Image(c *gin.Context, b64Data string, mimeType string) (hostedURL string, rawLen int, resolvedMime string, err error) {
+func HostBase64Image(c *gin.Context, b64Data string, mimeType string) (hostedURL string, rawLen int, resolvedMime string, width int, height int, err error) {
 	clean := strings.TrimSpace(b64Data)
 	if idx := strings.Index(clean, ";base64,"); idx != -1 && strings.HasPrefix(clean, "data:") {
 		if mimeType == "" {
@@ -260,14 +282,14 @@ func HostBase64Image(c *gin.Context, b64Data string, mimeType string) (hostedURL
 	if decErr != nil {
 		imgBytes, decErr = base64.RawStdEncoding.DecodeString(clean)
 		if decErr != nil {
-			return "", 0, "", decErr
+			return "", 0, "", 0, 0, decErr
 		}
 	}
-	hostedURL, resolvedMime, _, _, saveErr := SaveHostedImageBytes(c, imgBytes, mimeType, "")
+	hostedURL, resolvedMime, width, height, saveErr := SaveHostedImageBytes(c, imgBytes, mimeType, "")
 	if saveErr != nil {
-		return "", 0, "", saveErr
+		return "", 0, "", 0, 0, saveErr
 	}
-	return hostedURL, len(imgBytes), resolvedMime, nil
+	return hostedURL, len(imgBytes), resolvedMime, width, height, nil
 }
 
 // FetchAndHostUpstreamImage downloads an upstream image, stores it locally,

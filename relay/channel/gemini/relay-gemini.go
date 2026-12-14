@@ -430,30 +430,32 @@ func rewriteGeminiHostedImagesAndEstimateTokens(c *gin.Context, info *relaycommo
 
 			// Case 1: Upstream returned external image URL (fileData.fileUri)
 			if part.FileData != nil && part.FileData.FileUri != "" && service.ShouldHostUpstreamImage(info, part.FileData.FileUri) {
+				hostedURL, imgBytes, mimeType, w, h, err := service.FetchAndHostUpstreamImage(c, info, part.FileData.FileUri)
+				if err != nil {
+					logger.LogWarn(c, fmt.Sprintf("failed to host upstream gemini image url=%s: %v", part.FileData.FileUri, err))
+					continue
+				}
+				if mimeType == "" {
+					mimeType = part.FileData.MimeType
+				}
+				if mimeType == "" {
+					mimeType = "image/jpeg"
+				}
+				service.AppendGeneratedImageForLog(c, service.GeneratedImageInfo{
+					URL:      hostedURL,
+					Size:     int64(len(imgBytes)),
+					MimeType: mimeType,
+					Width:    w,
+					Height:   h,
+				})
 				if wantURL {
-					hostedURL, imgBytes, mimeType, _, _, err := service.FetchAndHostUpstreamImage(c, info, part.FileData.FileUri)
-					if err != nil {
-						logger.LogWarn(c, fmt.Sprintf("failed to host upstream gemini image url=%s: %v", part.FileData.FileUri, err))
-						continue
-					}
 					part.FileData.FileUri = hostedURL
-					if part.FileData.MimeType == "" && mimeType != "" {
+					if part.FileData.MimeType == "" {
 						part.FileData.MimeType = mimeType
 					}
 					changed = true
 					extraImageTokens += service.EstimateImageOutputTokens(len(imgBytes))
 				} else {
-					imgBytes, mimeType, err := service.FetchUpstreamImageBytes(part.FileData.FileUri)
-					if err != nil {
-						logger.LogWarn(c, fmt.Sprintf("failed to fetch upstream gemini image for b64 url=%s: %v", part.FileData.FileUri, err))
-						continue
-					}
-					if mimeType == "" {
-						mimeType = part.FileData.MimeType
-					}
-					if mimeType == "" {
-						mimeType = "image/jpeg"
-					}
 					part.InlineData = &dto.GeminiInlineData{
 						MimeType: mimeType,
 						Data:     base64.StdEncoding.EncodeToString(imgBytes),
@@ -465,23 +467,35 @@ func rewriteGeminiHostedImagesAndEstimateTokens(c *gin.Context, info *relaycommo
 				continue
 			}
 
-			// Case 2: Upstream returned inlineData (B64) and caller explicitly requested URL
-			if wantURL && part.InlineData != nil && part.InlineData.Data != "" {
-				hostedURL, rawLen, resolvedMime, err := service.HostBase64Image(c, part.InlineData.Data, part.InlineData.MimeType)
-				if err != nil {
-					logger.LogWarn(c, fmt.Sprintf("failed to host inline gemini image: %v", err))
-					continue
+			// Case 2: Upstream returned inlineData (B64) — host preview for log details (and replace payload if wantURL)
+			if part.InlineData != nil && part.InlineData.Data != "" {
+				mimeLower := strings.ToLower(strings.TrimSpace(part.InlineData.MimeType))
+				if mimeLower == "" || strings.HasPrefix(mimeLower, "image/") {
+					hostedURL, rawLen, resolvedMime, w, h, err := service.HostBase64Image(c, part.InlineData.Data, part.InlineData.MimeType)
+					if err != nil {
+						logger.LogWarn(c, fmt.Sprintf("failed to host inline gemini image: %v", err))
+					} else {
+						if resolvedMime == "" {
+							resolvedMime = part.InlineData.MimeType
+						}
+						service.AppendGeneratedImageForLog(c, service.GeneratedImageInfo{
+							URL:      hostedURL,
+							Size:     int64(rawLen),
+							MimeType: resolvedMime,
+							Width:    w,
+							Height:   h,
+						})
+						if wantURL {
+							part.FileData = &dto.GeminiFileData{
+								MimeType: resolvedMime,
+								FileUri:  hostedURL,
+							}
+							part.InlineData = nil
+							changed = true
+							extraImageTokens += service.EstimateImageOutputTokens(rawLen)
+						}
+					}
 				}
-				if resolvedMime == "" {
-					resolvedMime = part.InlineData.MimeType
-				}
-				part.FileData = &dto.GeminiFileData{
-					MimeType: resolvedMime,
-					FileUri:  hostedURL,
-				}
-				part.InlineData = nil
-				changed = true
-				extraImageTokens += service.EstimateImageOutputTokens(rawLen)
 			}
 		}
 	}
