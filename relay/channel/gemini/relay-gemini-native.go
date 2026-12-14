@@ -41,6 +41,28 @@ func rewriteGeminiResponseModelBytes(c *gin.Context, info *relaycommon.RelayInfo
 			}
 		}
 	}
+	// 剥离上游透传的内部计费字段，并把 #589 等逆向渠道的空 candidates/parts 块规范化为与 #574 一致的标准结构
+	if gjson.GetBytes(body, "usageMetadata.billing_usage").Exists() {
+		if updated, err := sjson.DeleteBytes(body, "usageMetadata.billing_usage"); err == nil {
+			body = updated
+		}
+	}
+	cands := gjson.GetBytes(body, "candidates")
+	if cands.IsArray() {
+		candArr := cands.Array()
+		if len(candArr) == 0 && gjson.GetBytes(body, "usageMetadata").Exists() {
+			if updated, err := sjson.SetRawBytes(body, "candidates.0", []byte(`{"content":{"role":"model","parts":[{"text":""}]},"index":0}`)); err == nil {
+				body = updated
+			}
+		} else if len(candArr) > 0 {
+			parts := gjson.GetBytes(body, "candidates.0.content.parts")
+			if parts.IsArray() && len(parts.Array()) == 0 {
+				if updated, err := sjson.SetRawBytes(body, "candidates.0.content.parts.0", []byte(`{"text":""}`)); err == nil {
+					body = updated
+				}
+			}
+		}
+	}
 	return body
 }
 
@@ -48,7 +70,11 @@ func rewriteGeminiResponseModelString(c *gin.Context, info *relaycommon.RelayInf
 	if data == "" {
 		return data
 	}
-	if !strings.Contains(data, "modelVersion") && !strings.Contains(data, `"model"`) {
+	if !strings.Contains(data, "modelVersion") &&
+		!strings.Contains(data, `"model"`) &&
+		!strings.Contains(data, "billing_usage") &&
+		!strings.Contains(data, `"candidates":[]`) &&
+		!strings.Contains(data, `"parts":[]`) {
 		return data
 	}
 	return string(rewriteGeminiResponseModelBytes(c, info, []byte(data), originModel))
