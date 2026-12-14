@@ -12,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
@@ -467,7 +468,7 @@ func autoHealLosingUserThresholds() []LossAutoHealItem {
 		if matchedIdx >= 0 {
 			userSetting.UserPerCallThresholds[matchedIdx].MinInputTokens = needed
 		} else {
-			userSetting.UserPerCallThresholds = append(userSetting.UserPerCallThresholds, model.UserPerCallThresholdRule{
+			userSetting.UserPerCallThresholds = append(userSetting.UserPerCallThresholds, dto.UserPerCallThresholdRule{
 				Models:         []string{lr.ModelName},
 				MinInputTokens: needed,
 			})
