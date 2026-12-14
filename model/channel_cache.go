@@ -756,7 +756,9 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 							continue
 						}
 					} else if hasUserThreshold && effectiveInputForRouting < effUserThresh {
-						nonStrictPerCallFallback = append(nonStrictPerCallFallback, chId)
+						if isUserPerCall || rule.Price <= 0 || estUserRev >= rule.Price*1.05 {
+							nonStrictPerCallFallback = append(nonStrictPerCallFallback, chId)
+						}
 						continue
 					}
 					estCost = rule.Price
