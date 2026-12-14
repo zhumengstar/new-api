@@ -596,10 +596,7 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 				return fmt.Errorf("通道 #%d 预估成本 ($%.4f) 接近或高于您的单次售价 ($%.4f)，已拦截防亏本", channel.Id, estCost, userPrice)
 			}
 		} else if rule := model.ResolveChannelModelCostRule(channel, info.UsingGroup, originModel); rule != nil && rule.Mode == "per_call" && rule.Price > 0 {
-			// 2. 按量付费用户命中按次通道时：严格校验输入阈值 + 最低预估营收 >= 通道成本（覆盖重试兜底路径）
-			if rule.StrictMinInput && rule.MinInputTokens > 0 && estIn < rule.MinInputTokens {
-				return fmt.Errorf("当前请求预估输入 (%d) 未达到通道 #%d 严格阈值 (%d)，已拦截防亏本", estIn, channel.Id, rule.MinInputTokens)
-			}
+			// 2. 按量付费用户命中按次通道时：不再按固定“小请求”一刀切，仅校验实际预估营收 >= 通道成本（避免上游按量通道承压时白白拒绝盈利请求）
 			gRatio := ratio_setting.GetGroupRatio(info.UsingGroup)
 			if gRatio <= 0 {
 				gRatio = 1.0
@@ -607,11 +604,15 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 			if u, err := model.GetUserCache(info.UserId); err == nil && u != nil {
 				gRatio = service.GetUserGroupRatioWithSetting(u.GetSetting(), u.Group, info.UsingGroup)
 			}
-			mRatio, _, _ := ratio_setting.GetModelRatio(originModel)
+			mRatio, compRatio, _ := ratio_setting.GetModelRatio(originModel)
 			if mRatio <= 0 {
 				mRatio = 1.0
 			}
-			estUserRev := (float64(estIn) * (mRatio * 2.0) / 1_000_000.0) * gRatio
+			if compRatio <= 0 {
+				compRatio = 5.0
+			}
+			avgOut := model.GetUserOrModelAvgOutputTokens(info.UserId, originModel)
+			estUserRev := ((float64(estIn)*mRatio*2.0 + float64(avgOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
 			if estUserRev < rule.Price {
 				return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", estUserRev, rule.Price)
 			}
