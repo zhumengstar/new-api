@@ -36,12 +36,25 @@ func StartChannelNoBalanceProbeTask() {
 	channelNoBalanceProbeOnce.Do(func() {
 		go func() {
 			time.Sleep(channelNoBalanceProbeInitialDelay)
-			_, _ = ProbeNoBalanceChannels(context.Background())
+			if model.IsScheduledTaskEnabled("channel_no_balance_probe") {
+				t0 := time.Now()
+				p, rec := ProbeNoBalanceChannels(context.Background())
+				if p > 0 || rec > 0 {
+					model.RecordScheduledTaskRun("channel_no_balance_probe", "ok", fmt.Sprintf("探测 %d 个爆红渠道，恢复 %d 个", p, rec), fmt.Sprintf(`{"probed":%d,"recovered":%d}`, p, rec), fmt.Sprintf(`{"probed":%d,"recovered":%d}`, p, rec), 0, time.Since(t0).Milliseconds())
+				}
+			}
 
 			ticker := time.NewTicker(channelNoBalanceProbeInterval)
 			defer ticker.Stop()
 			for range ticker.C {
-				_, _ = ProbeNoBalanceChannels(context.Background())
+				if !model.IsScheduledTaskEnabled("channel_no_balance_probe") {
+					continue
+				}
+				t0 := time.Now()
+				p, rec := ProbeNoBalanceChannels(context.Background())
+				if p > 0 || rec > 0 {
+					model.RecordScheduledTaskRun("channel_no_balance_probe", "ok", fmt.Sprintf("探测 %d 个爆红渠道，恢复 %d 个", p, rec), fmt.Sprintf(`{"probed":%d,"recovered":%d}`, p, rec), fmt.Sprintf(`{"probed":%d,"recovered":%d}`, p, rec), 0, time.Since(t0).Milliseconds())
+				}
 			}
 		}()
 		common.SysLog("channel no-balance probe worker started (interval=1m, timeout=15s)")

@@ -144,6 +144,12 @@ export function useSidebarData(): SidebarData {
             icon: Radio,
           },
           {
+            title: t('Scheduled Tasks', '定时任务监控'),
+            url: '/scheduled-tasks',
+            icon: Activity,
+            requiredRole: ROLE.ADMIN,
+          },
+          {
             title: t('Exclusive & Cost', '来源成本'),
             url: '/channels/exclusive',
             icon: ShieldCheck,

@@ -524,12 +524,25 @@ func StartChannelModelAutoRecovery() {
 	channelModelRecoveryOnce.Do(func() {
 		go func() {
 			seedChannelModelFailuresFromLogs()
-			_, _ = ProbeAndRecoverChannelModels(context.Background())
+			if model.IsScheduledTaskEnabled("channel_model_auto_disable") {
+				t0 := time.Now()
+				p, rec := ProbeAndRecoverChannelModels(context.Background())
+				if p > 0 || rec > 0 {
+					model.RecordScheduledTaskRun("channel_model_auto_disable", "ok", fmt.Sprintf("模型探针探测 %d 项，恢复 %d 项", p, rec), fmt.Sprintf(`{"probed":%d,"recovered":%d}`, p, rec), fmt.Sprintf(`{"probed":%d,"recovered":%d}`, p, rec), 0, time.Since(t0).Milliseconds())
+				}
+			}
 
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
 			for range ticker.C {
-				_, _ = ProbeAndRecoverChannelModels(context.Background())
+				if !model.IsScheduledTaskEnabled("channel_model_auto_disable") {
+					continue
+				}
+				t0 := time.Now()
+				p, rec := ProbeAndRecoverChannelModels(context.Background())
+				if p > 0 || rec > 0 {
+					model.RecordScheduledTaskRun("channel_model_auto_disable", "ok", fmt.Sprintf("模型探针探测 %d 项，恢复 %d 项", p, rec), fmt.Sprintf(`{"probed":%d,"recovered":%d}`, p, rec), fmt.Sprintf(`{"probed":%d,"recovered":%d}`, p, rec), 0, time.Since(t0).Milliseconds())
+				}
 			}
 		}()
 		common.SysLog("channel model auto-recovery canary worker started (canary_real_traffic, interval=1m, tick=30s)")
