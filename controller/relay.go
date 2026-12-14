@@ -485,7 +485,41 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		gopool.Go(func() {
 			perfmetrics.RecordRelaySample(relayInfo, false, 0)
 		})
+		newAPIError = sanitizeClientRelayError(newAPIError)
 	}
+}
+
+// sanitizeClientRelayError ensures no internal channel IDs, cost/price rules,
+// upstream quota errors, or upstream model prefixes ([官逆], [enterprise], etc.)
+// are ever leaked to end users across any model or channel.
+func sanitizeClientRelayError(err *types.NewAPIError) *types.NewAPIError {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	leakMarkers := []string{
+		"通道 #", "channel #", "预估成本", "单次售价", "严格阈值", "已拦截防亏本",
+		"insufficient_user_quota", "insufficient user quota", "remaining quota",
+		"no available channel for model", "(distributor)", "account_rpm_disallowed",
+		"[官逆]", "[vt逆]", "count-[官]", "[enterprise]", "[asf]",
+		"terrakinc", "doro-chat", "myikrm", "corvis", "zzone", "junze", "pjmm", "menghuan", "chuangxiangai",
+	}
+	for _, marker := range leakMarkers {
+		if strings.Contains(lower, marker) {
+			statusCode := err.StatusCode
+			if statusCode == 0 || statusCode == http.StatusBadRequest || statusCode == http.StatusForbidden || statusCode == http.StatusPaymentRequired {
+				statusCode = http.StatusServiceUnavailable
+			}
+			return types.NewError(
+				errors.New("当前模型服务繁忙，请稍后重试"),
+				types.ErrorCodeModelNotFound,
+				types.ErrOptionWithStatusCode(statusCode),
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+	}
+	return err
 }
 
 // CountClaudeTokens implements Anthropic's token-counting utility endpoint.
