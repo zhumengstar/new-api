@@ -365,8 +365,17 @@ func estimateGeminiRequestPromptTokensFallback(c *gin.Context, info *relaycommon
 	if c == nil {
 		return 0
 	}
-	rawBody, err := common.GetRequestBody(c)
-	if err != nil || len(rawBody) == 0 {
+	bodySeeker, err := common.GetRequestBody(c)
+	if err != nil || bodySeeker == nil {
+		return 0
+	}
+	_, _ = bodySeeker.Seek(0, io.SeekStart)
+	var rawBody []byte
+	if r, ok := bodySeeker.(io.Reader); ok {
+		rawBody, _ = io.ReadAll(r)
+	}
+	_, _ = bodySeeker.Seek(0, io.SeekStart)
+	if len(rawBody) == 0 {
 		return 0
 	}
 	var textBuf strings.Builder
@@ -394,7 +403,7 @@ func estimateGeminiRequestPromptTokensFallback(c *gin.Context, info *relaycommon
 		if info != nil {
 			modelName = info.UpstreamModelName
 		}
-		if t, tErr := service.CountTokenInput(textBuf.String(), modelName); tErr == nil && t > 0 {
+		if t := service.CountTokenInput(textBuf.String(), modelName); t > 0 {
 			tokens += t
 		} else {
 			tokens += len([]rune(textBuf.String()))/3 + 4
