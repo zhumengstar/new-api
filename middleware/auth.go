@@ -467,10 +467,26 @@ func TokenAuth() func(c *gin.Context) {
 		userCache.WriteContext(c)
 
 		userGroup := userCache.Group
+		userSetting := userCache.GetSetting()
+		isUserGroupDisabled := func(g string) bool {
+			if g == "" {
+				return false
+			}
+			for _, dg := range userSetting.DisabledGroups {
+				if dg == g {
+					return true
+				}
+			}
+			return false
+		}
 		tokenGroup := token.Group
 		if tokenGroup != "" {
+			if isUserGroupDisabled(tokenGroup) {
+				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "当前分组暂不可用，请稍后重试")
+				return
+			}
 			// check common.UserUsableGroups[userGroup] taking DisabledGroups into account
-			if _, ok := service.GetUserUsableGroupsWithSetting(userCache.GetSetting(), userGroup)[tokenGroup]; !ok {
+			if _, ok := service.GetUserUsableGroupsWithSetting(userSetting, userGroup)[tokenGroup]; !ok {
 				abortWithOpenAiMessage(c, http.StatusForbidden, fmt.Sprintf("无权访问 %s 分组", tokenGroup))
 				return
 			}
@@ -482,6 +498,9 @@ func TokenAuth() func(c *gin.Context) {
 				}
 			}
 			userGroup = tokenGroup
+		} else if isUserGroupDisabled(userGroup) {
+			abortWithOpenAiMessage(c, http.StatusServiceUnavailable, "当前分组暂不可用，请稍后重试")
+			return
 		}
 		common.SetContextKey(c, constant.ContextKeyUsingGroup, userGroup)
 
