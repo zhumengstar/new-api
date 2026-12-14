@@ -641,7 +641,7 @@ func resolveActualUserGroupRatioForRouting(userId int, group string) float64 {
 			}
 		}
 	}
-	if gr := ratio_setting.GetGroupRatioByName(group); gr > 0 {
+	if gr := ratio_setting.GetGroupRatio(group); gr > 0 {
 		return gr
 	}
 	return 0.30
