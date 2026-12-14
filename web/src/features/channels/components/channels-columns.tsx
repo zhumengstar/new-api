@@ -936,10 +936,7 @@ export function SiteBalanceCell({ channel }: { channel: Channel }) {
     }
     setIsSavingBalance(true)
     try {
-      const res = await setChannelBalance(channel.id, {
-        balance: parsed,
-        mode: 'manual',
-      })
+      const res = await setChannelBalance(channel.id, parsed, 'manual')
       if (!res?.success) {
         throw createServerError(res, t('Failed to update balance'))
       }
@@ -1018,7 +1015,7 @@ export function SiteBalanceCell({ channel }: { channel: Channel }) {
             />
             <TooltipContent>
               <p>{remainingTooltipLabel}</p>
-              {channel.type !== 57 && <p>{t('Click to update balance')}</p>}
+              {channel.type !== 57 && <p>点击编辑余额（日志实时扣减）</p>}
             </TooltipContent>
           </Tooltip>
           {sensitiveVisible && channel.type !== 57 && (

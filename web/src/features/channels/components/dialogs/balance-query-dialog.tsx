@@ -370,51 +370,9 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
           </>
         )}
 
-        {/* Balance Update Button */}
-        <Button
-          className='w-full'
-          onClick={handleQueryBalance}
-          disabled={isQuerying}
-        >
-          {isQuerying && <Loader2 className='mr-2 h-4 w-4 animate-spin' />}
-          {!isQuerying && <RefreshCw className='mr-2 h-4 w-4' />}
-          {isQuerying ? t('Querying...') : t('Update Balance')}
-        </Button>
+        {/* Manual Balance Editor (upstream balance auto-fetch removed; balance deducts in real time via logs) */}
         <div className='space-y-3 rounded-lg border p-4'>
-          <div className='text-sm font-medium'>{t('Balance access')}</div>
-          <Input
-            value={balanceUsername}
-            onChange={(e) => setBalanceUsername(e.target.value)}
-            placeholder={t('Login username or email')}
-          />
-          <Input
-            type='text'
-            value={balancePassword}
-            onChange={(e) => setBalancePassword(e.target.value)}
-            placeholder={t('Login password (leave empty to keep)')}
-          />
-          <Input
-            type='text'
-            value={balanceToken}
-            onChange={(e) => setBalanceToken(e.target.value)}
-            placeholder={t('Access token (leave empty to keep)')}
-          />
-          <div className='flex items-center gap-2'>
-            <span className='text-muted-foreground text-sm'>{t('Mode')}</span>
-            <select
-              className='bg-background h-9 rounded-md border px-2 text-sm'
-              value={balanceMode}
-              onChange={(e) =>
-                setBalanceMode(e.target.value as 'auto' | 'manual')
-              }
-            >
-              <option value='auto'>{t('Automatic refresh')}</option>
-              <option value='manual'>{t('Manual balance')}</option>
-            </select>
-          </div>
-          <Button variant='outline' onClick={handleSaveBalanceSettings}>
-            {t('Save balance settings')}
-          </Button>
+          <div className='text-sm font-medium'>手动设置余额（同地址渠道同步，日志实时扣减）</div>
           <div className='flex gap-2'>
             <Input
               type='number'
@@ -423,6 +381,12 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
               value={manualBalance}
               onChange={(e) => setManualBalance(e.target.value)}
               placeholder={t('Manual balance value')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  void handleSaveManualBalance()
+                }
+              }}
             />
             <Button onClick={handleSaveManualBalance}>
               {t('Save balance')}
