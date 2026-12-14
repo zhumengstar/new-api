@@ -397,6 +397,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			relayInfo.LastError = nil
 			model.RecordChannelRelayOutcome(channel.Id, true)
+			model.RecordChannelRelayLatency(channel.Id, attemptDurationMs, false)
 			model.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName(), relayInfo.GetUpstreamModelName())
 			service.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName())
 			service.RecordChannelControlRequestMetric(c.Request.Context(), relayInfo.TokenGroup, true, int64(len(c.GetStringSlice("use_channel"))))
@@ -452,6 +453,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		if time.Since(attemptStartedAt) >= 30*time.Second {
 			retryParam.MarkChannelHardExcluded(channel.Id)
+		}
+		if attemptDurationMs >= 60000 && !relayInfo.StreamContentSent {
+			model.RecordChannelRelayLatency(channel.Id, attemptDurationMs, true)
 		}
 		if shouldStopRetryAfterResponseStarted(c, relayInfo, newAPIError) {
 			logger.LogInfo(c, "upstream response has started; skip channel retry")

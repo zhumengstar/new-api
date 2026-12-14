@@ -486,6 +486,8 @@ type channelRelayHealth struct {
 	consecutiveFails int
 	demotedUntil     int64
 	lastProbeAt      int64
+	emaLatencyMs     float64
+	slowTimeouts     int
 }
 
 var (
@@ -519,6 +521,58 @@ func RecordChannelRelayOutcome(channelId int, success bool) {
 	if st.consecutiveFails >= 5 {
 		st.demotedUntil = now + 90
 	}
+}
+
+// RecordChannelRelayLatency 记录渠道实际响应耗时（EMA）与慢超时（>=60s无首字）次数；
+// 连续3次慢超时触发90秒临时降权，正常快速响应立即恢复。
+func RecordChannelRelayLatency(channelId int, latencyMs int64, isSlowTimeout bool) {
+	if channelId <= 0 || latencyMs <= 0 {
+		return
+	}
+	now := time.Now().Unix()
+	channelRelayHealthMu.Lock()
+	defer channelRelayHealthMu.Unlock()
+	st, ok := channelRelayHealthMap[channelId]
+	if !ok {
+		st = &channelRelayHealth{}
+		channelRelayHealthMap[channelId] = st
+	}
+	if st.emaLatencyMs <= 0 {
+		st.emaLatencyMs = float64(latencyMs)
+	} else {
+		st.emaLatencyMs = st.emaLatencyMs*0.8 + float64(latencyMs)*0.2
+	}
+	if isSlowTimeout {
+		st.slowTimeouts++
+		if st.slowTimeouts >= 3 {
+			st.demotedUntil = now + 90
+		}
+	} else if latencyMs < 60000 {
+		st.slowTimeouts = 0
+	}
+}
+
+// GetChannelLatencyPenaltyUSD 将渠道历史平均耗时折算为速度惩罚（每30秒≈$0.001，上限$0.008），
+// 用于在盈利且成本相近的候选渠道中优先调度响应更快的通道。
+func GetChannelLatencyPenaltyUSD(channelId int) float64 {
+	if channelId <= 0 {
+		return 0
+	}
+	channelRelayHealthMu.RLock()
+	st, ok := channelRelayHealthMap[channelId]
+	var ema float64
+	if ok {
+		ema = st.emaLatencyMs
+	}
+	channelRelayHealthMu.RUnlock()
+	if ema <= 0 {
+		return 0
+	}
+	penalty := (ema / 30000.0) * 0.001
+	if penalty > 0.008 {
+		penalty = 0.008
+	}
+	return penalty
 }
 
 // IsChannelTemporarilyDemoted 判断渠道是否处于短期故障后置期（每30秒放行1次探活以支持自动恢复）
@@ -831,15 +885,44 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 					poolMinCost = item.cost
 				}
 			}
-			const costTieBandUSD = 0.0005
-			out := make([]int, 0, len(poolToPick))
-			for _, item := range poolToPick {
-				if item.cost <= poolMinCost+costTieBandUSD {
-					out = append(out, item.chId)
+			// 在保证盈利的前提下，结合渠道历史响应速度（GetChannelLatencyPenaltyUSD）综合评分，
+			// 允许成本略高但速度更快、仍保持 >=15% 毛利的渠道进入第一梯队并优先被选中。
+			fastBandUSD := 0.003
+			if poolMinCost*0.15 > fastBandUSD {
+				fastBandUSD = poolMinCost * 0.15
+				if fastBandUSD > 0.005 {
+					fastBandUSD = 0.005
 				}
 			}
-			if len(out) > 0 {
-				return out
+			type scoredCandidate struct {
+				chId  int
+				score float64
+			}
+			scored := make([]scoredCandidate, 0, len(poolToPick))
+			for _, item := range poolToPick {
+				withinBase := item.cost <= poolMinCost+0.0005
+				withinFastBand := item.cost <= poolMinCost+fastBandUSD && (isUserPerCall || estUserRev >= item.cost*1.15)
+				if withinBase || withinFastBand {
+					scored = append(scored, scoredCandidate{
+						chId:  item.chId,
+						score: item.cost + GetChannelLatencyPenaltyUSD(item.chId),
+					})
+				}
+			}
+			if len(scored) > 0 {
+				sort.SliceStable(scored, func(i, j int) bool {
+					return scored[i].score < scored[j].score
+				})
+				minScore := scored[0].score
+				out := make([]int, 0, len(scored))
+				for _, item := range scored {
+					if item.score <= minScore+0.0015 {
+						out = append(out, item.chId)
+					}
+				}
+				if len(out) > 0 {
+					return out
+				}
 			}
 		}
 		if len(breakEvenPerCallFallback) > 0 {
