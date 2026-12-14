@@ -86,7 +86,7 @@ const CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY = 'channels:column-visibility'
 // v2 places the independently managed site type column next to the channel
 // name. The versioned key migrates users who still have the pre-site-type
 // column order persisted in localStorage.
-const CHANNELS_COLUMN_ORDER_STORAGE_KEY = 'channels:column-order:v2'
+const CHANNELS_COLUMN_ORDER_STORAGE_KEY = 'channels:column-order:v3'
 const CHANNELS_COLUMN_SIZING_STORAGE_KEY = 'channels:column-sizing'
 const CHANNELS_VIEW_MODE_STORAGE_KEY = 'channels:view-mode'
 const CHANNELS_STATUS_FILTER_STORAGE_KEY = 'channel-status-filter'
