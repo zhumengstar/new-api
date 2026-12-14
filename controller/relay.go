@@ -276,6 +276,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 	hasUpstreamAttempt := false
+	deficitSkips := 0
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
@@ -305,14 +306,21 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		addUsedChannel(c, channel.Id)
 		if limitErr := helper.ValidateChannelCostLimit(relayInfo, channel, relayInfo.GetEstimatePromptTokens()); limitErr != nil {
 			logger.LogWarn(c, fmt.Sprintf("channel #%d (%s) deficit intercepted: %v, attempting next candidate...", channel.Id, channel.Name, limitErr))
-			retryParam.MarkChannelTried(channel.Id)
 			retryParam.MarkChannelHardExcluded(channel.Id)
-			deficitErr := types.NewError(limitErr, types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
-			relayInfo.LastError = deficitErr
-			if retryParam.GetRetry() < common.RetryTimes {
+			cleanBusyErr := types.NewError(
+				errors.New("当前模型通道繁忙或暂不支持该请求，请稍后重试"),
+				types.ErrorCodeModelNotFound,
+				types.ErrOptionWithStatusCode(http.StatusServiceUnavailable),
+				types.ErrOptionWithSkipRetry(),
+			)
+			if relayInfo.LastError == nil {
+				relayInfo.LastError = cleanBusyErr
+			}
+			deficitSkips++
+			if deficitSkips <= 10 {
 				continue
 			}
-			newAPIError = deficitErr
+			newAPIError = preservePreviousRelayError(relayInfo.LastError, cleanBusyErr)
 			break
 		}
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
