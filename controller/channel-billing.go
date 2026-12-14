@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -211,42 +210,10 @@ func updateChannelSiteBalance(channel *model.Channel) (channelBalanceResult, err
 }
 
 func UpdateChannelBalance(c *gin.Context) {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	channel, err := model.CacheGetChannel(id)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	if channel.Type == constant.ChannelTypeTaskPlugin {
-		c.JSON(http.StatusOK, gin.H{"success": false, "message": "Task Plugin channels do not support balance queries"})
-		return
-	}
-	if channel.ChannelInfo.IsMultiKey {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "多密钥渠道不支持余额查询",
-		})
-		return
-	}
-	result, err := updateChannelSiteBalance(channel)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	response := gin.H{
-		"success": true,
-		"message": "",
-	}
-	if result.RawResponse == "" {
-		response["balance"] = result.Balance
-	} else {
-		response["raw_response"] = result.RawResponse
-	}
-	c.JSON(http.StatusOK, response)
+	c.JSON(http.StatusOK, gin.H{
+		"success": false,
+		"message": "已移除上游自动获取余额，请使用行内编辑或手动设置余额（消费日志将自动实时扣减）",
+	})
 }
 
 type channelBalanceSettingsRequest struct {
@@ -403,95 +370,7 @@ type channelBalanceSummary struct {
 }
 
 func updateAllChannelsBalance(ctx context.Context, includeDisabled bool, report func(processed, total int)) (channelBalanceSummary, error) {
-	summary := channelBalanceSummary{}
-	channels, err := model.GetAllChannels(0, 0, true, false)
-	if err != nil {
-		return summary, err
-	}
-	summary.Total = len(channels)
-	processed := 0
-	type sourceBalanceMemo struct {
-		result channelBalanceResult
-		err    error
-	}
-	memoBySource := make(map[string]sourceBalanceMemo)
-	for _, channel := range channels {
-		if err := ctx.Err(); err != nil {
-			return summary, err
-		}
-		if !includeDisabled && channel.Status != common.ChannelStatusEnabled {
-			summary.SkippedDisabled++
-			processed++
-			if report != nil {
-				report(processed, summary.Total)
-			}
-			continue
-		}
-		if channel.ChannelInfo.IsMultiKey {
-			summary.SkippedMultiKey++
-			processed++
-			if report != nil {
-				report(processed, summary.Total)
-			}
-			continue
-		}
-		channel.NormalizeBalanceSettings()
-		if channel.BalanceMode == "manual" {
-			summary.SkippedManual++
-			processed++
-			if report != nil {
-				report(processed, summary.Total)
-			}
-			continue
-		}
-		if !supportsSiteBalance(channel) {
-			summary.SkippedUnsupported++
-			processed++
-			if report != nil {
-				report(processed, summary.Total)
-			}
-			continue
-		}
-
-		cleanKey, _ := normalizeSourceURL(channel.GetBaseURL())
-		var result channelBalanceResult
-		var err error
-		if cleanKey != "" {
-			if memo, ok := memoBySource[cleanKey]; ok {
-				result, err = memo.result, memo.err
-				if err == nil && result.RawResponse == "" {
-					channel.UpdateBalance(result.Balance)
-				}
-			} else {
-				result, err = updateChannelSiteBalance(channel)
-				memoBySource[cleanKey] = sourceBalanceMemo{result: result, err: err}
-				time.Sleep(common.RequestInterval)
-			}
-		} else {
-			result, err = updateChannelSiteBalance(channel)
-			time.Sleep(common.RequestInterval)
-		}
-
-		if err != nil {
-			summary.Failed++
-			common.SysLog(fmt.Sprintf("channel balance refresh failed: id=%d name=%q: %v", channel.Id, channel.Name, err))
-		} else if result.RawResponse == "" {
-			summary.Updated++
-			// err is nil & balance <= 0 means quota is used up
-			isPlatformChannel := channel.Type == constant.ChannelTypeNewAPI || channel.Type == constant.ChannelTypeSub2API ||
-				(channel.SiteType != nil && (strings.EqualFold(*channel.SiteType, "newapi") || strings.EqualFold(*channel.SiteType, "sub2api")))
-			if result.Balance <= 0 && !isPlatformChannel && channel.Status == common.ChannelStatusEnabled {
-				service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, "", channel.GetAutoBan()), "余额不足")
-			}
-		} else {
-			summary.Failed++
-		}
-		processed++
-		if report != nil {
-			report(processed, summary.Total)
-		}
-	}
-	return summary, nil
+	return channelBalanceSummary{}, nil
 }
 
 func UpdateAllChannelsBalance(c *gin.Context) {
