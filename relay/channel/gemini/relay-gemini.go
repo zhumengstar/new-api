@@ -286,7 +286,23 @@ func parseBase64ImageDimensions(b64Data string) (int, int) {
 // geminiImageBaseTokensForDimensions returns Google's official base output token count
 // for a generated image according to its pixel resolution tier (512 / 1K / 2K / 4K).
 func geminiImageBaseTokensForDimensions(w, h int) int {
-	return service.EstimateImageOutputTokens(w, h, 0)
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	maxDim := w
+	if h > maxDim {
+		maxDim = h
+	}
+	switch {
+	case maxDim <= 640:
+		return 747
+	case maxDim <= 1536:
+		return 1120
+	case maxDim <= 3072:
+		return 1680
+	default:
+		return 2520
+	}
 }
 
 func geminiPartInlineImageBaseTokens(part *dto.GeminiPart) int {
@@ -360,7 +376,7 @@ func rewriteGeminiHostedImagesAndEstimateTokens(c *gin.Context, info *relaycommo
 			if !service.ShouldHostUpstreamImage(info, part.FileData.FileUri) {
 				continue
 			}
-			hostedURL, imgBytes, mimeType, w, h, err := service.FetchAndHostUpstreamImage(c, info, part.FileData.FileUri)
+			hostedURL, imgBytes, mimeType, _, _, err := service.FetchAndHostUpstreamImage(c, info, part.FileData.FileUri)
 			if err != nil {
 				logger.LogWarn(c, fmt.Sprintf("failed to host upstream gemini image url=%s: %v", part.FileData.FileUri, err))
 				continue
@@ -370,7 +386,7 @@ func rewriteGeminiHostedImagesAndEstimateTokens(c *gin.Context, info *relaycommo
 				part.FileData.MimeType = mimeType
 			}
 			changed = true
-			tok := service.EstimateImageOutputTokens(w, h, len(imgBytes))
+			tok := service.EstimateImageOutputTokens(len(imgBytes))
 			extraImageTokens += tok
 		}
 	}

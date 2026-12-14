@@ -10,6 +10,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -210,39 +211,18 @@ func FetchAndHostUpstreamImage(c *gin.Context, info *relaycommon.RelayInfo, rawU
 	return hostedURL, imgBytes, mimeType, width, height, nil
 }
 
-// EstimateImageOutputTokens returns Google's official image output token tier
-// (747 / 1120 / 1680 / 2520) from actual pixel dimensions, falling back to
-// actual image byte size if dimensions cannot be decoded.
-func EstimateImageOutputTokens(width, height, byteLen int) int {
-	if width > 0 && height > 0 {
-		maxDim := width
-		if height > maxDim {
-			maxDim = height
-		}
-		switch {
-		case maxDim <= 640:
-			return 747
-		case maxDim <= 1536:
-			return 1120
-		case maxDim <= 3072:
-			return 1680
-		default:
-			return 2520
-		}
-	}
+// EstimateImageOutputTokens calculates output tokens continuously from the
+// actual image byte size (~1 token per 365 bytes, calibrated so ~600KB ≈ 1680 tokens,
+// matching native Gemini image channels without fixed buckets).
+func EstimateImageOutputTokens(byteLen int) int {
 	if byteLen <= 0 {
 		return 0
 	}
-	switch {
-	case byteLen <= 250*1024:
-		return 747
-	case byteLen <= 600*1024:
-		return 1120
-	case byteLen <= 1536*1024:
-		return 1680
-	default:
-		return 2520
+	tokens := int(math.Round(float64(byteLen) / 365.0))
+	if tokens < 256 {
+		return 256
 	}
+	return tokens
 }
 
 // ResolveHostedImageFile validates a hosted filename and returns its safe disk path and MIME type.

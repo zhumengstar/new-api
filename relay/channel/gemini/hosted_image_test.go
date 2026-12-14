@@ -64,11 +64,12 @@ func TestRewriteGeminiHostedImagesAndEstimateTokens(t *testing.T) {
 		},
 	}
 
+	expectedTok := service.EstimateImageOutputTokens(buf.Len())
 	changed, extraTok := rewriteGeminiHostedImagesAndEstimateTokens(nil, info, resp)
 	require.True(t, changed)
-	require.Equal(t, 1680, extraTok)
+	require.Equal(t, expectedTok, extraTok)
 	require.True(t, strings.HasPrefix(resp.Candidates[0].Content.Parts[0].FileData.FileUri, "https://vip.muling.store/api/images/hosted/"))
-	require.Equal(t, 1680, resp.UsageMetadata.CandidatesTokenCount)
-	require.Equal(t, 1691, resp.UsageMetadata.TotalTokenCount)
+	require.Equal(t, expectedTok, resp.UsageMetadata.CandidatesTokenCount)
+	require.Equal(t, 11+expectedTok, resp.UsageMetadata.TotalTokenCount)
 	require.True(t, resp.HasUsageMetadata)
 }
