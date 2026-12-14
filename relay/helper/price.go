@@ -604,10 +604,11 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 			if u, err := model.GetUserCache(info.UserId); err == nil && u != nil {
 				gRatio = service.GetUserGroupRatioWithSetting(u.GetSetting(), u.Group, info.UsingGroup)
 			}
-			mRatio, compRatio, _ := ratio_setting.GetModelRatio(originModel)
+			mRatio, _, _ := ratio_setting.GetModelRatio(originModel)
 			if mRatio <= 0 {
 				mRatio = 1.0
 			}
+			compRatio := ratio_setting.GetCompletionRatio(originModel)
 			if compRatio <= 0 {
 				compRatio = 5.0
 			}
