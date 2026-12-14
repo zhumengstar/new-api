@@ -99,17 +99,6 @@ func defaultScheduledTasks() []ScheduledTaskState {
 			UpdatedAt:    now,
 		},
 		{
-			TaskKey:      "upstream_source_balance_refresh",
-			Name:         "上游来源成本与状态同步",
-			Category:     "maintenance",
-			IntervalDesc: "每 30 分钟",
-			Description:  "同步上游来源站点信息与平台状态（已禁止覆盖手动渠道余额）",
-			Enabled:      true,
-			LastStatus:   "ok",
-			LastSummary:  "运行中",
-			UpdatedAt:    now,
-		},
-		{
 			TaskKey:      "codex_credential_refresh",
 			Name:         "Codex 凭据自动续期",
 			Category:     "maintenance",
