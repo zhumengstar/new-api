@@ -17,7 +17,36 @@ import (
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
+
+func rewriteOpenAIResponseModelBytes(body []byte, originModel string) []byte {
+	if originModel == "" || len(body) == 0 {
+		return body
+	}
+	if gjson.GetBytes(body, "model").Exists() {
+		if updated, err := sjson.SetBytes(body, "model", originModel); err == nil {
+			body = updated
+		}
+	}
+	if gjson.GetBytes(body, "modelVersion").Exists() {
+		if updated, err := sjson.SetBytes(body, "modelVersion", originModel); err == nil {
+			body = updated
+		}
+	}
+	return body
+}
+
+func rewriteOpenAIResponseModelString(data string, originModel string) string {
+	if originModel == "" || data == "" {
+		return data
+	}
+	if !strings.Contains(data, `"model"`) && !strings.Contains(data, `"modelVersion"`) {
+		return data
+	}
+	return string(rewriteOpenAIResponseModelBytes([]byte(data), originModel))
+}
 
 func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
 	if data == "" {
@@ -123,7 +152,8 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
-			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+			rewrittenData := rewriteOpenAIResponseModelString(lastStreamData, info.GetOriginModelName())
+			if err := HandleStreamFormat(c, info, rewrittenData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog("error handling stream format: " + err.Error())
 				sr.Error(err)
 			}
@@ -214,7 +244,11 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if !info.HasStreamContentSent() && strings.TrimSpace(responseTextBuilder.String()) == "" && toolCount == 0 && len(streamFunctionCallNames) == 0 {
 		if info.ChannelOtherSettings.IsDirectEmptyResponseEnabled() {
 			logger.LogInfo(c, fmt.Sprintf("upstream returned empty stream response, direct empty response enabled on channel #%d, req_id=%s, model=%s", info.ChannelId, c.GetString(common.RequestIdKey), model))
-			HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
+			if originModel := info.GetOriginModelName(); originModel != "" {
+		model = originModel
+		lastStreamData = rewriteOpenAIResponseModelString(lastStreamData, originModel)
+	}
+	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 			return usage, nil
 		}
 		info.ReceivedResponseCount = 0
@@ -230,6 +264,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			types.ErrorCodeEmptyResponse,
 			statusCode,
 		)
+	}
+	if originModel := info.GetOriginModelName(); originModel != "" {
+		model = originModel
+		lastStreamData = rewriteOpenAIResponseModelString(lastStreamData, originModel)
 	}
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 
@@ -397,6 +435,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		responseBody = geminiRespStr
 	}
 
+	responseBody = rewriteOpenAIResponseModelBytes(responseBody, info.GetOriginModelName())
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return &simpleResponse.Usage, nil
