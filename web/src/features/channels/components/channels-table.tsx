@@ -83,10 +83,10 @@ import { DataTableBulkActions } from './data-table-bulk-actions'
 
 const route = getRouteApi('/_authenticated/channels/')
 const CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY = 'channels:column-visibility'
-// v2 places the independently managed site type column next to the channel
-// name. The versioned key migrates users who still have the pre-site-type
-// column order persisted in localStorage.
-const CHANNELS_COLUMN_ORDER_STORAGE_KEY = 'channels:column-order:v3'
+// v4 places the site balance column immediately to the right of cost_mode.
+// The versioned key migrates users who still have the pre-v4 column order
+// persisted in localStorage.
+const CHANNELS_COLUMN_ORDER_STORAGE_KEY = 'channels:column-order:v4'
 const CHANNELS_COLUMN_SIZING_STORAGE_KEY = 'channels:column-sizing'
 const CHANNELS_VIEW_MODE_STORAGE_KEY = 'channels:view-mode'
 const CHANNELS_STATUS_FILTER_STORAGE_KEY = 'channel-status-filter'
