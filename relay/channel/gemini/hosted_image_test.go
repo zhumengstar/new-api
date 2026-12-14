@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"bytes"
+	"encoding/base64"
 	"image"
 	"image/jpeg"
 	"net/http"
@@ -13,10 +14,12 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
 func TestRewriteGeminiHostedImagesAndEstimateTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 	tmpDir := t.TempDir()
 	prevDir := service.HostedImagesDirOverride
 	service.HostedImagesDirOverride = tmpDir
@@ -26,8 +29,7 @@ func TestRewriteGeminiHostedImagesAndEstimateTokens(t *testing.T) {
 	system_setting.ServerAddress = "https://vip.muling.store"
 	t.Cleanup(func() { system_setting.ServerAddress = prevAddr })
 
-	// 2048x2048 JPEG -> maps to 1680 official Gemini image tokens (<= 3072)
-	img := image.NewRGBA(image.Rect(0, 0, 2048, 2048))
+	img := image.NewRGBA(image.Rect(0, 0, 1024, 1024))
 	var buf bytes.Buffer
 	require.NoError(t, jpeg.Encode(&buf, img, &jpeg.Options{Quality: 40}))
 
@@ -43,33 +45,73 @@ func TestRewriteGeminiHostedImagesAndEstimateTokens(t *testing.T) {
 			ChannelBaseUrl: "https://api.yottsuno.online",
 		},
 	}
-	resp := &dto.GeminiChatResponse{
+	expectedTok := service.EstimateImageOutputTokens(buf.Len())
+
+	// 1. Default mode (no response_format=url): upstream URL -> converted to B64 inlineData
+	defaultCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	defaultCtx.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-nano-banana-3:generateContent", nil)
+
+	respDefault := &dto.GeminiChatResponse{
 		Candidates: []dto.GeminiChatCandidate{
 			{
 				Content: dto.GeminiChatContent{
 					Role: "model",
 					Parts: []dto.GeminiPart{
-						{
-							FileData: &dto.GeminiFileData{
-								MimeType: "image/jpeg",
-								FileUri:  srv.URL + "/images/123.jpeg",
-							},
-						},
+						{FileData: &dto.GeminiFileData{MimeType: "image/jpeg", FileUri: srv.URL + "/images/123.jpeg"}},
 					},
 				},
 			},
 		},
-		UsageMetadata: dto.GeminiUsageMetadata{
-			PromptTokenCount: 11,
-		},
+		UsageMetadata: dto.GeminiUsageMetadata{PromptTokenCount: 11},
 	}
-
-	expectedTok := service.EstimateImageOutputTokens(buf.Len())
-	changed, extraTok := rewriteGeminiHostedImagesAndEstimateTokens(nil, info, resp)
+	changed, extraTok := rewriteGeminiHostedImagesAndEstimateTokens(defaultCtx, info, respDefault)
 	require.True(t, changed)
 	require.Equal(t, expectedTok, extraTok)
-	require.True(t, strings.HasPrefix(resp.Candidates[0].Content.Parts[0].FileData.FileUri, "https://vip.muling.store/api/images/hosted/"))
-	require.Equal(t, expectedTok, resp.UsageMetadata.CandidatesTokenCount)
-	require.Equal(t, 11+expectedTok, resp.UsageMetadata.TotalTokenCount)
-	require.True(t, resp.HasUsageMetadata)
+	require.Nil(t, respDefault.Candidates[0].Content.Parts[0].FileData)
+	require.NotNil(t, respDefault.Candidates[0].Content.Parts[0].InlineData)
+	require.Equal(t, base64.StdEncoding.EncodeToString(buf.Bytes()), respDefault.Candidates[0].Content.Parts[0].InlineData.Data)
+	require.Equal(t, expectedTok, respDefault.UsageMetadata.CandidatesTokenCount)
+
+	// 2. Explicit URL mode (?response_format=url): upstream URL -> system hosted URL
+	urlCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	urlCtx.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-nano-banana-3:generateContent?response_format=url", nil)
+
+	respURL := &dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{
+			{
+				Content: dto.GeminiChatContent{
+					Role: "model",
+					Parts: []dto.GeminiPart{
+						{FileData: &dto.GeminiFileData{MimeType: "image/jpeg", FileUri: srv.URL + "/images/123.jpeg"}},
+					},
+				},
+			},
+		},
+		UsageMetadata: dto.GeminiUsageMetadata{PromptTokenCount: 11},
+	}
+	changed, extraTok = rewriteGeminiHostedImagesAndEstimateTokens(urlCtx, info, respURL)
+	require.True(t, changed)
+	require.Equal(t, expectedTok, extraTok)
+	require.NotNil(t, respURL.Candidates[0].Content.Parts[0].FileData)
+	require.True(t, strings.HasPrefix(respURL.Candidates[0].Content.Parts[0].FileData.FileUri, "https://vip.muling.store/api/images/hosted/"))
+
+	// 3. Explicit URL mode (?response_format=url) with inlineData B64 upstream -> converted to system hosted URL
+	respInlineToURL := &dto.GeminiChatResponse{
+		Candidates: []dto.GeminiChatCandidate{
+			{
+				Content: dto.GeminiChatContent{
+					Role: "model",
+					Parts: []dto.GeminiPart{
+						{InlineData: &dto.GeminiInlineData{MimeType: "image/jpeg", Data: base64.StdEncoding.EncodeToString(buf.Bytes())}},
+					},
+				},
+			},
+		},
+		UsageMetadata: dto.GeminiUsageMetadata{PromptTokenCount: 11},
+	}
+	changed, _ = rewriteGeminiHostedImagesAndEstimateTokens(urlCtx, info, respInlineToURL)
+	require.True(t, changed)
+	require.Nil(t, respInlineToURL.Candidates[0].Content.Parts[0].InlineData)
+	require.NotNil(t, respInlineToURL.Candidates[0].Content.Parts[0].FileData)
+	require.True(t, strings.HasPrefix(respInlineToURL.Candidates[0].Content.Parts[0].FileData.FileUri, "https://vip.muling.store/api/images/hosted/"))
 }

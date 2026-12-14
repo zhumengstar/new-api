@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"image"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
@@ -149,57 +151,91 @@ func extAndMimeForImage(headerCT string, data []byte, rawURL string) (string, st
 	}
 }
 
-// FetchAndHostUpstreamImage downloads an upstream image, stores it locally,
-// extracts its pixel dimensions for token estimation, and returns our system's external URL.
-func FetchAndHostUpstreamImage(c *gin.Context, info *relaycommon.RelayInfo, rawURL string) (hostedURL string, imgBytes []byte, mimeType string, width int, height int, err error) {
-	if !ShouldHostUpstreamImage(info, rawURL) {
-		return rawURL, nil, "", 0, 0, nil
+// WantsHostedImageURL returns true only when the caller explicitly requests
+// URL output (e.g. OpenAI response_format="url", query ?response_format=url /
+// ?image_format=url / ?return_url=true, or X-Image-Format: url).
+// Otherwise image responses default to Base64 (inlineData / b64_json).
+func WantsHostedImageURL(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if info != nil && info.Request != nil {
+		if imgReq, ok := info.Request.(*dto.ImageRequest); ok && strings.EqualFold(strings.TrimSpace(imgReq.ResponseFormat), "url") {
+			return true
+		}
 	}
-	startHostedImageCleanupLoop()
+	if c == nil {
+		return false
+	}
+	if c.GetBool("wants_hosted_image_url") {
+		return true
+	}
+	for _, qKey := range []string{"response_format", "image_format", "output_format"} {
+		if strings.EqualFold(strings.TrimSpace(c.Query(qKey)), "url") {
+			return true
+		}
+	}
+	if retURL := strings.TrimSpace(c.Query("return_url")); strings.EqualFold(retURL, "true") || retURL == "1" {
+		return true
+	}
+	for _, hKey := range []string{"X-Image-Format", "X-Response-Format"} {
+		if strings.EqualFold(strings.TrimSpace(c.GetHeader(hKey)), "url") {
+			return true
+		}
+	}
+	return false
+}
 
+// FetchUpstreamImageBytes downloads an upstream image URL with timeout and size caps.
+func FetchUpstreamImageBytes(rawURL string) (imgBytes []byte, mimeType string, err error) {
 	req, reqErr := http.NewRequest(http.MethodGet, rawURL, nil)
 	if reqErr != nil {
-		return "", nil, "", 0, 0, reqErr
+		return nil, "", reqErr
 	}
 	resp, doErr := hostedImageHTTPClient.Do(req)
 	if doErr != nil {
-		return "", nil, "", 0, 0, doErr
+		return nil, "", doErr
 	}
 	defer CloseResponseBodyGracefully(resp)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", nil, "", 0, 0, fmt.Errorf("upstream image fetch failed with status %d", resp.StatusCode)
+		return nil, "", fmt.Errorf("upstream image fetch failed with status %d", resp.StatusCode)
 	}
 
 	limited := io.LimitReader(resp.Body, hostedImageMaxBytes+1)
 	imgBytes, readErr := io.ReadAll(limited)
 	if readErr != nil {
-		return "", nil, "", 0, 0, readErr
+		return nil, "", readErr
 	}
 	if len(imgBytes) == 0 {
-		return "", nil, "", 0, 0, fmt.Errorf("upstream image body is empty")
+		return nil, "", fmt.Errorf("upstream image body is empty")
 	}
 	if len(imgBytes) > hostedImageMaxBytes {
-		return "", nil, "", 0, 0, fmt.Errorf("upstream image exceeds max size %d", hostedImageMaxBytes)
+		return nil, "", fmt.Errorf("upstream image exceeds max size %d", hostedImageMaxBytes)
 	}
+	_, mimeType = extAndMimeForImage(resp.Header.Get("Content-Type"), imgBytes, rawURL)
+	return imgBytes, mimeType, nil
+}
 
+// SaveHostedImageBytes persists raw image bytes locally and returns our system's external URL.
+func SaveHostedImageBytes(c *gin.Context, imgBytes []byte, hintMime string, hintURL string) (hostedURL string, mimeType string, width int, height int, err error) {
+	startHostedImageCleanupLoop()
+	if len(imgBytes) == 0 {
+		return "", "", 0, 0, fmt.Errorf("image bytes are empty")
+	}
 	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(imgBytes)); cfgErr == nil {
 		width = cfg.Width
 		height = cfg.Height
 	}
-
-	ext, mimeType := extAndMimeForImage(resp.Header.Get("Content-Type"), imgBytes, rawURL)
+	ext, mimeType := extAndMimeForImage(hintMime, imgBytes, hintURL)
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	filename := fmt.Sprintf("%d_%s%s", time.Now().UnixMilli(), hex.EncodeToString(rnd[:]), ext)
 
 	dir := HostedImagesDir()
 	if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
-		return "", nil, "", 0, 0, mkErr
+		return "", "", 0, 0, mkErr
 	}
 	targetPath := filepath.Join(dir, filename)
 	if wErr := os.WriteFile(targetPath, imgBytes, 0o644); wErr != nil {
-		return "", nil, "", 0, 0, wErr
+		return "", "", 0, 0, wErr
 	}
 
 	baseURL := ResolveSystemExternalBaseURL(c)
@@ -207,6 +243,46 @@ func FetchAndHostUpstreamImage(c *gin.Context, info *relaycommon.RelayInfo, rawU
 		hostedURL = baseURL + hostedImageRoutePrefix + filename
 	} else {
 		hostedURL = hostedImageRoutePrefix + filename
+	}
+	return hostedURL, mimeType, width, height, nil
+}
+
+// HostBase64Image decodes a Base64 image, saves it locally, and returns our system's external URL.
+func HostBase64Image(c *gin.Context, b64Data string, mimeType string) (hostedURL string, rawLen int, resolvedMime string, err error) {
+	clean := strings.TrimSpace(b64Data)
+	if idx := strings.Index(clean, ";base64,"); idx != -1 && strings.HasPrefix(clean, "data:") {
+		if mimeType == "" {
+			mimeType = strings.TrimPrefix(clean[:idx], "data:")
+		}
+		clean = clean[idx+len(";base64,"):]
+	}
+	imgBytes, decErr := base64.StdEncoding.DecodeString(clean)
+	if decErr != nil {
+		imgBytes, decErr = base64.RawStdEncoding.DecodeString(clean)
+		if decErr != nil {
+			return "", 0, "", decErr
+		}
+	}
+	hostedURL, resolvedMime, _, _, saveErr := SaveHostedImageBytes(c, imgBytes, mimeType, "")
+	if saveErr != nil {
+		return "", 0, "", saveErr
+	}
+	return hostedURL, len(imgBytes), resolvedMime, nil
+}
+
+// FetchAndHostUpstreamImage downloads an upstream image, stores it locally,
+// extracts its pixel dimensions, and returns our system's external URL.
+func FetchAndHostUpstreamImage(c *gin.Context, info *relaycommon.RelayInfo, rawURL string) (hostedURL string, imgBytes []byte, mimeType string, width int, height int, err error) {
+	if !ShouldHostUpstreamImage(info, rawURL) {
+		return rawURL, nil, "", 0, 0, nil
+	}
+	imgBytes, mimeType, err = FetchUpstreamImageBytes(rawURL)
+	if err != nil {
+		return "", nil, "", 0, 0, err
+	}
+	hostedURL, mimeType, width, height, err = SaveHostedImageBytes(c, imgBytes, mimeType, rawURL)
+	if err != nil {
+		return "", nil, "", 0, 0, err
 	}
 	return hostedURL, imgBytes, mimeType, width, height, nil
 }

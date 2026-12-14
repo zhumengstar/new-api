@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -44,16 +45,42 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 
 	info.UpdateImageCount(gjson.GetBytes(responseBody, "data.#").Int())
 
+	wantURL := service.WantsHostedImageURL(c, info)
 	hostedImgTokens := 0
 	var preImageResp dto.ImageResponse
 	if err := common.Unmarshal(responseBody, &preImageResp); err == nil && len(preImageResp.Data) > 0 {
 		for idx, item := range preImageResp.Data {
 			if item.Url != "" && service.ShouldHostUpstreamImage(info, item.Url) {
-				if hostedURL, imgBytes, _, _, _, hErr := service.FetchAndHostUpstreamImage(c, info, item.Url); hErr == nil && hostedURL != "" {
-					if updatedBody, sErr := sjson.SetBytes(responseBody, fmt.Sprintf("data.%d.url", idx), hostedURL); sErr == nil {
-						responseBody = updatedBody
+				if wantURL {
+					if hostedURL, imgBytes, _, _, _, hErr := service.FetchAndHostUpstreamImage(c, info, item.Url); hErr == nil && hostedURL != "" {
+						if updatedBody, sErr := sjson.SetBytes(responseBody, fmt.Sprintf("data.%d.url", idx), hostedURL); sErr == nil {
+							responseBody = updatedBody
+						}
+						hostedImgTokens += service.EstimateImageOutputTokens(len(imgBytes))
 					}
-					hostedImgTokens += service.EstimateImageOutputTokens(len(imgBytes))
+				} else {
+					if imgBytes, _, fErr := service.FetchUpstreamImageBytes(item.Url); fErr == nil && len(imgBytes) > 0 {
+						b64 := base64.StdEncoding.EncodeToString(imgBytes)
+						if updatedBody, sErr := sjson.SetBytes(responseBody, fmt.Sprintf("data.%d.b64_json", idx), b64); sErr == nil {
+							if delBody, dErr := sjson.DeleteBytes(updatedBody, fmt.Sprintf("data.%d.url", idx)); dErr == nil {
+								responseBody = delBody
+							} else {
+								responseBody = updatedBody
+							}
+						}
+						hostedImgTokens += service.EstimateImageOutputTokens(len(imgBytes))
+					}
+				}
+			} else if wantURL && item.B64Json != "" {
+				if hostedURL, rawLen, _, hErr := service.HostBase64Image(c, item.B64Json, ""); hErr == nil && hostedURL != "" {
+					if updatedBody, sErr := sjson.SetBytes(responseBody, fmt.Sprintf("data.%d.url", idx), hostedURL); sErr == nil {
+						if delBody, dErr := sjson.DeleteBytes(updatedBody, fmt.Sprintf("data.%d.b64_json", idx)); dErr == nil {
+							responseBody = delBody
+						} else {
+							responseBody = updatedBody
+						}
+					}
+					hostedImgTokens += service.EstimateImageOutputTokens(rawLen)
 				}
 			}
 		}

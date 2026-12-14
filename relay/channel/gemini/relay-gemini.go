@@ -357,37 +357,76 @@ func ensureGeminiInlineImageUsageMetadata(response *dto.GeminiChatResponse) bool
 	return true
 }
 
-// rewriteGeminiHostedImagesAndEstimateTokens fetches external image URLs returned
-// by channels such as #592 (yottsuno.online), hosts them locally under our system's
-// external URL, rewrites fileData.fileUri, and ensures resolution-tier image tokens
-// are included in UsageMetadata and logs consistently with inlineData channels (#444).
+// rewriteGeminiHostedImagesAndEstimateTokens normalizes generated images to either
+// Base64 inlineData (default) or our system's external URL (when requested via
+// response_format=url / image_format=url / return_url=true), and estimates image
+// output tokens from actual byte size when upstream omits them.
 func rewriteGeminiHostedImagesAndEstimateTokens(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) (bool, int) {
 	if response == nil {
 		return false, 0
 	}
+	wantURL := service.WantsHostedImageURL(c, info)
 	changed := false
 	extraImageTokens := 0
 	for i := range response.Candidates {
 		for j := range response.Candidates[i].Content.Parts {
 			part := &response.Candidates[i].Content.Parts[j]
-			if part.FileData == nil || part.FileData.FileUri == "" {
+
+			// Case 1: Upstream returned external image URL (fileData.fileUri)
+			if part.FileData != nil && part.FileData.FileUri != "" && service.ShouldHostUpstreamImage(info, part.FileData.FileUri) {
+				if wantURL {
+					hostedURL, imgBytes, mimeType, _, _, err := service.FetchAndHostUpstreamImage(c, info, part.FileData.FileUri)
+					if err != nil {
+						logger.LogWarn(c, fmt.Sprintf("failed to host upstream gemini image url=%s: %v", part.FileData.FileUri, err))
+						continue
+					}
+					part.FileData.FileUri = hostedURL
+					if part.FileData.MimeType == "" && mimeType != "" {
+						part.FileData.MimeType = mimeType
+					}
+					changed = true
+					extraImageTokens += service.EstimateImageOutputTokens(len(imgBytes))
+				} else {
+					imgBytes, mimeType, err := service.FetchUpstreamImageBytes(part.FileData.FileUri)
+					if err != nil {
+						logger.LogWarn(c, fmt.Sprintf("failed to fetch upstream gemini image for b64 url=%s: %v", part.FileData.FileUri, err))
+						continue
+					}
+					if mimeType == "" {
+						mimeType = part.FileData.MimeType
+					}
+					if mimeType == "" {
+						mimeType = "image/jpeg"
+					}
+					part.InlineData = &dto.GeminiInlineData{
+						MimeType: mimeType,
+						Data:     base64.StdEncoding.EncodeToString(imgBytes),
+					}
+					part.FileData = nil
+					changed = true
+					extraImageTokens += service.EstimateImageOutputTokens(len(imgBytes))
+				}
 				continue
 			}
-			if !service.ShouldHostUpstreamImage(info, part.FileData.FileUri) {
-				continue
+
+			// Case 2: Upstream returned inlineData (B64) and caller explicitly requested URL
+			if wantURL && part.InlineData != nil && part.InlineData.Data != "" {
+				hostedURL, rawLen, resolvedMime, err := service.HostBase64Image(c, part.InlineData.Data, part.InlineData.MimeType)
+				if err != nil {
+					logger.LogWarn(c, fmt.Sprintf("failed to host inline gemini image: %v", err))
+					continue
+				}
+				if resolvedMime == "" {
+					resolvedMime = part.InlineData.MimeType
+				}
+				part.FileData = &dto.GeminiFileData{
+					MimeType: resolvedMime,
+					FileUri:  hostedURL,
+				}
+				part.InlineData = nil
+				changed = true
+				extraImageTokens += service.EstimateImageOutputTokens(rawLen)
 			}
-			hostedURL, imgBytes, mimeType, _, _, err := service.FetchAndHostUpstreamImage(c, info, part.FileData.FileUri)
-			if err != nil {
-				logger.LogWarn(c, fmt.Sprintf("failed to host upstream gemini image url=%s: %v", part.FileData.FileUri, err))
-				continue
-			}
-			part.FileData.FileUri = hostedURL
-			if part.FileData.MimeType == "" && mimeType != "" {
-				part.FileData.MimeType = mimeType
-			}
-			changed = true
-			tok := service.EstimateImageOutputTokens(len(imgBytes))
-			extraImageTokens += tok
 		}
 	}
 	if extraImageTokens > 0 && response.UsageMetadata.CandidatesTokenCount < extraImageTokens {
