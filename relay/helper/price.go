@@ -596,7 +596,7 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 				return fmt.Errorf("通道 #%d 预估成本 ($%.4f) 接近或高于您的单次售价 ($%.4f)，已拦截防亏本", channel.Id, estCost, userPrice)
 			}
 		} else if rule := model.ResolveChannelModelCostRule(channel, info.UsingGroup, originModel); rule != nil && rule.Mode == "per_call" && rule.Price > 0 {
-			// 2. 按量付费用户命中按次通道时：不再按固定“小请求”一刀切，仅校验实际预估营收 >= 通道成本（避免上游按量通道承压时白白拒绝盈利请求）
+			// 2. 按次定价模型（如小香蕉/大香蕉/生图固定按次模型 ModelPrice > 0）：按固定单次售价 * 分组倍率核验，绝不用输入 Token 误判
 			gRatio := ratio_setting.GetGroupRatio(info.UsingGroup)
 			if gRatio <= 0 {
 				gRatio = 1.0
@@ -604,18 +604,33 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 			if u, err := model.GetUserCache(info.UserId); err == nil && u != nil {
 				gRatio = service.GetUserGroupRatioWithSetting(u.GetSetting(), u.Group, info.UsingGroup)
 			}
-			mRatio, _, _ := ratio_setting.GetModelRatio(originModel)
-			if mRatio <= 0 {
-				mRatio = 1.0
+			billingModel := info.GetBillingModelName()
+			if billingModel == "" {
+				billingModel = originModel
 			}
-			compRatio := ratio_setting.GetCompletionRatio(originModel)
-			if compRatio <= 0 {
-				compRatio = 5.0
-			}
-			avgOut := model.GetUserOrModelAvgOutputTokens(info.UserId, originModel)
-			estUserRev := ((float64(estIn)*mRatio*2.0 + float64(avgOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
-			if estUserRev < rule.Price {
-				return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", estUserRev, rule.Price)
+			if modelPrice, useFixedPrice := ratio_setting.GetModelPrice(billingModel, false); useFixedPrice && modelPrice > 0 {
+				fixedRev := modelPrice * gRatio
+				if info.ImageQuotaBeforeGroup > 0 {
+					fixedRev = (info.ImageQuotaBeforeGroup / common.QuotaPerUnit) * gRatio
+				}
+				if fixedRev < rule.Price*0.98 {
+					return fmt.Errorf("当前按次模型预估售价 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", fixedRev, rule.Price)
+				}
+			} else {
+				// 3. 按量付费用户命中按次通道时：结合输入+平均输出核验实际预估营收 >= 通道成本
+				mRatio, _, _ := ratio_setting.GetModelRatio(originModel)
+				if mRatio <= 0 {
+					mRatio = 1.0
+				}
+				compRatio := ratio_setting.GetCompletionRatio(originModel)
+				if compRatio <= 0 {
+					compRatio = 5.0
+				}
+				avgOut := model.GetUserOrModelAvgOutputTokens(info.UserId, originModel)
+				estUserRev := ((float64(estIn)*mRatio*2.0 + float64(avgOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
+				if estUserRev < rule.Price {
+					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", estUserRev, rule.Price)
+				}
 			}
 		}
 	}

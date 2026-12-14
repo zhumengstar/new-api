@@ -1096,6 +1096,10 @@ export function useCommonLogsColumns(
         const [dialogOpen, setDialogOpen] = useState(false)
         const log = row.original
         const other = parseLogOther(log.other)
+        const displayLog =
+          isAdmin && other?.admin_info?.actual_error
+            ? { ...log, content: other.admin_info.actual_error }
+            : log
 
         const pricingData = usePricingData(
           log.type === 2 &&
@@ -1109,7 +1113,7 @@ export function useCommonLogsColumns(
           other?.admin_info?.task_plugin?.key
         )
         const segments = buildDetailSegments(
-          log,
+          displayLog,
           other,
           t,
           isAdmin,
@@ -1141,10 +1145,10 @@ export function useCommonLogsColumns(
               )}
             </span>
           )
-        } else if (log.content) {
+        } else if (displayLog.content) {
           detailPreview = (
             <span className='text-muted-foreground truncate group-hover:underline'>
-              {log.content}
+              {displayLog.content}
             </span>
           )
         }
@@ -1160,7 +1164,7 @@ export function useCommonLogsColumns(
               {detailPreview}
             </button>
             <DetailsDialog
-              log={log}
+              log={displayLog}
               isAdmin={isAdmin}
               isRoot={isRoot}
               open={dialogOpen}

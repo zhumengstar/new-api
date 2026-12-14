@@ -539,7 +539,7 @@ func sanitizeClientRelayError(err *types.NewAPIError) *types.NewAPIError {
 	msg := err.Error()
 	lower := strings.ToLower(msg)
 	leakMarkers := []string{
-		"通道 #", "channel #", "预估成本", "单次售价", "严格阈值", "已拦截防亏本",
+		"通道 #", "channel #", "预估成本", "预估费用", "预估售价", "单次售价", "严格阈值", "已拦截防亏本",
 		"insufficient_user_quota", "insufficient user quota", "remaining quota",
 		"no available channel for model", "(distributor)", "account_rpm_disallowed",
 		"[官逆]", "[vt逆]", "count-[官]", "[enterprise]", "[asf]",
@@ -1238,7 +1238,13 @@ func recordChannelErrorLog(c *gin.Context, channelId int, err *types.NewAPIError
 		startTime = time.Now()
 	}
 	useTimeSeconds := int(time.Since(startTime).Seconds())
-	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
+	actualContent := err.MaskSensitiveErrorWithStatusCode()
+	publicContent := actualContent
+	if sanitizedErr := sanitizeClientRelayError(err); sanitizedErr != nil && sanitizedErr != err {
+		other.SetAdmin("actual_error", actualContent)
+		publicContent = sanitizedErr.MaskSensitiveErrorWithStatusCode()
+	}
+	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, publicContent, tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
 	common.SetContextKey(c, constant.ContextKeyErrorLogRecorded, true)
 }
 

@@ -141,6 +141,7 @@ export interface LogOtherData {
     multi_key_index?: number
     use_channel?: number[]
     retry_chain?: RetryHopInfo[]
+    actual_error?: string
     local_count_tokens?: boolean
     usage_billing_path?: UsageBillingPath | string
     channel_affinity?: ChannelAffinityInfo
