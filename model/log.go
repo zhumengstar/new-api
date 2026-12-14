@@ -500,6 +500,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		Other:             otherStr,
 	}
 	populateLogPrecomputedFields(log)
+	if log.CostQuota != nil && *log.CostQuota > 0 && log.ChannelId > 0 {
+		go DeductChannelBalanceByCost(log.ChannelId, float64(*log.CostQuota)/500000.0)
+	}
 	ClearChannelBalanceExhausted(log.ChannelId)
 	if log.CompletionTokens == 0 && log.UseTime >= 60 && OnChannelModelHungTimeoutFunc != nil {
 		OnChannelModelHungTimeoutFunc(log.ChannelId, log.ModelName, log.UseTime)
