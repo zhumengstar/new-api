@@ -278,6 +278,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	hasUpstreamAttempt := false
 	deficitSkips := 0
 	var lastCostGuardErr *types.NewAPIError
+	relayLoopStartedAt := time.Now()
+	if relayInfo != nil && !relayInfo.StartTime.IsZero() {
+		relayLoopStartedAt = relayInfo.StartTime
+	}
+	const maxRelayRetryElapsedBudget = 75 * time.Second
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
@@ -439,6 +444,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			logger.LogInfo(c, "image upstream attempt exceeded 60s; skip channel retry")
 			service.SettleInterruptedRequestIfNeeded(c, relayInfo, nil, newAPIError)
 			break
+		}
+		if elapsed := time.Since(relayLoopStartedAt); elapsed >= maxRelayRetryElapsedBudget {
+			logger.LogInfo(c, fmt.Sprintf("request elapsed %.1fs >= %.0fs; skip channel retry due to insufficient remaining time", elapsed.Seconds(), maxRelayRetryElapsedBudget.Seconds()))
+			service.SettleInterruptedRequestIfNeeded(c, relayInfo, nil, newAPIError)
+			break
+		}
+		if time.Since(attemptStartedAt) >= 30*time.Second {
+			retryParam.MarkChannelHardExcluded(channel.Id)
 		}
 		if shouldStopRetryAfterResponseStarted(c, relayInfo, newAPIError) {
 			logger.LogInfo(c, "upstream response has started; skip channel retry")
