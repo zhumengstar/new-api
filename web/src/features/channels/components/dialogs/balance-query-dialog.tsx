@@ -240,21 +240,24 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
   }
 
   const handleSaveManualBalance = async () => {
-    const value = Number(manualBalance)
-    if (!Number.isFinite(value) || value < 0) {
+    const trimmed = manualBalance.trim()
+    const isClear = trimmed === '' || trimmed === '-'
+    const value = isClear ? 0 : Number(trimmed)
+    if (!isClear && (!Number.isFinite(value) || value < 0)) {
       toast.error(t('Enter a valid non-negative balance'))
       return
     }
     try {
-      await setChannelBalance(currentRow.id, value, balanceMode)
-      setBalance(value)
-      setBalanceUpdatedTime(Math.floor(Date.now() / 1000))
+      await setChannelBalance(currentRow.id, value, 'manual', isClear)
+      setBalance(isClear ? 0 : value)
+      setBalanceUpdatedTime(isClear ? 0 : Math.floor(Date.now() / 1000))
       setCurrentRow({
         ...currentRow,
-        balance: value,
-        balance_mode: balanceMode,
+        balance: isClear ? 0 : value,
+        balance_updated_time: isClear ? 0 : Math.floor(Date.now() / 1000),
+        balance_mode: 'manual',
       })
-      toast.success(t('Balance saved'))
+      toast.success(isClear ? '已设为横杆 -（不计算余额）' : t('Balance saved'))
       await queryClient.invalidateQueries({
         queryKey: channelsQueryKeys.lists(),
       })
@@ -375,12 +378,11 @@ export function BalanceQueryDialog(props: BalanceQueryDialogProps) {
           <div className='text-sm font-medium'>手动设置余额（同地址渠道同步，日志实时扣减）</div>
           <div className='flex gap-2'>
             <Input
-              type='number'
-              min='0'
-              step='any'
+              type='text'
+              inputMode='decimal'
               value={manualBalance}
               onChange={(e) => setManualBalance(e.target.value)}
-              placeholder={t('Manual balance value')}
+              placeholder='输入金额，或输入 - 设为不计算'
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault()

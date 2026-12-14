@@ -321,6 +321,7 @@ func UpdateChannelBalanceSettings(c *gin.Context) {
 type manualChannelBalanceRequest struct {
 	Balance float64 `json:"balance"`
 	Mode    string  `json:"mode"`
+	Clear   bool    `json:"clear"`
 }
 
 func SetChannelBalance(c *gin.Context) {
@@ -334,7 +335,7 @@ func SetChannelBalance(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if math.IsNaN(request.Balance) || math.IsInf(request.Balance, 0) || request.Balance < 0 || request.Balance > 1e12 {
+	if !request.Clear && (math.IsNaN(request.Balance) || math.IsInf(request.Balance, 0) || request.Balance < 0 || request.Balance > 1e12) {
 		common.ApiError(c, errors.New("balance must be between 0 and 1000000000000"))
 		return
 	}
@@ -351,12 +352,20 @@ func SetChannelBalance(c *gin.Context) {
 		targetIDs = []int{id}
 	}
 	updates := map[string]any{"balance": request.Balance, "balance_updated_time": common.GetTimestamp(), "balance_mode": mode}
+	if request.Clear {
+		updates["balance"] = 0
+		updates["balance_updated_time"] = 0
+	}
 	if err := model.DB.Model(&model.Channel{}).Where("id IN ?", targetIDs).Updates(updates).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	model.InitChannelCache()
-	c.JSON(http.StatusOK, gin.H{"success": true, "balance": request.Balance, "mode": mode, "updated_channel_ids": targetIDs})
+	respBalance := request.Balance
+	if request.Clear {
+		respBalance = 0
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "balance": respBalance, "clear": request.Clear, "mode": mode, "updated_channel_ids": targetIDs})
 }
 
 type channelBalanceSummary struct {
