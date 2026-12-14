@@ -552,6 +552,27 @@ func RecordChannelRelayLatency(channelId int, latencyMs int64, isSlowTimeout boo
 	}
 }
 
+func isChannelModelWebReverse(ch *Channel, modelName string) bool {
+	if ch == nil {
+		return false
+	}
+	check := func(s string) bool {
+		low := strings.ToLower(strings.TrimSpace(s))
+		return strings.Contains(low, "[官逆]") ||
+			strings.Contains(low, "[vt逆]") ||
+			strings.Contains(low, "count-[官]")
+	}
+	if check(ch.Name) {
+		return true
+	}
+	if rawMap := strings.TrimSpace(ch.GetModelMapping()); rawMap != "" {
+		if mapped, ok := ch.GetModelMappingMap()[modelName]; ok && check(mapped) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetChannelLatencyPenaltyUSD 将渠道历史平均耗时折算为速度惩罚（每30秒≈$0.001，上限$0.008），
 // 用于在盈利且成本相近的候选渠道中优先调度响应更快的通道。
 func GetChannelLatencyPenaltyUSD(channelId int) float64 {
@@ -866,18 +887,35 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
 		}
 		if len(allowed) > 0 {
-			healthy := make([]costCandidate, 0, len(allowed))
-			demoted := make([]costCandidate, 0, len(allowed))
+			healthyNative := make([]costCandidate, 0, len(allowed))
+			healthyWebReverse := make([]costCandidate, 0, len(allowed))
+			demotedNative := make([]costCandidate, 0, len(allowed))
+			demotedWebReverse := make([]costCandidate, 0, len(allowed))
 			for _, item := range allowed {
+				isWebRev := isChannelModelWebReverse(channelsIDM[item.chId], modelName)
 				if IsChannelTemporarilyDemoted(item.chId) {
-					demoted = append(demoted, item)
+					if isWebRev {
+						demotedWebReverse = append(demotedWebReverse, item)
+					} else {
+						demotedNative = append(demotedNative, item)
+					}
 				} else {
-					healthy = append(healthy, item)
+					if isWebRev {
+						healthyWebReverse = append(healthyWebReverse, item)
+					} else {
+						healthyNative = append(healthyNative, item)
+					}
 				}
 			}
-			poolToPick := healthy
+			poolToPick := healthyNative
 			if len(poolToPick) == 0 {
-				poolToPick = demoted
+				poolToPick = demotedNative
+			}
+			if len(poolToPick) == 0 {
+				poolToPick = healthyWebReverse
+			}
+			if len(poolToPick) == 0 {
+				poolToPick = demotedWebReverse
 			}
 			poolMinCost := poolToPick[0].cost
 			for _, item := range poolToPick[1:] {
