@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
@@ -34,12 +33,13 @@ const (
 var (
 	hostedImageHTTPClient = &http.Client{Timeout: hostedImageFetchTimeout}
 	hostedImageCleanOnce  sync.Once
+	HostedImagesDirOverride string
 )
 
 // HostedImagesDir returns the persistent local directory for hosted upstream images.
 func HostedImagesDir() string {
-	if p := strings.TrimSpace(common.UploadPath); p != "" {
-		return filepath.Join(p, "hosted_images")
+	if p := strings.TrimSpace(HostedImagesDirOverride); p != "" {
+		return p
 	}
 	if st, err := os.Stat("/data"); err == nil && st.IsDir() {
 		return "/data/hosted_images"

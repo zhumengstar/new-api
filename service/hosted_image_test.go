@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/stretchr/testify/require"
@@ -19,9 +18,9 @@ import (
 
 func TestFetchAndHostUpstreamImage(t *testing.T) {
 	tmpDir := t.TempDir()
-	prevUpload := common.UploadPath
-	common.UploadPath = tmpDir
-	t.Cleanup(func() { common.UploadPath = prevUpload })
+	prevDir := HostedImagesDirOverride
+	HostedImagesDirOverride = tmpDir
+	t.Cleanup(func() { HostedImagesDirOverride = prevDir })
 
 	prevAddr := system_setting.ServerAddress
 	system_setting.ServerAddress = "https://vip.muling.store"
@@ -40,11 +39,13 @@ func TestFetchAndHostUpstreamImage(t *testing.T) {
 	defer srv.Close()
 
 	info := &relaycommon.RelayInfo{
-		ChannelId:      592,
-		ChannelBaseUrl: "https://api.yottsuno.online",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:      592,
+			ChannelBaseUrl: "https://api.yottsuno.online",
+		},
 	}
 	require.True(t, ShouldHostUpstreamImage(info, srv.URL+"/images/test.png"))
-	require.False(t, ShouldHostUpstreamImage(&relaycommon.RelayInfo{ChannelId: 444}, "https://example.com/a.png"))
+	require.False(t, ShouldHostUpstreamImage(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 444}}, "https://example.com/a.png"))
 
 	hostedURL, rawBytes, mime, w, h, err := FetchAndHostUpstreamImage(nil, info, srv.URL+"/images/test.png")
 	require.NoError(t, err)

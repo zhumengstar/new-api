@@ -9,18 +9,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/stretchr/testify/require"
 )
 
 func TestRewriteGeminiHostedImagesAndEstimateTokens(t *testing.T) {
 	tmpDir := t.TempDir()
-	prevUpload := common.UploadPath
-	common.UploadPath = tmpDir
-	t.Cleanup(func() { common.UploadPath = prevUpload })
+	prevDir := service.HostedImagesDirOverride
+	service.HostedImagesDirOverride = tmpDir
+	t.Cleanup(func() { service.HostedImagesDirOverride = prevDir })
 
 	prevAddr := system_setting.ServerAddress
 	system_setting.ServerAddress = "https://vip.muling.store"
@@ -38,8 +38,10 @@ func TestRewriteGeminiHostedImagesAndEstimateTokens(t *testing.T) {
 	defer srv.Close()
 
 	info := &relaycommon.RelayInfo{
-		ChannelId:      592,
-		ChannelBaseUrl: "https://api.yottsuno.online",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:      592,
+			ChannelBaseUrl: "https://api.yottsuno.online",
+		},
 	}
 	resp := &dto.GeminiChatResponse{
 		Candidates: []dto.GeminiChatCandidate{
