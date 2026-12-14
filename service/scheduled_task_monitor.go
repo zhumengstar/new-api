@@ -23,6 +23,16 @@ type WebReverseAnomalyItem struct {
 	SampleRequestIDs []string `json:"sample_request_ids"`
 }
 
+type ModelMismatchAnomalyItem struct {
+	ChannelID             int      `json:"channel_id"`
+	ChannelName           string   `json:"channel_name"`
+	RequestedModel        string   `json:"requested_model"`
+	UpstreamResponseModel string   `json:"upstream_response_model"`
+	MismatchReason        string   `json:"mismatch_reason"`
+	Count                 int64    `json:"count"`
+	SampleRequestIDs      []string `json:"sample_request_ids"`
+}
+
 type ErrorSpikeItem struct {
 	ChannelID int     `json:"channel_id"`
 	ModelName string  `json:"model_name"`
@@ -32,16 +42,17 @@ type ErrorSpikeItem struct {
 }
 
 type AnomalyMonitorDetail struct {
-	WindowMinutes       int                     `json:"window_minutes"`
-	OkCount             int64                   `json:"ok_count"`
-	ErrCount            int64                   `json:"err_count"`
-	SuccessRatePct      float64                 `json:"success_rate_pct"`
-	ProfitUSD           float64                 `json:"profit_usd"`
-	LossCount           int64                   `json:"loss_count"`
-	LossUSD             float64                 `json:"loss_usd"`
-	HungTimeoutCount    int64                   `json:"hung_timeout_count"`
-	WebReverseAnomalies []WebReverseAnomalyItem `json:"web_reverse_anomalies"`
-	ErrorSpikes         []ErrorSpikeItem        `json:"error_spikes"`
+	WindowMinutes          int                        `json:"window_minutes"`
+	OkCount                int64                      `json:"ok_count"`
+	ErrCount               int64                      `json:"err_count"`
+	SuccessRatePct         float64                    `json:"success_rate_pct"`
+	ProfitUSD              float64                    `json:"profit_usd"`
+	LossCount              int64                      `json:"loss_count"`
+	LossUSD                float64                    `json:"loss_usd"`
+	HungTimeoutCount       int64                      `json:"hung_timeout_count"`
+	WebReverseAnomalies    []WebReverseAnomalyItem    `json:"web_reverse_anomalies"`
+	ModelMismatchAnomalies []ModelMismatchAnomalyItem `json:"model_mismatch_anomalies"`
+	ErrorSpikes            []ErrorSpikeItem           `json:"error_spikes"`
 }
 
 const anomalyMonitorTaskKey = "anomaly_and_web_reverse_monitor"
@@ -226,7 +237,60 @@ func RunAnomalyAndWebReverseMonitorOnce() (AnomalyMonitorDetail, error) {
 		})
 	}
 
-	anomalyCount := len(detail.WebReverseAnomalies) + len(detail.ErrorSpikes)
+	// 3. Detect upstream response model mismatch (user still got OriginModelName cleanly)
+	type mismatchRow struct {
+		ChannelId             int
+		ModelName             string
+		UpstreamResponseModel string
+		MismatchReason        string
+		Count                 int64
+	}
+	var mismatchRows []mismatchRow
+	_ = model.DB.Raw(`
+		SELECT
+			channel_id,
+			model_name,
+			COALESCE(other::json->'admin_info'->>'upstream_response_model', '') AS upstream_response_model,
+			COALESCE(other::json->'admin_info'->>'upstream_model_mismatch', '') AS mismatch_reason,
+			COUNT(*) AS count
+		FROM logs
+		WHERE type = 2 AND created_at >= ? AND other LIKE '%upstream_model_mismatch%'
+		GROUP BY channel_id, model_name, other::json->'admin_info'->>'upstream_response_model', other::json->'admin_info'->>'upstream_model_mismatch'
+		HAVING COUNT(*) >= 1
+		ORDER BY count DESC
+		LIMIT 15
+	`, cutoff).Scan(&mismatchRows).Error
+
+	for _, mr := range mismatchRows {
+		if mr.MismatchReason == "" {
+			continue
+		}
+		chName := fmt.Sprintf("channel#%d", mr.ChannelId)
+		if ch, chErr := model.CacheGetChannel(mr.ChannelId); chErr == nil && ch != nil {
+			chName = ch.Name
+		}
+		var sampleIDs []string
+		_ = model.DB.Raw(`
+			SELECT request_id
+			FROM logs
+			WHERE type = 2 AND created_at >= ? AND channel_id = ? AND model_name = ?
+			  AND other LIKE '%upstream_model_mismatch%' AND request_id <> ''
+			ORDER BY id DESC
+			LIMIT 5
+		`, cutoff, mr.ChannelId, mr.ModelName).Scan(&sampleIDs).Error
+
+		detail.ModelMismatchAnomalies = append(detail.ModelMismatchAnomalies, ModelMismatchAnomalyItem{
+			ChannelID:             mr.ChannelId,
+			ChannelName:           chName,
+			RequestedModel:        mr.ModelName,
+			UpstreamResponseModel: mr.UpstreamResponseModel,
+			MismatchReason:        mr.MismatchReason,
+			Count:                 mr.Count,
+			SampleRequestIDs:      sampleIDs,
+		})
+	}
+
+	anomalyCount := len(detail.WebReverseAnomalies) + len(detail.ModelMismatchAnomalies) + len(detail.ErrorSpikes)
 	if detail.LossUSD <= -0.5 {
 		anomalyCount++
 	}
@@ -236,15 +300,16 @@ func RunAnomalyAndWebReverseMonitorOnce() (AnomalyMonitorDetail, error) {
 		status = "warn"
 	}
 
-	summary := fmt.Sprintf("30m 成功率 %.1f%% (%d/%d), 净利 $%.2f, 亏损 %d 笔($%.2f), 官逆/短拒答异常 %d 项, 报错峰值 %d 项",
+	summary := fmt.Sprintf("30m 成功率 %.1f%% (%d/%d), 净利 $%.2f, 亏损 %d 笔($%.2f), 模型不一致 %d 项, 官逆/短拒答 %d 项, 报错峰值 %d 项",
 		detail.SuccessRatePct, detail.OkCount, detail.OkCount+detail.ErrCount,
 		detail.ProfitUSD, detail.LossCount, detail.LossUSD,
-		len(detail.WebReverseAnomalies), len(detail.ErrorSpikes))
+		len(detail.ModelMismatchAnomalies), len(detail.WebReverseAnomalies), len(detail.ErrorSpikes))
 
 	keyInfoBytes, _ := json.Marshal(map[string]any{
 		"success_rate_pct":     fmt.Sprintf("%.1f%%", detail.SuccessRatePct),
 		"profit_usd":           fmt.Sprintf("$%.2f", detail.ProfitUSD),
 		"loss_usd":             fmt.Sprintf("$%.2f", detail.LossUSD),
+		"model_mismatches":     len(detail.ModelMismatchAnomalies),
 		"web_reverse_warnings": len(detail.WebReverseAnomalies),
 		"error_spikes":         len(detail.ErrorSpikes),
 		"hung_timeouts":        detail.HungTimeoutCount,

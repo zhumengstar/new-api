@@ -21,31 +21,37 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-func rewriteOpenAIResponseModelBytes(body []byte, originModel string) []byte {
-	if originModel == "" || len(body) == 0 {
+func rewriteOpenAIResponseModelBytes(c *gin.Context, info *relaycommon.RelayInfo, body []byte, originModel string) []byte {
+	if len(body) == 0 {
 		return body
 	}
-	if gjson.GetBytes(body, "model").Exists() {
-		if updated, err := sjson.SetBytes(body, "model", originModel); err == nil {
-			body = updated
+	if m := gjson.GetBytes(body, "model"); m.Exists() {
+		helper.InspectAndRecordUpstreamResponseModel(c, info, m.String())
+		if originModel != "" {
+			if updated, err := sjson.SetBytes(body, "model", originModel); err == nil {
+				body = updated
+			}
 		}
 	}
-	if gjson.GetBytes(body, "modelVersion").Exists() {
-		if updated, err := sjson.SetBytes(body, "modelVersion", originModel); err == nil {
-			body = updated
+	if mv := gjson.GetBytes(body, "modelVersion"); mv.Exists() {
+		helper.InspectAndRecordUpstreamResponseModel(c, info, mv.String())
+		if originModel != "" {
+			if updated, err := sjson.SetBytes(body, "modelVersion", originModel); err == nil {
+				body = updated
+			}
 		}
 	}
 	return body
 }
 
-func rewriteOpenAIResponseModelString(data string, originModel string) string {
-	if originModel == "" || data == "" {
+func rewriteOpenAIResponseModelString(c *gin.Context, info *relaycommon.RelayInfo, data string, originModel string) string {
+	if data == "" {
 		return data
 	}
 	if !strings.Contains(data, `"model"`) && !strings.Contains(data, `"modelVersion"`) {
 		return data
 	}
-	return string(rewriteOpenAIResponseModelBytes([]byte(data), originModel))
+	return string(rewriteOpenAIResponseModelBytes(c, info, []byte(data), originModel))
 }
 
 func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
@@ -152,7 +158,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
-			rewrittenData := rewriteOpenAIResponseModelString(lastStreamData, info.GetOriginModelName())
+			rewrittenData := rewriteOpenAIResponseModelString(c, info, lastStreamData, info.GetOriginModelName())
 			if err := HandleStreamFormat(c, info, rewrittenData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
 				common.SysLog("error handling stream format: " + err.Error())
 				sr.Error(err)
@@ -246,7 +252,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			logger.LogInfo(c, fmt.Sprintf("upstream returned empty stream response, direct empty response enabled on channel #%d, req_id=%s, model=%s", info.ChannelId, c.GetString(common.RequestIdKey), model))
 			if originModel := info.GetOriginModelName(); originModel != "" {
 		model = originModel
-		lastStreamData = rewriteOpenAIResponseModelString(lastStreamData, originModel)
+		lastStreamData = rewriteOpenAIResponseModelString(c, info, lastStreamData, originModel)
 	}
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 			return usage, nil
@@ -267,7 +273,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}
 	if originModel := info.GetOriginModelName(); originModel != "" {
 		model = originModel
-		lastStreamData = rewriteOpenAIResponseModelString(lastStreamData, originModel)
+		lastStreamData = rewriteOpenAIResponseModelString(c, info, lastStreamData, originModel)
 	}
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 
@@ -435,7 +441,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		responseBody = geminiRespStr
 	}
 
-	responseBody = rewriteOpenAIResponseModelBytes(responseBody, info.GetOriginModelName())
+	responseBody = rewriteOpenAIResponseModelBytes(c, info, responseBody, info.GetOriginModelName())
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return &simpleResponse.Usage, nil

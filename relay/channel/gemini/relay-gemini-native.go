@@ -21,31 +21,37 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-func rewriteGeminiResponseModelBytes(body []byte, originModel string) []byte {
-	if originModel == "" || len(body) == 0 {
+func rewriteGeminiResponseModelBytes(c *gin.Context, info *relaycommon.RelayInfo, body []byte, originModel string) []byte {
+	if len(body) == 0 {
 		return body
 	}
-	if gjson.GetBytes(body, "modelVersion").Exists() {
-		if updated, err := sjson.SetBytes(body, "modelVersion", originModel); err == nil {
-			body = updated
+	if mv := gjson.GetBytes(body, "modelVersion"); mv.Exists() {
+		helper.InspectAndRecordUpstreamResponseModel(c, info, mv.String())
+		if originModel != "" {
+			if updated, err := sjson.SetBytes(body, "modelVersion", originModel); err == nil {
+				body = updated
+			}
 		}
 	}
-	if gjson.GetBytes(body, "model").Exists() {
-		if updated, err := sjson.SetBytes(body, "model", originModel); err == nil {
-			body = updated
+	if m := gjson.GetBytes(body, "model"); m.Exists() {
+		helper.InspectAndRecordUpstreamResponseModel(c, info, m.String())
+		if originModel != "" {
+			if updated, err := sjson.SetBytes(body, "model", originModel); err == nil {
+				body = updated
+			}
 		}
 	}
 	return body
 }
 
-func rewriteGeminiResponseModelString(data string, originModel string) string {
-	if originModel == "" || data == "" {
+func rewriteGeminiResponseModelString(c *gin.Context, info *relaycommon.RelayInfo, data string, originModel string) string {
+	if data == "" {
 		return data
 	}
 	if !strings.Contains(data, "modelVersion") && !strings.Contains(data, `"model"`) {
 		return data
 	}
-	return string(rewriteGeminiResponseModelBytes([]byte(data), originModel))
+	return string(rewriteGeminiResponseModelBytes(c, info, []byte(data), originModel))
 }
 
 func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
@@ -109,7 +115,7 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 			}
 			usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
 			zeroBillingUsageCompletion(&usage)
-			responseBody = rewriteGeminiResponseModelBytes(responseBody, info.GetOriginModelName())
+			responseBody = rewriteGeminiResponseModelBytes(c, info, responseBody, info.GetOriginModelName())
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 			return &usage, nil
 		}
@@ -121,7 +127,7 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 		} else {
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
 		}
-		responseBody = rewriteGeminiResponseModelBytes(responseBody, info.GetOriginModelName())
+		responseBody = rewriteGeminiResponseModelBytes(c, info, responseBody, info.GetOriginModelName())
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 		return nil, nil
 	}
@@ -167,7 +173,7 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 			string(responseBody)))
 	}
 
-	responseBody = rewriteGeminiResponseModelBytes(responseBody, info.GetOriginModelName())
+	responseBody = rewriteGeminiResponseModelBytes(c, info, responseBody, info.GetOriginModelName())
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return &usage, nil
@@ -199,7 +205,7 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 		}
 	}
 
-	responseBody = rewriteGeminiResponseModelBytes(responseBody, info.GetOriginModelName())
+	responseBody = rewriteGeminiResponseModelBytes(c, info, responseBody, info.GetOriginModelName())
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return usage, nil
@@ -209,7 +215,7 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 	helper.SetEventStreamHeaders(c)
 
 	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
-		data = rewriteGeminiResponseModelString(data, info.GetOriginModelName())
+		data = rewriteGeminiResponseModelString(c, info, data, info.GetOriginModelName())
 		err := helper.StringData(c, data)
 		if err != nil {
 			logger.LogError(c, "failed to write stream data: "+err.Error())
