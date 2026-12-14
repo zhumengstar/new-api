@@ -465,6 +465,17 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	createdAt := common.GetTimestamp()
+	if c != nil {
+		if mismatch := c.GetString("upstream_model_mismatch"); mismatch != "" {
+			if params.Other == nil {
+				params.Other = NewLogOther()
+			}
+			params.Other.SetAdmin("upstream_model_mismatch", mismatch)
+			if respModel := c.GetString("upstream_response_model"); respModel != "" {
+				params.Other.SetAdmin("upstream_response_model", respModel)
+			}
+		}
+	}
 	otherStr := params.Other.JSONString()
 	// 判断是否需要记录 IP
 	needRecordIp := false

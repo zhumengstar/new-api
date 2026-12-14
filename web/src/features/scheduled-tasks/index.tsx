@@ -68,6 +68,16 @@ interface ErrorSpikeItem {
   avg_sec: number
 }
 
+interface ModelMismatchAnomalyItem {
+  channel_id: number
+  channel_name: string
+  requested_model: string
+  upstream_response_model: string
+  mismatch_reason: string
+  count: number
+  sample_request_ids?: string[]
+}
+
 interface AnomalyDetail {
   window_minutes?: number
   ok_count?: number
@@ -78,6 +88,7 @@ interface AnomalyDetail {
   loss_usd?: number
   hung_timeout_count?: number
   web_reverse_anomalies?: WebReverseAnomalyItem[]
+  model_mismatch_anomalies?: ModelMismatchAnomalyItem[]
   error_spikes?: ErrorSpikeItem[]
 }
 
@@ -102,6 +113,7 @@ const KEY_INFO_LABELS: Record<string, string> = {
   profit_usd: '30m净利',
   loss_usd: '30m亏损',
   web_reverse_warnings: '官逆/短拒答',
+  model_mismatches: '模型不一致',
   error_spikes: '报错峰值',
   hung_timeouts: '超时>120s',
   probed: '探测渠道',
@@ -457,6 +469,51 @@ export function ScheduledTasksPage() {
                                   模型: <code>{item.model_name}</code> → 映射:{' '}
                                   <code>{item.mapped_model}</code> · 平均输出:{' '}
                                   {item.avg_out_tokens} tokens
+                                </div>
+                                {item.sample_request_ids && item.sample_request_ids.length > 0 && (
+                                  <div className='mt-1.5 flex flex-wrap gap-1'>
+                                    <span className='text-muted-foreground'>示例请求号:</span>
+                                    {item.sample_request_ids.map((rid) => (
+                                      <code
+                                        key={rid}
+                                        className='bg-muted rounded px-1 py-0.5 text-[10px]'
+                                      >
+                                        {rid}
+                                      </code>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                    {parsedDetail?.model_mismatch_anomalies &&
+                      parsedDetail.model_mismatch_anomalies.length > 0 && (
+                        <div className='space-y-2'>
+                          <h3 className='text-xs font-semibold text-orange-600 dark:text-orange-400'>
+                            上游返回模型不一致检测（已自动改写正常模型名返回用户）
+                          </h3>
+                          <div className='space-y-2'>
+                            {parsedDetail.model_mismatch_anomalies.map((item, idx) => (
+                              <div
+                                key={`${item.channel_id}-${item.requested_model}-${idx}`}
+                                className='bg-background rounded border border-orange-500/30 p-2.5 text-xs'
+                              >
+                                <div className='flex flex-wrap items-center justify-between gap-2'>
+                                  <span className='font-semibold'>
+                                    #{item.channel_id} {item.channel_name}
+                                  </span>
+                                  <Badge variant='destructive' className='text-[11px]'>
+                                    {item.mismatch_reason} · {item.count} 次
+                                  </Badge>
+                                </div>
+                                <div className='text-muted-foreground mt-1'>
+                                  用户请求: <code>{item.requested_model}</code> → 上游实际返回:{' '}
+                                  <code className='text-red-600 dark:text-red-400'>
+                                    {item.upstream_response_model}
+                                  </code>
                                 </div>
                                 {item.sample_request_ids && item.sample_request_ids.length > 0 && (
                                   <div className='mt-1.5 flex flex-wrap gap-1'>
