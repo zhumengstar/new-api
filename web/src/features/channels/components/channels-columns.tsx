@@ -929,19 +929,24 @@ export function SiteBalanceCell({ channel }: { channel: Channel }) {
 
   const handleSaveInlineBalance = async () => {
     const trimmed = editBalanceValue.trim()
-    const parsed = Number(trimmed)
-    if (!trimmed || !Number.isFinite(parsed) || parsed < 0) {
-      toast.error('请输入有效的非负余额数值')
+    const isClear = trimmed === '' || trimmed === '-'
+    const parsed = isClear ? 0 : Number(trimmed)
+    if (!isClear && (!Number.isFinite(parsed) || parsed < 0)) {
+      toast.error('请输入有效的非负余额数值，或输入 - 设为不计算')
       return
     }
     setIsSavingBalance(true)
     try {
-      const res = await setChannelBalance(channel.id, parsed, 'manual')
+      const res = await setChannelBalance(channel.id, parsed, 'manual', isClear)
       if (!res?.success) {
         throw createServerError(res, t('Failed to update balance'))
       }
       await queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-      toast.success('余额已更新（同地址渠道已同步）')
+      toast.success(
+        isClear
+          ? '已设为横杆 -（不计算余额，同地址渠道已同步）'
+          : '余额已更新（同地址渠道已同步）'
+      )
       setIsEditingBalance(false)
     } catch (error) {
       handleServerError(error, t('Failed to update balance'))
@@ -955,9 +960,9 @@ export function SiteBalanceCell({ channel }: { channel: Channel }) {
       {isEditingBalance ? (
         <div className='flex items-center gap-1'>
           <Input
-            type='number'
-            step='any'
-            min='0'
+            type='text'
+            inputMode='decimal'
+            placeholder='金额 或 -'
             aria-label='编辑余额'
             value={editBalanceValue}
             disabled={isSavingBalance}

@@ -408,16 +408,18 @@ export async function updateChannelBalanceSettings(
 export async function setChannelBalance(
   id: number,
   balance: number,
-  mode: 'auto' | 'manual' = 'manual'
+  mode: 'auto' | 'manual' = 'manual',
+  clear = false
 ): Promise<{
   success: boolean
   message?: string
   balance?: number
+  clear?: boolean
   mode?: string
 }> {
   const res = await api.put(
     `/api/channel/${id}/balance`,
-    { balance, mode },
+    { balance, mode, clear },
     channelActionConfig()
   )
   return res.data
