@@ -1357,7 +1357,6 @@ func UpdateChannelSource(c *gin.Context) {
 	}
 
 	// 2. 按渠道所属分组或单渠道覆盖同步 channel_ratio 与 status
-	realBalance := model.ComputeRealUpstreamBalance(profile.UpstreamBalance, effectiveScale)
 	for _, ch := range matchedChannels {
 		chUpdates := make(map[string]any)
 
