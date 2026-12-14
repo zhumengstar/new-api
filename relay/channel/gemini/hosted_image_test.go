@@ -124,7 +124,11 @@ func TestRewriteGeminiHostedImagesAndEstimateTokens(t *testing.T) {
 
 func TestNormalizeGeminiStreamChunkMatchesNative(t *testing.T) {
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	info := &relaycommon.RelayInfo{}
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId: 589,
+		},
+	}
 
 	// #589 empty parts[] STOP chunk -> normalized to non-empty parts:[{"text":""}]
 	stopChunk := `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP","index":0}],"modelVersion":"[官逆]gemini-4-argon"}`
