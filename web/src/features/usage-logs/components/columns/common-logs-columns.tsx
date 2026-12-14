@@ -623,17 +623,32 @@ export function useCommonLogsColumns(
                     )}
                   </div>
                   {log.channel_name && (() => {
-                    const rawUrl = (log.channel_name || '').trim()
-                    const isUrl = rawUrl.startsWith('http://') || rawUrl.startsWith('https://') || (rawUrl.includes('.') && !rawUrl.includes(' '))
-                    const targetUrl = isUrl ? (rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`) : ''
+                    const rawName = (log.channel_name || '').trim()
+                    const strippedName =
+                      rawName.replace(/^(?:\[[^\]]+\]\s*)+/, '').trim() || rawName
+                    const urlMatch = rawName.match(/https?:\/\/[^\s,;]+/i)
+                    const isBareDomain =
+                      !urlMatch &&
+                      strippedName.includes('.') &&
+                      !strippedName.includes(' ')
+                    const targetUrl = urlMatch
+                      ? urlMatch[0]
+                      : isBareDomain
+                        ? `https://${strippedName}`
+                        : ''
+                    const displayLabel = sensitiveVisible ? strippedName : '••••'
 
                     return (
                       <span
                         className='text-muted-foreground/70 hover:text-foreground hover:underline cursor-pointer truncate [font-family:var(--font-body)] !text-xs'
-                        title={isUrl ? `在新标签页打开 ${targetUrl}` : `点击编辑渠道 #${log.channel}`}
+                        title={
+                          targetUrl
+                            ? `在新标签页打开 ${targetUrl}`
+                            : `点击编辑渠道 #${log.channel}`
+                        }
                         onClick={(e) => {
                           e.stopPropagation()
-                          if (isUrl && targetUrl) {
+                          if (sensitiveVisible && targetUrl) {
                             window.open(targetUrl, '_blank', 'noopener,noreferrer')
                             return
                           }
@@ -648,7 +663,7 @@ export function useCommonLogsColumns(
                           }
                         }}
                       >
-                        {channelName}
+                        {displayLabel}
                       </span>
                     )
                   })()}
