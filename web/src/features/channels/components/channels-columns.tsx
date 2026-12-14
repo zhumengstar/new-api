@@ -21,12 +21,15 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronRight,
   ExternalLink,
   ListOrdered,
+  Pencil,
   Shuffle,
   SlidersHorizontal,
+  X,
 } from 'lucide-react'
 import { useState, useMemo, useContext, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -41,6 +44,7 @@ import { TableId } from '@/components/table-id'
 import { TruncatedText } from '@/components/truncated-text'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import {
   Tooltip,
@@ -65,6 +69,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import {
   getCodexUsage,
+  setChannelBalance,
   updateChannelAdaptiveEnabled,
   updateChannel,
   updateChannelBalance,
@@ -832,10 +837,14 @@ export function SiteBalanceCell({ channel }: { channel: Channel }) {
   const { t, i18n } = useTranslation()
   const layout = useContext(ChannelRowActionsLayoutContext)
   const { sensitiveVisible, setCurrentRow, setOpen } = useChannels()
+  const queryClient = useQueryClient()
   const isTagRow = isTagAggregateRow(channel)
   const balance = channel.balance || 0
   const hasSiteBalance = channel.balance_updated_time > 0
   const [isUpdating, setIsUpdating] = useState(false)
+  const [isEditingBalance, setIsEditingBalance] = useState(false)
+  const [editBalanceValue, setEditBalanceValue] = useState('')
+  const [isSavingBalance, setIsSavingBalance] = useState(false)
   const [codexUsageOpen, setCodexUsageOpen] = useState(false)
   const [codexUsageResponse, setCodexUsageResponse] =
     useState<CodexUsageDialogData | null>(null)
@@ -918,27 +927,119 @@ export function SiteBalanceCell({ channel }: { channel: Channel }) {
     remainingBadgeVariant = 'neutral'
   }
 
+  const handleSaveInlineBalance = async () => {
+    const trimmed = editBalanceValue.trim()
+    const parsed = Number(trimmed)
+    if (!trimmed || !Number.isFinite(parsed) || parsed < 0) {
+      toast.error('请输入有效的非负余额数值')
+      return
+    }
+    setIsSavingBalance(true)
+    try {
+      const res = await setChannelBalance(channel.id, {
+        balance: parsed,
+        mode: 'manual',
+      })
+      if (!res?.success) {
+        throw createServerError(res, t('Failed to update balance'))
+      }
+      await queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      toast.success('余额已更新（同地址渠道已同步）')
+      setIsEditingBalance(false)
+    } catch (error) {
+      handleServerError(error, t('Failed to update balance'))
+    } finally {
+      setIsSavingBalance(false)
+    }
+  }
+
   return (
     <TooltipProvider>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <StatusBadge
-              label={remainingBadgeLabel}
-              variant={remainingBadgeVariant}
-              size='sm'
-              copyable={false}
-              showDot={false}
-              className='-ml-1.5 cursor-pointer'
-              onClick={handleClickUpdate}
+      {isEditingBalance ? (
+        <div className='flex items-center gap-1'>
+          <Input
+            type='number'
+            step='any'
+            min='0'
+            aria-label='编辑余额'
+            value={editBalanceValue}
+            disabled={isSavingBalance}
+            autoFocus
+            className='h-7 w-20 px-1.5 font-mono text-xs'
+            onChange={(e) => setEditBalanceValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                void handleSaveInlineBalance()
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                setIsEditingBalance(false)
+              }
+            }}
+          />
+          <Button
+            type='button'
+            variant='ghost'
+            size='icon'
+            aria-label='保存余额'
+            disabled={isSavingBalance}
+            className='h-6 w-6 shrink-0 text-emerald-600'
+            onClick={() => void handleSaveInlineBalance()}
+          >
+            <Check className='h-3.5 w-3.5' />
+          </Button>
+          <Button
+            type='button'
+            variant='ghost'
+            size='icon'
+            aria-label='取消编辑余额'
+            disabled={isSavingBalance}
+            className='h-6 w-6 shrink-0'
+            onClick={() => setIsEditingBalance(false)}
+          >
+            <X className='h-3.5 w-3.5' />
+          </Button>
+        </div>
+      ) : (
+        <div className='inline-flex items-center gap-0.5'>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <StatusBadge
+                  label={remainingBadgeLabel}
+                  variant={remainingBadgeVariant}
+                  size='sm'
+                  copyable={false}
+                  showDot={false}
+                  className='-ml-1.5 cursor-pointer'
+                  onClick={handleClickUpdate}
+                />
+              }
             />
-          }
-        />
-        <TooltipContent>
-          <p>{remainingTooltipLabel}</p>
-          {channel.type !== 57 && <p>{t('Click to update balance')}</p>}
-        </TooltipContent>
-      </Tooltip>
+            <TooltipContent>
+              <p>{remainingTooltipLabel}</p>
+              {channel.type !== 57 && <p>{t('Click to update balance')}</p>}
+            </TooltipContent>
+          </Tooltip>
+          {sensitiveVisible && channel.type !== 57 && (
+            <Button
+              type='button'
+              variant='ghost'
+              size='icon'
+              aria-label='编辑余额'
+              title='编辑余额'
+              className='text-muted-foreground hover:text-foreground h-5 w-5 shrink-0'
+              onClick={(e) => {
+                e.stopPropagation()
+                setEditBalanceValue(hasSiteBalance ? String(Number(balance.toFixed(4))) : '')
+                setIsEditingBalance(true)
+              }}
+            >
+              <Pencil className='h-3 w-3' />
+            </Button>
+          )}
+        </div>
+      )}
 
       <CodexUsageDialog
         open={codexUsageOpen}
@@ -1329,6 +1430,13 @@ export function useChannelsColumns(
           )
         },
         size: 135,
+      },
+      // Site Balance column (placed immediately to the right of cost_mode)
+      {
+        accessorKey: 'balance',
+        header: t('Site Balance'),
+        cell: ({ row }) => <SiteBalanceCell channel={row.original} />,
+        size: 150,
       },
       // Name column
       {
@@ -1968,13 +2076,6 @@ export function useChannelsColumns(
         meta: { mobileHidden: true },
         cell: ({ row }) => <ChannelRatioCell channel={row.original} />,
         size: 130,
-      },
-
-      {
-        accessorKey: 'balance',
-        header: t('Site Balance'),
-        cell: ({ row }) => <SiteBalanceCell channel={row.original} />,
-        size: 140,
       },
 
       // Response Time column

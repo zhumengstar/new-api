@@ -379,13 +379,17 @@ func SetChannelBalance(c *gin.Context) {
 		common.ApiError(c, errors.New("invalid balance mode"))
 		return
 	}
+	targetIDs := model.CollectSameAddressChannelIDs(id)
+	if len(targetIDs) == 0 {
+		targetIDs = []int{id}
+	}
 	updates := map[string]any{"balance": request.Balance, "balance_updated_time": common.GetTimestamp(), "balance_mode": mode}
-	if err := model.DB.Model(&model.Channel{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+	if err := model.DB.Model(&model.Channel{}).Where("id IN ?", targetIDs).Updates(updates).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	model.InitChannelCache()
-	c.JSON(http.StatusOK, gin.H{"success": true, "balance": request.Balance, "mode": mode})
+	c.JSON(http.StatusOK, gin.H{"success": true, "balance": request.Balance, "mode": mode, "updated_channel_ids": targetIDs})
 }
 
 type channelBalanceSummary struct {
