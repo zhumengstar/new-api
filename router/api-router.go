@@ -411,6 +411,16 @@ func SetApiRouter(router *gin.Engine) {
 			modelsRoute.DELETE("/:id", controller.DeleteModelMeta)
 		}
 
+		// Scheduled task monitoring & anomaly inspection (Admin only)
+		scheduledTaskRoute := apiRouter.Group("/scheduled_tasks")
+		scheduledTaskRoute.Use(middleware.AdminAuth())
+		{
+			scheduledTaskRoute.GET("", controller.GetScheduledTasks)
+			scheduledTaskRoute.GET("/:key/runs", controller.GetScheduledTaskRuns)
+			scheduledTaskRoute.POST("/:key/toggle", controller.ToggleScheduledTask)
+			scheduledTaskRoute.POST("/:key/run", controller.RunScheduledTaskNow)
+		}
+
 		// Deployments (model deployment management)
 		deploymentsRoute := apiRouter.Group("/deployments")
 		deploymentsRoute.Use(middleware.AdminAuth())

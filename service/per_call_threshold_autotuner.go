@@ -40,12 +40,21 @@ func StartPerCallThresholdAutoTuner() {
 	perCallAutoTuneOnce.Do(func() {
 		go func() {
 			time.Sleep(perCallAutoTuneInitialDelay)
-			RunPerCallThresholdAutoTuneOnce()
+			if model.IsScheduledTaskEnabled("per_call_threshold_autotuner") {
+				t0 := time.Now()
+				chU, usrU := RunPerCallThresholdAutoTuneOnce()
+				model.RecordScheduledTaskRun("per_call_threshold_autotuner", "ok", fmt.Sprintf("调整渠道规则 %d 条，用户阈值 %d 条", chU, usrU), fmt.Sprintf(`{"channels_updated":%d,"users_updated":%d}`, chU, usrU), fmt.Sprintf(`{"channels_updated":%d,"users_updated":%d}`, chU, usrU), 0, time.Since(t0).Milliseconds())
+			}
 
 			ticker := time.NewTicker(perCallAutoTuneInterval)
 			defer ticker.Stop()
 			for range ticker.C {
-				RunPerCallThresholdAutoTuneOnce()
+				if !model.IsScheduledTaskEnabled("per_call_threshold_autotuner") {
+					continue
+				}
+				t0 := time.Now()
+				chU, usrU := RunPerCallThresholdAutoTuneOnce()
+				model.RecordScheduledTaskRun("per_call_threshold_autotuner", "ok", fmt.Sprintf("调整渠道规则 %d 条，用户阈值 %d 条", chU, usrU), fmt.Sprintf(`{"channels_updated":%d,"users_updated":%d}`, chU, usrU), fmt.Sprintf(`{"channels_updated":%d,"users_updated":%d}`, chU, usrU), 0, time.Since(t0).Milliseconds())
 			}
 		}()
 		common.SysLog("per-call threshold auto-tuner started (window=2h, interval=30m, bucket=5K)")

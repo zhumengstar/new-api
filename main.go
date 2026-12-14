@@ -160,6 +160,7 @@ func main() {
 	service.StartChannelModelAutoRecovery()
 	service.StartChannelNoBalanceProbeTask()
 	service.StartPerCallThresholdAutoTuner()
+	service.StartAnomalyAndWebReverseMonitor()
 	model.InitRankingCron()
 
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
