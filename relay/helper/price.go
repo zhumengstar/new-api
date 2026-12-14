@@ -661,6 +661,22 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 	return nil
 }
 
+func isDefaultImageModel(modelName string, info *relaycommon.RelayInfo) bool {
+	if service.IsImageGenerationRequest(info) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(modelName))
+	if lower == "" {
+		return false
+	}
+	for _, kw := range []string{"image", "banana", "dall", "flux", "imagen", "midjourney", "mj-", "ideogram", "recraft", "seedream", "kolors", "cogview", "wanx"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
 	if info != nil {
 		if matched := resolveBillingModelName(info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
@@ -680,6 +696,11 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		groupRatioInfo.HasSpecialRatio = true
 	} else if billing_setting.GetBillingMode(billingModelName) == billing_setting.BillingModeTieredExpr {
 		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, meta, groupRatioInfo)
+	} else if !usePrice && isDefaultImageModel(billingModelName, info) {
+		if _, hasRatio, _ := ratio_setting.GetModelRatio(billingModelName); !hasRatio {
+			modelPrice = 0.01
+			usePrice = true
+		}
 	}
 
 	// 动态成本评估与亏本拦截：在已确定实付按次单价与倍率后，核算预期采购成本
