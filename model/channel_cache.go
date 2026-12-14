@@ -630,6 +630,38 @@ func ResolveUserPerCallMinInputTokens(userId int, modelName string) (int, bool) 
 	return 0, false
 }
 
+func resolveActualUserGroupRatioForRouting(userId int, group string) float64 {
+	if userId > 0 {
+		if u, err := GetUserById(userId, false); err == nil && u != nil {
+			us := u.GetSetting()
+			if us.UserGroupRatios != nil {
+				if r, ok := us.UserGroupRatios[group]; ok && r > 0 {
+					return r
+				}
+			}
+		}
+	}
+	if gr := ratio_setting.GetGroupRatioByName(group); gr > 0 {
+		return gr
+	}
+	return 0.30
+}
+
+func conservativeUserAvgOutForRevenue(avgOut int) int {
+	if avgOut <= 0 {
+		return 250
+	}
+	// 取用户真实平均输出的 50% 作为保守收入保底，并限制在 [200, 2000] 之间
+	v := avgOut / 2
+	if v < 200 {
+		return 200
+	}
+	if v > 2000 {
+		return 2000
+	}
+	return v
+}
+
 func applyEstimatedInputTokensRouting(channels []int, group string, modelName string, filters []dto.ChannelFilter, billingGroup string) []int {
 	if len(channels) == 0 {
 		return channels
@@ -707,17 +739,13 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		var allowed []costCandidate
 		var nonStrictPerCallFallback []int
 		var breakEvenPerCallFallback []costCandidate
-		const fallbackUserRatioBaseline = 0.30
-		// 按次兜底估算采用保守输出 token（<=300），防止高估历史 avgOut 导致小请求（如 270 / 7K / 13K）误进按次渠道倒挂
-		conservativeFallbackOut := avgOut
-		if conservativeFallbackOut > 300 {
-			conservativeFallbackOut = 300
-		}
-		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, fallbackUserRatioBaseline)
 		userPriceGroup := billingGroup
 		if strings.TrimSpace(userPriceGroup) == "" {
 			userPriceGroup = group
 		}
+		actualUserRatio := resolveActualUserGroupRatioForRouting(userId, userPriceGroup)
+		conservativeFallbackOut := conservativeUserAvgOutForRevenue(avgOut)
+		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, actualUserRatio)
 		userPerCallPrice, isUserPerCall := ResolveUserModelPerCallPrice(userId, userPriceGroup, modelName)
 
 		for _, chId := range channels {
@@ -759,6 +787,10 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 						if isUserPerCall || rule.Price <= 0 || estUserRev >= rule.Price*1.05 {
 							nonStrictPerCallFallback = append(nonStrictPerCallFallback, chId)
 						}
+						continue
+					}
+					if !isUserPerCall && rule.Price > 0 && estUserRev < rule.Price*1.05 {
+						// 通用防亏兜底：即使用户未手动配置阈值或渠道未设严格阈值，按该请求实际倍率+缓存+平均输出算会亏本的按次渠道也不参与主路由
 						continue
 					}
 					estCost = rule.Price
