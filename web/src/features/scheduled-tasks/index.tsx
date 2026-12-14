@@ -10,8 +10,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { Header } from '@/components/layout/header'
-import { Main } from '@/components/layout/main'
+import { SectionPageLayout } from '@/components/layout'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -214,29 +213,28 @@ export function ScheduledTasksPage() {
   )
 
   return (
-    <>
-      <Header fixed>
-        <div className='flex w-full items-center justify-between'>
-          <div className='flex items-center gap-2'>
-            <Activity className='h-5 w-5 text-primary' />
-            <h1 className='text-lg font-semibold'>定时任务监控（管理员专用）</h1>
-          </div>
-          <Button
-            variant='outline'
-            size='sm'
-            disabled={loading}
-            onClick={() => {
-              void fetchTasks()
-              void fetchRuns(selectedKey)
-            }}
-          >
-            <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', loading && 'animate-spin')} />
-            刷新
-          </Button>
-        </div>
-      </Header>
-
-      <Main className='space-y-4'>
+    <SectionPageLayout>
+      <SectionPageLayout.Title>
+        <span className='flex items-center gap-2'>
+          <Activity className='text-primary h-5 w-5' />
+          <span>定时任务监控（管理员专用）</span>
+        </span>
+      </SectionPageLayout.Title>
+      <SectionPageLayout.Actions>
+        <Button
+          variant='outline'
+          size='sm'
+          disabled={loading}
+          onClick={() => {
+            void fetchTasks()
+            void fetchRuns(selectedKey)
+          }}
+        >
+          <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', loading && 'animate-spin')} />
+          刷新
+        </Button>
+      </SectionPageLayout.Actions>
+      <SectionPageLayout.Content className='space-y-4'>
         {hasAnomaly ? (
           <Alert variant='destructive'>
             <AlertTriangle className='h-4 w-4' />
@@ -525,7 +523,7 @@ export function ScheduledTasksPage() {
             </div>
           </CardContent>
         </Card>
-      </Main>
-    </>
+      </SectionPageLayout.Content>
+    </SectionPageLayout>
   )
 }
