@@ -1273,6 +1273,63 @@ export function useChannelsColumns(
         },
         size: 80,
       },
+      // Cost billing mode column (按次 / 按量)
+      {
+        id: 'cost_mode',
+        header: '成本模式',
+        cell: ({ row }) => {
+          if (isTagAggregateRow(row.original)) {
+            return <span className='text-muted-foreground text-xs'>-</span>
+          }
+          const ch = row.original
+          const rules = Array.isArray(ch.model_cost_rules)
+            ? ch.model_cost_rules
+            : []
+          const perCallPrices = rules
+            .filter((r) => r.mode === 'per_call' && typeof r.price === 'number' && r.price > 0)
+            .map((r) => r.price as number)
+          const fmtPrice = (p: number) =>
+            `$${Number(p.toFixed(4)).toString()}`
+
+          if (perCallPrices.length > 0) {
+            const minP = Math.min(...perCallPrices)
+            const maxP = Math.max(...perCallPrices)
+            const rangeText =
+              Math.abs(maxP - minP) < 1e-6
+                ? fmtPrice(minP)
+                : `${fmtPrice(minP)}~${fmtPrice(maxP).replace('$', '')}`
+            return (
+              <span
+                title={`按次计费成本（共 ${perCallPrices.length} 条按次模型规则，区间 ${rangeText}/次）`}
+                className='inline-flex items-center gap-1 rounded-md border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-xs font-medium whitespace-nowrap text-violet-700 dark:text-violet-300'
+              >
+                <span className='font-semibold'>按次</span>
+                <span className='font-mono text-[11px] opacity-90'>{rangeText}</span>
+              </span>
+            )
+          }
+
+          const ratioVal =
+            typeof ch.channel_ratio === 'number' && Number.isFinite(ch.channel_ratio)
+              ? ch.channel_ratio
+              : null
+          const ratioText =
+            ratioVal != null ? `${Number(ratioVal.toFixed(4))}x` : ''
+
+          return (
+            <span
+              title={`按量计费成本${ratioText ? `（渠道倍率 ${ratioText}）` : ''}`}
+              className='inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-xs font-medium whitespace-nowrap text-sky-700 dark:text-sky-300'
+            >
+              <span className='font-semibold'>按量</span>
+              {ratioText && (
+                <span className='font-mono text-[11px] opacity-90'>{ratioText}</span>
+              )}
+            </span>
+          )
+        },
+        size: 135,
+      },
       // Name column
       {
         accessorKey: 'name',
