@@ -566,8 +566,11 @@ func isChannelModelWebReverse(ch *Channel, modelName string) bool {
 		return true
 	}
 	if rawMap := strings.TrimSpace(ch.GetModelMapping()); rawMap != "" {
-		if mapped, ok := ch.GetModelMappingMap()[modelName]; ok && check(mapped) {
-			return true
+		var m map[string]string
+		if err := common.UnmarshalJsonStr(rawMap, &m); err == nil {
+			if mapped, ok := m[modelName]; ok && check(mapped) {
+				return true
+			}
 		}
 	}
 	return false
