@@ -3,7 +3,10 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
+  Copy,
   PauseCircle,
   Play,
   RefreshCw,
@@ -11,7 +14,6 @@ import {
 import { toast } from 'sonner'
 
 import { SectionPageLayout } from '@/components/layout'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -60,14 +62,6 @@ interface WebReverseAnomalyItem {
   sample_request_ids?: string[]
 }
 
-interface ErrorSpikeItem {
-  channel_id: number
-  model_name: string
-  error_text: string
-  count: number
-  avg_sec: number
-}
-
 interface ModelMismatchAnomalyItem {
   channel_id: number
   channel_name: string
@@ -76,6 +70,14 @@ interface ModelMismatchAnomalyItem {
   mismatch_reason: string
   count: number
   sample_request_ids?: string[]
+}
+
+interface ErrorSpikeItem {
+  channel_id: number
+  model_name: string
+  error_text: string
+  count: number
+  avg_sec: number
 }
 
 interface AnomalyDetail {
@@ -93,10 +95,10 @@ interface AnomalyDetail {
 }
 
 function formatTs(ts: number): string {
-  if (!ts) return '未执行'
+  if (!ts || ts <= 0) return '尚未执行'
   const d = new Date(ts * 1000)
   const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
 function parseJSONSafe<T>(raw: string): T | null {
@@ -112,8 +114,8 @@ const KEY_INFO_LABELS: Record<string, string> = {
   success_rate_pct: '成功率',
   profit_usd: '30m净利',
   loss_usd: '30m亏损',
-  web_reverse_warnings: '官逆/短拒答',
   model_mismatches: '模型不一致',
+  web_reverse_warnings: '官逆/短输出',
   error_spikes: '报错峰值',
   hung_timeouts: '超时>120s',
   probed: '探测渠道',
@@ -122,13 +124,19 @@ const KEY_INFO_LABELS: Record<string, string> = {
   users_updated: '调优用户',
 }
 
+type TaskFilter = 'all' | 'anomaly' | 'stopped'
+type DetailTab = 'overview' | 'mismatch' | 'web_reverse' | 'errors'
+
 export function ScheduledTasksPage() {
   const [tasks, setTasks] = useState<ScheduledTaskState[]>([])
   const [hasAnomaly, setHasAnomaly] = useState(false)
   const [totalAnomalies, setTotalAnomalies] = useState(0)
+  const [taskFilter, setTaskFilter] = useState<TaskFilter>('all')
   const [selectedKey, setSelectedKey] = useState<string>('anomaly_and_web_reverse_monitor')
   const [runs, setRuns] = useState<ScheduledTaskRun[]>([])
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null)
+  const [detailTab, setDetailTab] = useState<DetailTab>('overview')
+  const [showRawJson, setShowRawJson] = useState(false)
   const [loading, setLoading] = useState(false)
   const [runningKey, setRunningKey] = useState<string | null>(null)
 
@@ -177,6 +185,8 @@ export function ScheduledTasksPage() {
   }, [fetchTasks])
 
   useEffect(() => {
+    setShowRawJson(false)
+    setDetailTab('overview')
     void fetchRuns(selectedKey)
   }, [selectedKey, fetchRuns])
 
@@ -211,6 +221,22 @@ export function ScheduledTasksPage() {
     }
   }
 
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      toast.success(`已复制: ${text}`)
+    } catch {
+      toast.error('复制失败')
+    }
+  }
+
+  const filteredTasks = useMemo(() => {
+    if (taskFilter === 'anomaly') return tasks.filter((t) => t.enabled && t.anomaly_count > 0)
+    if (taskFilter === 'stopped') return tasks.filter((t) => !t.enabled)
+    return tasks
+  }, [tasks, taskFilter])
+
+  const enabledCount = useMemo(() => tasks.filter((t) => t.enabled).length, [tasks])
   const selectedTask = useMemo(
     () => tasks.find((t) => t.task_key === selectedKey) || null,
     [tasks, selectedKey]
@@ -223,363 +249,477 @@ export function ScheduledTasksPage() {
     () => parseJSONSafe<AnomalyDetail>(selectedRun?.detail || ''),
     [selectedRun]
   )
+  const selectedKeyInfo = useMemo(
+    () => parseJSONSafe<Record<string, unknown>>(selectedRun?.key_info || selectedTask?.last_key_info || ''),
+    [selectedRun, selectedTask]
+  )
+
+  const mismatchList = parsedDetail?.model_mismatch_anomalies || []
+  const webReverseList = parsedDetail?.web_reverse_anomalies || []
+  const errorSpikeList = parsedDetail?.error_spikes || []
+  const hasStructuredAnomalies =
+    mismatchList.length > 0 || webReverseList.length > 0 || errorSpikeList.length > 0
 
   return (
-    <SectionPageLayout>
+    <SectionPageLayout fixedContent>
       <SectionPageLayout.Title>
         <span className='flex items-center gap-2'>
-          <Activity className='text-primary h-5 w-5' />
-          <span>定时任务监控（管理员专用）</span>
+          <Activity className='text-primary h-4 w-4' />
+          <span>定时任务监控</span>
+          {hasAnomaly ? (
+            <Badge variant='destructive' className='text-[11px]'>
+              异常 {totalAnomalies} 项
+            </Badge>
+          ) : (
+            <Badge className='bg-emerald-600 text-[11px] text-white'>运行正常</Badge>
+          )}
         </span>
       </SectionPageLayout.Title>
       <SectionPageLayout.Actions>
-        <Button
-          variant='outline'
-          size='sm'
-          disabled={loading}
-          onClick={() => {
-            void fetchTasks()
-            void fetchRuns(selectedKey)
-          }}
-        >
-          <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', loading && 'animate-spin')} />
-          刷新
-        </Button>
+        <div className='flex items-center gap-2'>
+          <span className='text-muted-foreground hidden text-xs sm:inline'>
+            已启用 {enabledCount}/{tasks.length} 个任务
+          </span>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={loading}
+            onClick={() => {
+              void fetchTasks()
+              void fetchRuns(selectedKey)
+            }}
+          >
+            <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', loading && 'animate-spin')} />
+            刷新
+          </Button>
+        </div>
       </SectionPageLayout.Actions>
-      <SectionPageLayout.Content className='space-y-4'>
+
+      <SectionPageLayout.Content className='flex min-h-0 flex-col gap-3 overflow-hidden'>
+        {/* 顶部紧凑状态条 */}
         {hasAnomaly ? (
-          <Alert variant='destructive'>
-            <AlertTriangle className='h-4 w-4' />
-            <AlertTitle>检测到 {totalAnomalies} 项运行异常（含官逆/短拒答或报错峰值）</AlertTitle>
-            <AlertDescription className='flex items-center justify-between'>
-              <span>请点击下方异常任务的时间线记录查看具体触发渠道、报错详情与示例请求号。</span>
-              <Button
-                size='sm'
-                variant='outline'
-                onClick={() => setSelectedKey('anomaly_and_web_reverse_monitor')}
-              >
-                查看异常巡检
-              </Button>
-            </AlertDescription>
-          </Alert>
+          <div className='flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300'>
+            <div className='flex items-center gap-2'>
+              <AlertTriangle className='h-4 w-4 shrink-0 text-red-600' />
+              <span className='font-medium'>
+                当前检测到 {totalAnomalies} 项异常（模型不一致 / 官逆短输出 / 报错峰值），点击左侧任务与时间线可按条排查。
+              </span>
+            </div>
+            <Button
+              size='sm'
+              variant='destructive'
+              className='h-7 text-xs'
+              onClick={() => setSelectedKey('anomaly_and_web_reverse_monitor')}
+            >
+              定位异常巡检
+            </Button>
+          </div>
         ) : (
-          <Alert className='border-emerald-500/30 bg-emerald-500/5 text-emerald-700 dark:text-emerald-300'>
-            <CheckCircle2 className='h-4 w-4 text-emerald-600' />
-            <AlertTitle>全站定时任务运行正常</AlertTitle>
-            <AlertDescription>
-              所有已启用的定时任务与异常巡检均未发现高危异常（每 5 分钟自动巡检一次）。
-            </AlertDescription>
-          </Alert>
+          <div className='flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300'>
+            <CheckCircle2 className='h-4 w-4 shrink-0 text-emerald-600' />
+            <span>全站定时任务运行正常（每 5 分钟自动巡检一次）。</span>
+          </div>
         )}
 
-        {/* 任务卡片与启停控制 */}
-        <div className='grid gap-3 md:grid-cols-2 xl:grid-cols-3'>
-          {tasks.map((task) => {
-            const keyInfo = parseJSONSafe<Record<string, unknown>>(task.last_key_info)
-            const isSelected = task.task_key === selectedKey
-            return (
-              <Card
-                key={task.task_key}
-                className={cn(
-                  'cursor-pointer transition-all',
-                  isSelected && 'ring-primary ring-2',
-                  task.anomaly_count > 0 && task.enabled && 'border-red-500/50'
-                )}
-                onClick={() => setSelectedKey(task.task_key)}
-              >
-                <CardHeader className='pb-2'>
-                  <div className='flex items-start justify-between gap-2'>
-                    <div className='min-w-0'>
-                      <CardTitle className='text-sm font-semibold'>{task.name}</CardTitle>
-                      <div className='mt-1 flex flex-wrap items-center gap-1.5'>
-                        <Badge variant='secondary' className='text-[11px]'>
-                          <Clock className='mr-1 h-3 w-3' />
-                          {task.interval_desc}
-                        </Badge>
-                        {!task.enabled ? (
-                          <Badge variant='outline' className='text-muted-foreground text-[11px]'>
-                            <PauseCircle className='mr-1 h-3 w-3' />
-                            已停止
-                          </Badge>
-                        ) : task.anomaly_count > 0 ? (
-                          <Badge variant='destructive' className='text-[11px]'>
-                            异常 {task.anomaly_count} 项
-                          </Badge>
-                        ) : (
-                          <Badge className='bg-emerald-600 text-[11px] text-white'>正常</Badge>
-                        )}
+        {/* 主体三栏紧凑布局：左侧任务列表 | 中间按时间列表 | 右侧详情面板 */}
+        <div className='grid min-h-0 flex-1 gap-3 lg:grid-cols-12'>
+          {/* 左栏：定时任务列表 + 启停控制 */}
+          <Card className='flex min-h-0 flex-col lg:col-span-4'>
+            <CardHeader className='space-y-2 border-b px-3 py-2.5'>
+              <div className='flex items-center justify-between'>
+                <CardTitle className='text-sm'>定时任务 ({filteredTasks.length})</CardTitle>
+                <div className='flex gap-1'>
+                  {(
+                    [
+                      ['all', '全部'],
+                      ['anomaly', '异常'],
+                      ['stopped', '已停'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <Button
+                      key={key}
+                      type='button'
+                      size='sm'
+                      variant={taskFilter === key ? 'default' : 'ghost'}
+                      className='h-6 px-2 text-[11px]'
+                      onClick={() => setTaskFilter(key)}
+                    >
+                      {label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            </CardHeader>
+            <CardContent className='min-h-0 flex-1 space-y-1.5 overflow-y-auto p-2'>
+              {filteredTasks.map((task) => {
+                const isSelected = task.task_key === selectedKey
+                return (
+                  <div
+                    key={task.task_key}
+                    onClick={() => setSelectedKey(task.task_key)}
+                    className={cn(
+                      'hover:bg-muted/50 cursor-pointer rounded-md border p-2.5 transition-colors',
+                      isSelected && 'border-primary bg-primary/5',
+                      task.anomaly_count > 0 && task.enabled && !isSelected && 'border-red-500/40'
+                    )}
+                  >
+                    <div className='flex items-center justify-between gap-2'>
+                      <div className='min-w-0 flex-1'>
+                        <div className='flex items-center gap-1.5'>
+                          <span
+                            className={cn(
+                              'h-2 w-2 shrink-0 rounded-full',
+                              !task.enabled
+                                ? 'bg-muted-foreground/40'
+                                : task.anomaly_count > 0
+                                  ? 'bg-red-500'
+                                  : 'bg-emerald-500'
+                            )}
+                          />
+                          <span className='truncate text-xs font-semibold'>{task.name}</span>
+                        </div>
+                        <div className='text-muted-foreground mt-0.5 flex items-center gap-2 text-[11px]'>
+                          <span className='inline-flex items-center gap-0.5'>
+                            <Clock className='h-3 w-3' />
+                            {task.interval_desc}
+                          </span>
+                          <span>·</span>
+                          <span>{formatTs(task.last_run_at)}</span>
+                        </div>
+                      </div>
+                      <div
+                        className='flex shrink-0 items-center gap-1.5'
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Button
+                          size='icon'
+                          variant='ghost'
+                          className='h-6 w-6'
+                          title='立即执行'
+                          disabled={runningKey === task.task_key}
+                          onClick={() => void handleRunNow(task.task_key)}
+                        >
+                          <Play
+                            className={cn(
+                              'h-3.5 w-3.5',
+                              runningKey === task.task_key && 'animate-pulse text-primary'
+                            )}
+                          />
+                        </Button>
+                        <Switch
+                          checked={task.enabled}
+                          onCheckedChange={(v) => void handleToggle(task.task_key, v)}
+                          aria-label={`启停 ${task.name}`}
+                        />
                       </div>
                     </div>
-                    <div
-                      className='flex items-center gap-2'
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <Button
-                        size='sm'
-                        variant='ghost'
-                        className='h-7 px-2 text-xs'
-                        disabled={runningKey === task.task_key}
-                        onClick={() => void handleRunNow(task.task_key)}
-                      >
-                        <Play className='mr-1 h-3 w-3' />
-                        {runningKey === task.task_key ? '执行中' : '立即执行'}
-                      </Button>
-                      <Switch
-                        checked={task.enabled}
-                        onCheckedChange={(v) => void handleToggle(task.task_key, v)}
-                        aria-label={`启停 ${task.name}`}
-                      />
+                    <div className='mt-1.5 flex items-center justify-between gap-2 text-[11px]'>
+                      <span className='text-muted-foreground truncate'>
+                        {task.last_summary || '等待执行'}
+                      </span>
+                      {!task.enabled ? (
+                        <Badge variant='outline' className='h-4 shrink-0 px-1 text-[10px]'>
+                          <PauseCircle className='mr-0.5 h-2.5 w-2.5' />
+                          已停
+                        </Badge>
+                      ) : task.anomaly_count > 0 ? (
+                        <Badge variant='destructive' className='h-4 shrink-0 px-1 text-[10px]'>
+                          异常 {task.anomaly_count}
+                        </Badge>
+                      ) : null}
                     </div>
                   </div>
-                </CardHeader>
-                <CardContent className='space-y-2 pt-0 text-xs'>
-                  <p className='text-muted-foreground line-clamp-2'>{task.description}</p>
-                  <div className='bg-muted/50 rounded px-2 py-1.5 font-medium'>
-                    {task.last_summary || '暂无执行摘要'}
-                  </div>
-                  {keyInfo && Object.keys(keyInfo).length > 0 && (
-                    <div className='flex flex-wrap gap-1'>
-                      {Object.entries(keyInfo).map(([k, v]) => (
-                        <span
-                          key={k}
-                          className='bg-background rounded border px-1.5 py-0.5 font-mono text-[11px]'
-                        >
-                          {KEY_INFO_LABELS[k] || k}: {String(v)}
+                )
+              })}
+            </CardContent>
+          </Card>
+
+          {/* 中栏：按时间每条点击 */}
+          <Card className='flex min-h-0 flex-col lg:col-span-3'>
+            <CardHeader className='border-b px-3 py-2.5'>
+              <CardTitle className='flex items-center justify-between text-sm'>
+                <span>执行时间线</span>
+                <span className='text-muted-foreground text-xs font-normal'>{runs.length} 条</span>
+              </CardTitle>
+            </CardHeader>
+            <CardContent className='min-h-0 flex-1 space-y-1.5 overflow-y-auto p-2'>
+              {runs.length === 0 ? (
+                <div className='text-muted-foreground flex h-32 flex-col items-center justify-center gap-2 text-center text-xs'>
+                  <span>暂无历史执行记录</span>
+                  {selectedTask && (
+                    <Button
+                      size='sm'
+                      variant='outline'
+                      className='h-7 text-xs'
+                      disabled={runningKey === selectedTask.task_key}
+                      onClick={() => void handleRunNow(selectedTask.task_key)}
+                    >
+                      <Play className='mr-1 h-3 w-3' />
+                      立即执行一次
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                runs.map((run) => {
+                  const active = selectedRun?.id === run.id
+                  return (
+                    <button
+                      key={run.id}
+                      type='button'
+                      onClick={() => setSelectedRunId(run.id)}
+                      className={cn(
+                        'hover:bg-muted/60 w-full rounded-md border p-2 text-left transition-colors',
+                        active && 'border-primary bg-primary/5'
+                      )}
+                    >
+                      <div className='flex items-center justify-between gap-1'>
+                        <span className='font-mono text-[11px] font-semibold'>
+                          {formatTs(run.started_at)}
                         </span>
+                        {run.anomaly_count > 0 || run.status === 'warn' ? (
+                          <Badge variant='destructive' className='h-4 px-1 text-[10px]'>
+                            异常 {run.anomaly_count}
+                          </Badge>
+                        ) : (
+                          <Badge className='h-4 bg-emerald-600 px-1 text-[10px] text-white'>
+                            正常
+                          </Badge>
+                        )}
+                      </div>
+                      <div className='text-muted-foreground mt-1 line-clamp-2 text-[11px]'>
+                        {run.summary}
+                      </div>
+                      <div className='text-muted-foreground mt-0.5 text-[10px]'>
+                        耗时 {run.duration_ms}ms
+                      </div>
+                    </button>
+                  )
+                })
+              )}
+            </CardContent>
+          </Card>
+
+          {/* 右栏：关键信息指标 + 分类异常明细 */}
+          <Card className='flex min-h-0 flex-col lg:col-span-5'>
+            <CardHeader className='space-y-1.5 border-b px-4 py-2.5'>
+              <div className='flex items-center justify-between gap-2'>
+                <CardTitle className='truncate text-sm'>
+                  {selectedTask?.name || selectedKey}
+                </CardTitle>
+                {selectedTask && (
+                  <Button
+                    size='sm'
+                    variant='outline'
+                    className='h-7 px-2 text-xs'
+                    disabled={runningKey === selectedTask.task_key}
+                    onClick={() => void handleRunNow(selectedTask.task_key)}
+                  >
+                    <Play className='mr-1 h-3 w-3' />
+                    立即执行
+                  </Button>
+                )}
+              </div>
+              {selectedTask?.description && (
+                <p className='text-muted-foreground text-xs'>{selectedTask.description}</p>
+              )}
+            </CardHeader>
+
+            <CardContent className='min-h-0 flex-1 space-y-3 overflow-y-auto p-3'>
+              {/* 关键指标徽章区 */}
+              {selectedKeyInfo && Object.keys(selectedKeyInfo).length > 0 && (
+                <div className='grid grid-cols-2 gap-1.5 sm:grid-cols-3'>
+                  {Object.entries(selectedKeyInfo).map(([k, v]) => (
+                    <div key={k} className='bg-muted/40 rounded border px-2.5 py-1.5'>
+                      <div className='text-muted-foreground text-[10px]'>
+                        {KEY_INFO_LABELS[k] || k}
+                      </div>
+                      <div className='font-mono text-xs font-semibold'>{String(v)}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {!selectedRun ? (
+                <div className='text-muted-foreground py-12 text-center text-xs'>
+                  请从左侧选择任务或时间线记录查看详细诊断信息
+                </div>
+              ) : (
+                <>
+                  {/* 异常分类标签页 */}
+                  {hasStructuredAnomalies && (
+                    <div className='flex flex-wrap gap-1 border-b pb-2'>
+                      {(
+                        [
+                          ['overview', '全部概览'],
+                          ['mismatch', `模型不一致 (${mismatchList.length})`],
+                          ['web_reverse', `官逆/短输出 (${webReverseList.length})`],
+                          ['errors', `报错峰值 (${errorSpikeList.length})`],
+                        ] as const
+                      ).map(([tabKey, label]) => (
+                        <Button
+                          key={tabKey}
+                          type='button'
+                          size='sm'
+                          variant={detailTab === tabKey ? 'default' : 'outline'}
+                          className='h-7 px-2.5 text-xs'
+                          onClick={() => setDetailTab(tabKey)}
+                        >
+                          {label}
+                        </Button>
                       ))}
                     </div>
                   )}
-                  <div className='text-muted-foreground flex justify-between text-[11px]'>
-                    <span>上次执行: {formatTs(task.last_run_at)}</span>
-                    <span>耗时: {task.last_duration_ms}ms</span>
-                  </div>
-                </CardContent>
-              </Card>
-            )
-          })}
-        </div>
 
-        {/* 按时间每条点击查看执行详情 */}
-        <Card>
-          <CardHeader className='pb-3'>
-            <CardTitle className='flex items-center justify-between text-base'>
-              <span>
-                执行时间线：{selectedTask?.name || selectedKey}（按时间每条点击查看详情）
-              </span>
-              <span className='text-muted-foreground text-xs font-normal'>
-                共 {runs.length} 条记录
-              </span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className='grid gap-4 lg:grid-cols-12'>
-              {/* 左侧按时间列表 */}
-              <div className='max-h-[460px] space-y-1.5 overflow-y-auto pr-1 lg:col-span-5'>
-                {runs.length === 0 ? (
-                  <div className='text-muted-foreground py-8 text-center text-sm'>
-                    暂无执行记录，可点击卡片右上角「立即执行」触发一次。
-                  </div>
-                ) : (
-                  runs.map((run) => {
-                    const active = selectedRun?.id === run.id
-                    return (
-                      <button
-                        key={run.id}
-                        type='button'
-                        onClick={() => setSelectedRunId(run.id)}
-                        className={cn(
-                          'hover:bg-muted/60 w-full rounded-md border p-2.5 text-left transition-colors',
-                          active && 'border-primary bg-primary/5'
-                        )}
-                      >
-                        <div className='flex items-center justify-between gap-2'>
-                          <span className='font-mono text-xs font-semibold'>
-                            {formatTs(run.started_at)}
-                          </span>
-                          <div className='flex items-center gap-1.5'>
-                            <span className='text-muted-foreground text-[11px]'>
-                              {run.duration_ms}ms
-                            </span>
-                            {run.anomaly_count > 0 || run.status === 'warn' ? (
-                              <Badge variant='destructive' className='h-5 text-[10px]'>
-                                异常 {run.anomaly_count}
+                  {/* 模型不一致明细 */}
+                  {(detailTab === 'overview' || detailTab === 'mismatch') &&
+                    mismatchList.length > 0 && (
+                      <div className='space-y-1.5'>
+                        <h4 className='text-xs font-semibold text-orange-600 dark:text-orange-400'>
+                          上游返回模型不一致（已改写正常返回给用户）
+                        </h4>
+                        {mismatchList.map((item, idx) => (
+                          <div
+                            key={`${item.channel_id}-${item.requested_model}-${idx}`}
+                            className='rounded border border-orange-500/30 bg-orange-500/5 p-2 text-xs'
+                          >
+                            <div className='flex items-center justify-between gap-2'>
+                              <span className='truncate font-semibold'>
+                                #{item.channel_id} {item.channel_name}
+                              </span>
+                              <Badge variant='destructive' className='h-5 shrink-0 text-[10px]'>
+                                {item.mismatch_reason} · {item.count} 次
                               </Badge>
-                            ) : (
-                              <Badge className='h-5 bg-emerald-600 text-[10px] text-white'>
-                                正常
-                              </Badge>
+                            </div>
+                            <div className='text-muted-foreground mt-1 text-[11px]'>
+                              请求 <code>{item.requested_model}</code> → 上游返回{' '}
+                              <code className='text-red-600 dark:text-red-400'>
+                                {item.upstream_response_model}
+                              </code>
+                            </div>
+                            {item.sample_request_ids && item.sample_request_ids.length > 0 && (
+                              <div className='mt-1 flex flex-wrap gap-1'>
+                                {item.sample_request_ids.map((rid) => (
+                                  <button
+                                    key={rid}
+                                    type='button'
+                                    onClick={() => void copyText(rid)}
+                                    className='bg-background hover:bg-muted inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px]'
+                                    title='点击复制请求号'
+                                  >
+                                    {rid}
+                                    <Copy className='h-2.5 w-2.5 opacity-60' />
+                                  </button>
+                                ))}
+                              </div>
                             )}
                           </div>
-                        </div>
-                        <div className='text-muted-foreground mt-1 line-clamp-2 text-xs'>
-                          {run.summary}
-                        </div>
-                      </button>
-                    )
-                  })
-                )}
-              </div>
-
-              {/* 右侧单次运行关键信息与异常明细 */}
-              <div className='bg-muted/30 rounded-lg border p-4 lg:col-span-7'>
-                {!selectedRun ? (
-                  <div className='text-muted-foreground py-12 text-center text-sm'>
-                    请从左侧选择一条时间记录查看详细信息
-                  </div>
-                ) : (
-                  <div className='space-y-4'>
-                    <div className='flex flex-wrap items-center justify-between gap-2 border-b pb-2'>
-                      <div>
-                        <div className='font-mono text-sm font-semibold'>
-                          {formatTs(selectedRun.started_at)}
-                        </div>
-                        <div className='text-muted-foreground text-xs'>
-                          耗时 {selectedRun.duration_ms}ms · {selectedRun.summary}
-                        </div>
-                      </div>
-                      {selectedRun.anomaly_count > 0 ? (
-                        <Badge variant='destructive'>异常 {selectedRun.anomaly_count} 项</Badge>
-                      ) : (
-                        <Badge className='bg-emerald-600 text-white'>无异常</Badge>
-                      )}
-                    </div>
-
-                    {parsedDetail?.web_reverse_anomalies &&
-                      parsedDetail.web_reverse_anomalies.length > 0 && (
-                        <div className='space-y-2'>
-                          <h3 className='text-xs font-semibold text-red-600 dark:text-red-400'>
-                            官逆 / 网页版拒答与短输出异常（近 {parsedDetail.window_minutes || 30} 分钟）
-                          </h3>
-                          <div className='space-y-2'>
-                            {parsedDetail.web_reverse_anomalies.map((item, idx) => (
-                              <div
-                                key={`${item.channel_id}-${item.model_name}-${idx}`}
-                                className='bg-background rounded border border-red-500/30 p-2.5 text-xs'
-                              >
-                                <div className='flex flex-wrap items-center justify-between gap-2'>
-                                  <span className='font-semibold'>
-                                    #{item.channel_id} {item.channel_name}
-                                  </span>
-                                  <Badge variant='destructive' className='text-[11px]'>
-                                    短拒答 {item.short_count}/{item.total_count}（
-                                    {item.short_rate_pct.toFixed(1)}%）
-                                  </Badge>
-                                </div>
-                                <div className='text-muted-foreground mt-1'>
-                                  模型: <code>{item.model_name}</code> → 映射:{' '}
-                                  <code>{item.mapped_model}</code> · 平均输出:{' '}
-                                  {item.avg_out_tokens} tokens
-                                </div>
-                                {item.sample_request_ids && item.sample_request_ids.length > 0 && (
-                                  <div className='mt-1.5 flex flex-wrap gap-1'>
-                                    <span className='text-muted-foreground'>示例请求号:</span>
-                                    {item.sample_request_ids.map((rid) => (
-                                      <code
-                                        key={rid}
-                                        className='bg-muted rounded px-1 py-0.5 text-[10px]'
-                                      >
-                                        {rid}
-                                      </code>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                    {parsedDetail?.model_mismatch_anomalies &&
-                      parsedDetail.model_mismatch_anomalies.length > 0 && (
-                        <div className='space-y-2'>
-                          <h3 className='text-xs font-semibold text-orange-600 dark:text-orange-400'>
-                            上游返回模型不一致检测（已自动改写正常模型名返回用户）
-                          </h3>
-                          <div className='space-y-2'>
-                            {parsedDetail.model_mismatch_anomalies.map((item, idx) => (
-                              <div
-                                key={`${item.channel_id}-${item.requested_model}-${idx}`}
-                                className='bg-background rounded border border-orange-500/30 p-2.5 text-xs'
-                              >
-                                <div className='flex flex-wrap items-center justify-between gap-2'>
-                                  <span className='font-semibold'>
-                                    #{item.channel_id} {item.channel_name}
-                                  </span>
-                                  <Badge variant='destructive' className='text-[11px]'>
-                                    {item.mismatch_reason} · {item.count} 次
-                                  </Badge>
-                                </div>
-                                <div className='text-muted-foreground mt-1'>
-                                  用户请求: <code>{item.requested_model}</code> → 上游实际返回:{' '}
-                                  <code className='text-red-600 dark:text-red-400'>
-                                    {item.upstream_response_model}
-                                  </code>
-                                </div>
-                                {item.sample_request_ids && item.sample_request_ids.length > 0 && (
-                                  <div className='mt-1.5 flex flex-wrap gap-1'>
-                                    <span className='text-muted-foreground'>示例请求号:</span>
-                                    {item.sample_request_ids.map((rid) => (
-                                      <code
-                                        key={rid}
-                                        className='bg-muted rounded px-1 py-0.5 text-[10px]'
-                                      >
-                                        {rid}
-                                      </code>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                    {parsedDetail?.error_spikes && parsedDetail.error_spikes.length > 0 && (
-                      <div className='space-y-2'>
-                        <h3 className='text-xs font-semibold text-amber-600 dark:text-amber-400'>
-                          高频报错通道/模型（&gt;= 10 次）
-                        </h3>
-                        <div className='space-y-1.5'>
-                          {parsedDetail.error_spikes.map((sp, idx) => (
-                            <div
-                              key={`${sp.channel_id}-${sp.model_name}-${idx}`}
-                              className='bg-background rounded border p-2 text-xs'
-                            >
-                              <div className='flex items-center justify-between'>
-                                <span className='font-semibold'>
-                                  #{sp.channel_id} · {sp.model_name}
-                                </span>
-                                <span className='font-mono text-red-600'>
-                                  {sp.count} 次（均耗 {sp.avg_sec}s）
-                                </span>
-                              </div>
-                              <div className='text-muted-foreground mt-0.5 break-all'>
-                                {sp.error_text}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
+                        ))}
                       </div>
                     )}
 
-                    <div>
-                      <div className='text-muted-foreground mb-1 text-xs font-medium'>
-                        原始关键数据 (JSON)
+                  {/* 官逆 / 短输出明细 */}
+                  {(detailTab === 'overview' || detailTab === 'web_reverse') &&
+                    webReverseList.length > 0 && (
+                      <div className='space-y-1.5'>
+                        <h4 className='text-xs font-semibold text-red-600 dark:text-red-400'>
+                          官逆 / 短输出异常（prompt&gt;=500 且 out&lt;60）
+                        </h4>
+                        {webReverseList.map((item, idx) => (
+                          <div
+                            key={`${item.channel_id}-${item.model_name}-${idx}`}
+                            className='rounded border border-red-500/30 bg-red-500/5 p-2 text-xs'
+                          >
+                            <div className='flex items-center justify-between gap-2'>
+                              <span className='truncate font-semibold'>
+                                #{item.channel_id} {item.channel_name}
+                              </span>
+                              <Badge variant='destructive' className='h-5 shrink-0 text-[10px]'>
+                                {item.short_count}/{item.total_count}（
+                                {item.short_rate_pct.toFixed(1)}%）
+                              </Badge>
+                            </div>
+                            <div className='text-muted-foreground mt-1 text-[11px]'>
+                              <code>{item.model_name}</code> → <code>{item.mapped_model}</code> · 均出{' '}
+                              {item.avg_out_tokens} tok
+                            </div>
+                            {item.sample_request_ids && item.sample_request_ids.length > 0 && (
+                              <div className='mt-1 flex flex-wrap gap-1'>
+                                {item.sample_request_ids.map((rid) => (
+                                  <button
+                                    key={rid}
+                                    type='button'
+                                    onClick={() => void copyText(rid)}
+                                    className='bg-background hover:bg-muted inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px]'
+                                    title='点击复制请求号'
+                                  >
+                                    {rid}
+                                    <Copy className='h-2.5 w-2.5 opacity-60' />
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
                       </div>
-                      <pre className='bg-background max-h-48 overflow-auto rounded border p-2.5 font-mono text-[11px]'>
+                    )}
+
+                  {/* 高频报错峰值 */}
+                  {(detailTab === 'overview' || detailTab === 'errors') &&
+                    errorSpikeList.length > 0 && (
+                      <div className='space-y-1.5'>
+                        <h4 className='text-xs font-semibold text-amber-600 dark:text-amber-400'>
+                          高频报错通道/模型（&gt;= 10 次）
+                        </h4>
+                        {errorSpikeList.map((sp, idx) => (
+                          <div
+                            key={`${sp.channel_id}-${sp.model_name}-${idx}`}
+                            className='bg-muted/30 rounded border p-2 text-xs'
+                          >
+                            <div className='flex items-center justify-between gap-2'>
+                              <span className='font-semibold'>
+                                #{sp.channel_id} · {sp.model_name}
+                              </span>
+                              <span className='font-mono text-[11px] text-red-600'>
+                                {sp.count} 次 · 均 {sp.avg_sec}s
+                              </span>
+                            </div>
+                            <div className='text-muted-foreground mt-0.5 break-all text-[11px]'>
+                              {sp.error_text}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                  {/* 折叠原始 JSON，避免刷屏 */}
+                  <div className='border-t pt-2'>
+                    <button
+                      type='button'
+                      className='text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs'
+                      onClick={() => setShowRawJson((v) => !v)}
+                    >
+                      {showRawJson ? (
+                        <ChevronDown className='h-3.5 w-3.5' />
+                      ) : (
+                        <ChevronRight className='h-3.5 w-3.5' />
+                      )}
+                      <span>查看本次执行原始 JSON 数据</span>
+                    </button>
+                    {showRawJson && (
+                      <pre className='bg-muted/40 mt-2 max-h-56 overflow-auto rounded border p-2.5 font-mono text-[11px]'>
                         {JSON.stringify(
                           parseJSONSafe(selectedRun.detail) || selectedRun.detail || {},
                           null,
                           2
                         )}
                       </pre>
-                    </div>
+                    )}
                   </div>
-                )}
-              </div>
-            </div>
-          </CardContent>
-        </Card>
+                </>
+              )}
+            </CardContent>
+          </Card>
+        </div>
       </SectionPageLayout.Content>
     </SectionPageLayout>
   )

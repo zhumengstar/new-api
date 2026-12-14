@@ -750,7 +750,7 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 								allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
 								continue
 							}
-							if !isUserPerCall && rule.Price > 0 && estUserRev >= rule.Price*1.15 && (rule.MinInputTokens <= 0 || effectiveInputForRouting >= rule.MinInputTokens/2) {
+							if !isUserPerCall && rule.Price > 0 && estUserRev >= rule.Price*1.02 {
 								breakEvenPerCallFallback = append(breakEvenPerCallFallback, costCandidate{chId: chId, cost: rule.Price})
 							}
 							continue
