@@ -945,26 +945,12 @@ func GetRandomSatisfiedChannelForUserExcluding(
 			return nil, nil
 		}
 	} else {
-		if IsGeminiPooledGroup(group) {
-			routingGroup = "Gemini组"
-		}
 		if group2model2channels != nil && group2model2channels[routingGroup] != nil {
 			candidatePool = group2model2channels[routingGroup][model]
 			if len(candidatePool) == 0 {
 				normalizedModel := ratio_setting.RoutingMatchModelName(model)
 				if normalizedModel != "" && normalizedModel != model {
 					candidatePool = group2model2channels[routingGroup][normalizedModel]
-				}
-			}
-		}
-		if len(candidatePool) == 0 && routingGroup != group && group2model2channels != nil && group2model2channels[group] != nil {
-			// 若 Gemini组 暂无该模型，平滑回退到原分组自身的渠道池
-			routingGroup = group
-			candidatePool = group2model2channels[group][model]
-			if len(candidatePool) == 0 {
-				normalizedModel := ratio_setting.RoutingMatchModelName(model)
-				if normalizedModel != "" && normalizedModel != model {
-					candidatePool = group2model2channels[group][normalizedModel]
 				}
 			}
 		}
