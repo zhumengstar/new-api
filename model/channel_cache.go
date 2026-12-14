@@ -379,6 +379,36 @@ func estimateModelRatioCostUSD(modelName string, estIn int, avgOut int, costRati
 	return ((float64(estIn)*inPricePer1M + float64(avgOut)*outPricePer1M) / 1_000_000.0) * costRatio
 }
 
+// EstimateChannelRequestCostUSD 通用估算指定渠道承接单次请求的成本（USD）。
+// 统一覆盖 per_call / per_token / ratio 与默认倍率渠道，供路由器与通用防亏本护栏共享。
+func EstimateChannelRequestCostUSD(ch *Channel, group string, modelName string, estIn int, estOut int) float64 {
+	if ch == nil {
+		return 0
+	}
+	rule := ResolveChannelModelCostRule(ch, group, modelName)
+	if rule != nil {
+		switch rule.Mode {
+		case "per_call":
+			return rule.Price
+		case "per_token":
+			return (float64(estIn)*rule.InputPrice + float64(estOut)*rule.OutputPrice) / 1_000_000.0
+		case "ratio":
+			return estimateModelRatioCostUSD(modelName, estIn, estOut, rule.CostRatio)
+		}
+	}
+	return estimateModelRatioCostUSD(modelName, estIn, estOut, resolveChannelEffectiveCostRatio(ch, group))
+}
+
+func conservativeOutputFloorForRouting(modelName string, avgOut int) int {
+	m := strings.ToLower(strings.TrimSpace(modelName))
+	if strings.Contains(m, "gemini-4-") || strings.Contains(m, "pro") || strings.Contains(m, "claude") {
+		if avgOut < 2000 {
+			return 2000
+		}
+	}
+	return avgOut
+}
+
 func resolveChannelEffectiveCostRatio(ch *Channel, group string) float64 {
 	if ch == nil {
 		return 1.0
@@ -669,7 +699,7 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 
 	// Gemini组 及所有其他 Gemini 分组统一启用实时最低美元成本路由器：把按次、按量与按倍率渠道统一折算为单笔预估成本，选成本最低者（失败重试时自动顺延次低成本）
 	if IsGeminiPooledGroup(group) {
-		avgOut := GetUserOrModelAvgOutputTokens(userId, modelName)
+		avgOut := conservativeOutputFloorForRouting(modelName, GetUserOrModelAvgOutputTokens(userId, modelName))
 		type costCandidate struct {
 			chId int
 			cost float64
@@ -740,9 +770,9 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			} else {
 				estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, resolveChannelEffectiveCostRatio(ch, group))
 			}
-			// 按次付费用户硬性防亏损护栏：任意渠道预估成本 >= 用户按次售价时直接排除
+			// 按次付费用户硬性防亏损护栏（含 5% 安全垫）：任意渠道预估成本 >= 用户按次售价 * 0.95 时直接排除
 			// 效果：小请求自动走更便宜的按量渠道（利润最大化），大请求自动走更便宜的按次渠道（封顶防亏损）
-			if isUserPerCall && estCost >= userPerCallPrice {
+			if isUserPerCall && estCost >= userPerCallPrice*0.95 {
 				continue
 			}
 			allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
