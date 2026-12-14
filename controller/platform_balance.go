@@ -539,7 +539,6 @@ func updatePlatformChannelBalance(channel *model.Channel) (float64, error) {
 		}
 	}
 	if err == nil {
-		channel.UpdateBalance(balance)
 		nowTs := common.GetTimestamp()
 		if cleanKey != "" {
 			updateUpstreamSourceCostProfilesAtomic(func(fresh map[string]SourceCostProfile) []string {

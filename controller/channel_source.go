@@ -1380,29 +1380,8 @@ func UpdateChannelSource(c *gin.Context) {
 			}
 		}
 
-		// 同步上游真实美元余额、平台类型与加密登录凭据到 channels 表（打通渠道管理列表与定时余额刷新任务）
-		if realBalance != nil {
-			chUpdates["balance"] = *realBalance
-			if profile.UpstreamUpdatedAt > 0 {
-				chUpdates["balance_updated_time"] = profile.UpstreamUpdatedAt
-			} else {
-				chUpdates["balance_updated_time"] = common.GetTimestamp()
-			}
-		}
 		if profile.UpstreamPlatform == "newapi" || profile.UpstreamPlatform == "sub2api" {
 			chUpdates["site_type"] = profile.UpstreamPlatform
-		}
-		if profile.UpstreamUsername != "" && profile.UpstreamPassword != "" || profile.UpstreamAccessToken != "" {
-			tokForCh := strings.TrimSpace(profile.UpstreamAccessToken)
-			if tokForCh != "" && profile.UpstreamUserID != "" {
-				tokForCh = strings.TrimSpace(profile.UpstreamUserID) + ":" + tokForCh
-			}
-			if err := ch.SetBalanceCredentials(tokForCh, profile.UpstreamUsername, profile.UpstreamPassword); err == nil {
-				chUpdates["balance_access_token"] = ch.BalanceAccessToken
-				chUpdates["balance_username"] = ch.BalanceUsername
-				chUpdates["balance_password"] = ch.BalancePassword
-				chUpdates["balance_mode"] = "auto"
-			}
 		}
 
 		// 清理历史冗余在 channel.settings 中的 source_cost / model_prices
@@ -2849,18 +2828,8 @@ func ProbeUpstreamSource(c *gin.Context) {
 
 	realBalance := model.ComputeRealUpstreamBalance(profile.UpstreamBalance, effectiveScale)
 
-	// 同步探测到的真实美元余额与凭据至同站点关联 channels 表，确保渠道管理列表同步更新
 	if len(allChs) > 0 {
 		var matchedIds []int
-		var sampleCh model.Channel
-		hasCreds := profile.UpstreamUsername != "" && profile.UpstreamPassword != "" || profile.UpstreamAccessToken != ""
-		if hasCreds {
-			tokForCh := strings.TrimSpace(profile.UpstreamAccessToken)
-			if tokForCh != "" && profile.UpstreamUserID != "" {
-				tokForCh = strings.TrimSpace(profile.UpstreamUserID) + ":" + tokForCh
-			}
-			_ = sampleCh.SetBalanceCredentials(tokForCh, profile.UpstreamUsername, profile.UpstreamPassword)
-		}
 		for _, ch := range allChs {
 			if ch == nil {
 				continue
@@ -2881,18 +2850,8 @@ func ProbeUpstreamSource(c *gin.Context) {
 		}
 		if len(matchedIds) > 0 {
 			chSync := make(map[string]any)
-			if realBalance != nil {
-				chSync["balance"] = *realBalance
-				chSync["balance_updated_time"] = profile.UpstreamUpdatedAt
-			}
 			if outcome.DetectedPlatform == "newapi" || outcome.DetectedPlatform == "sub2api" {
 				chSync["site_type"] = outcome.DetectedPlatform
-			}
-			if hasCreds && (sampleCh.BalancePassword != "" || sampleCh.BalanceAccessToken != "") {
-				chSync["balance_access_token"] = sampleCh.BalanceAccessToken
-				chSync["balance_username"] = sampleCh.BalanceUsername
-				chSync["balance_password"] = sampleCh.BalancePassword
-				chSync["balance_mode"] = "auto"
 			}
 			if len(chSync) > 0 {
 				_ = model.DB.Model(&model.Channel{}).Where("id IN ?", matchedIds).Updates(chSync).Error
@@ -3127,16 +3086,14 @@ func RefreshAllUpstreamSourceBalances(onlyEnabled bool) (total int, updated int,
 				resMu.Lock()
 				updated++
 				resMu.Unlock()
-				realBal := model.ComputeRealUpstreamBalance(outcome.DetectedBalance, effScale)
-				if len(t.channelIds) > 0 && realBal != nil {
-					chSync := map[string]any{
-						"balance":              *realBal,
-						"balance_updated_time": outcome.UpdatedProfile.UpstreamUpdatedAt,
-					}
+				if len(t.channelIds) > 0 {
+					chSync := map[string]any{}
 					if outcome.DetectedPlatform == "newapi" || outcome.DetectedPlatform == "sub2api" {
 						chSync["site_type"] = outcome.DetectedPlatform
 					}
-					_ = model.DB.Model(&model.Channel{}).Where("id IN ?", t.channelIds).Updates(chSync).Error
+					if len(chSync) > 0 {
+						_ = model.DB.Model(&model.Channel{}).Where("id IN ?", t.channelIds).Updates(chSync).Error
+					}
 				}
 			} else {
 				resMu.Lock()

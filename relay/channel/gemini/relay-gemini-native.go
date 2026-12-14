@@ -17,7 +17,36 @@ import (
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
+
+func rewriteGeminiResponseModelBytes(body []byte, originModel string) []byte {
+	if originModel == "" || len(body) == 0 {
+		return body
+	}
+	if gjson.GetBytes(body, "modelVersion").Exists() {
+		if updated, err := sjson.SetBytes(body, "modelVersion", originModel); err == nil {
+			body = updated
+		}
+	}
+	if gjson.GetBytes(body, "model").Exists() {
+		if updated, err := sjson.SetBytes(body, "model", originModel); err == nil {
+			body = updated
+		}
+	}
+	return body
+}
+
+func rewriteGeminiResponseModelString(data string, originModel string) string {
+	if originModel == "" || data == "" {
+		return data
+	}
+	if !strings.Contains(data, "modelVersion") && !strings.Contains(data, `"model"`) {
+		return data
+	}
+	return string(rewriteGeminiResponseModelBytes([]byte(data), originModel))
+}
 
 func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
@@ -80,7 +109,8 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 			}
 			usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
 			zeroBillingUsageCompletion(&usage)
-			service.IOCopyBytesGracefully(c, resp, responseBody)
+			responseBody = rewriteGeminiResponseModelBytes(responseBody, info.GetOriginModelName())
+	service.IOCopyBytesGracefully(c, resp, responseBody)
 			return &usage, nil
 		}
 		isClientTimeout := service.IsClientCanceled(c, nil) ||
@@ -91,7 +121,8 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 		} else {
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
 		}
-		service.IOCopyBytesGracefully(c, resp, responseBody)
+		responseBody = rewriteGeminiResponseModelBytes(responseBody, info.GetOriginModelName())
+	service.IOCopyBytesGracefully(c, resp, responseBody)
 		return nil, nil
 	}
 
@@ -136,6 +167,7 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 			string(responseBody)))
 	}
 
+	responseBody = rewriteGeminiResponseModelBytes(responseBody, info.GetOriginModelName())
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return &usage, nil
@@ -167,6 +199,7 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 		}
 	}
 
+	responseBody = rewriteGeminiResponseModelBytes(responseBody, info.GetOriginModelName())
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
 	return usage, nil
@@ -176,6 +209,7 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 	helper.SetEventStreamHeaders(c)
 
 	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+		data = rewriteGeminiResponseModelString(data, info.GetOriginModelName())
 		err := helper.StringData(c, data)
 		if err != nil {
 			logger.LogError(c, "failed to write stream data: "+err.Error())
