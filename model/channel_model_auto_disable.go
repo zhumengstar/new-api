@@ -52,29 +52,13 @@ func isPermanentModelMissingReason(reason string) bool {
 }
 
 // NextProbeCooldown 根据连续失败次数、是否按次计费以及错误原因计算下一次测活退避时间。
-// 按次计费模型每次测活都产生真实成本，因此使用更长的退避间隔，避免浪费资金。
+// 当前采用 0 额外费用的真实用户请求金丝雀测活，仅对 404/不支持 等永久错误长冷却，临时爆红（429/503/502等）一律 1 分钟后金丝雀测活。
 func NextProbeCooldown(strike int, isPerCall bool, reason string) time.Duration {
-	lower := strings.ToLower(reason)
-	if strings.Contains(lower, "404") ||
-		strings.Contains(lower, "model_not_found") ||
-		strings.Contains(lower, "is not supported") ||
-		strings.Contains(lower, "is not available") {
+	if isPermanentModelMissingReason(reason) {
 		if isPerCall {
 			return 12 * time.Hour
 		}
 		return 6 * time.Hour
-	}
-	if isPerCall {
-		switch {
-		case strike <= 1:
-			return 30 * time.Minute
-		case strike == 2:
-			return 2 * time.Hour
-		case strike == 3:
-			return 6 * time.Hour
-		default:
-			return 12 * time.Hour
-		}
 	}
 	return cooldownForModelStrike(strike)
 }

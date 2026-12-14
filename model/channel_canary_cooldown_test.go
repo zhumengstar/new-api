@@ -1,0 +1,62 @@
+package model
+
+import (
+	"testing"
+	"time"
+)
+
+func TestNextProbeCooldownCanaryOneMinute(t *testing.T) {
+	if got := NextProbeCooldown(1, true, "status_code=429, request failed"); got != 1*time.Minute {
+		t.Fatalf("per-call 429 cooldown = %v, want 1m", got)
+	}
+	if got := NextProbeCooldown(3, true, "status_code=503, no available Gemini account"); got != 1*time.Minute {
+		t.Fatalf("per-call 503 cooldown = %v, want 1m", got)
+	}
+	if got := NextProbeCooldown(1, true, "status_code=404, model_not_found"); got != 12*time.Hour {
+		t.Fatalf("per-call 404 cooldown = %v, want 12h", got)
+	}
+	if got := NextProbeCooldown(1, false, "status_code=404, model_not_found"); got != 6*time.Hour {
+		t.Fatalf("normal 404 cooldown = %v, want 6h", got)
+	}
+}
+
+func TestChannelRelayCanaryHalfOpenOneMinute(t *testing.T) {
+	const testChannelId = 999988
+	channelRelayHealthMu.Lock()
+	delete(channelRelayHealthMap, testChannelId)
+	channelRelayHealthMu.Unlock()
+	defer func() {
+		channelRelayHealthMu.Lock()
+		delete(channelRelayHealthMap, testChannelId)
+		channelRelayHealthMu.Unlock()
+	}()
+
+	for i := 0; i < 4; i++ {
+		RecordChannelRelayOutcome(testChannelId, false)
+		if IsChannelTemporarilyDemoted(testChannelId) {
+			t.Fatalf("should not be demoted after %d failures", i+1)
+		}
+	}
+	RecordChannelRelayOutcome(testChannelId, false)
+	if !IsChannelTemporarilyDemoted(testChannelId) {
+		t.Fatalf("should be demoted after 5 consecutive failures")
+	}
+
+	// 模拟 60 秒冷却到期：半开态仅放行 1 笔金丝雀请求
+	channelRelayHealthMu.Lock()
+	channelRelayHealthMap[testChannelId].demotedUntil = time.Now().Unix() - 1
+	channelRelayHealthMu.Unlock()
+
+	if IsChannelTemporarilyDemoted(testChannelId) {
+		t.Fatalf("first call after 60s cooldown should be released as canary")
+	}
+	if !IsChannelTemporarilyDemoted(testChannelId) {
+		t.Fatalf("concurrent second call should stay demoted while canary is in flight")
+	}
+
+	// 金丝雀请求成功后立即全量恢复
+	RecordChannelRelayOutcome(testChannelId, true)
+	if IsChannelTemporarilyDemoted(testChannelId) {
+		t.Fatalf("should recover immediately after canary success")
+	}
+}

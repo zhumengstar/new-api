@@ -495,7 +495,7 @@ var (
 	channelRelayHealthMap = make(map[int]*channelRelayHealth)
 )
 
-// RecordChannelRelayOutcome 记录渠道在内存中继成功/失败结果，连续失败5次后临时后置90秒，成功1次立即恢复
+// RecordChannelRelayOutcome 记录渠道在内存中继成功/失败结果，连续失败5次后临时爆红后置60秒（每1分钟放行1次金丝雀测活），成功1次立即恢复
 func RecordChannelRelayOutcome(channelId int, success bool) {
 	if channelId <= 0 {
 		return
@@ -519,12 +519,12 @@ func RecordChannelRelayOutcome(channelId int, success bool) {
 	}
 	st.consecutiveFails++
 	if st.consecutiveFails >= 5 {
-		st.demotedUntil = now + 90
+		st.demotedUntil = now + 60
 	}
 }
 
 // RecordChannelRelayLatency 记录渠道实际响应耗时（EMA）与慢超时（>=60s无首字）次数；
-// 连续3次慢超时触发90秒临时降权，正常快速响应立即恢复。
+// 连续3次慢超时触发60秒临时降权，正常快速响应立即恢复。
 func RecordChannelRelayLatency(channelId int, latencyMs int64, isSlowTimeout bool) {
 	if channelId <= 0 || latencyMs <= 0 {
 		return
@@ -545,7 +545,7 @@ func RecordChannelRelayLatency(channelId int, latencyMs int64, isSlowTimeout boo
 	if isSlowTimeout {
 		st.slowTimeouts++
 		if st.slowTimeouts >= 3 {
-			st.demotedUntil = now + 90
+			st.demotedUntil = now + 60
 		}
 	} else if latencyMs < 60000 {
 		st.slowTimeouts = 0
@@ -599,7 +599,8 @@ func GetChannelLatencyPenaltyUSD(channelId int) float64 {
 	return penalty
 }
 
-// IsChannelTemporarilyDemoted 判断渠道是否处于短期故障后置期（每30秒放行1次探活以支持自动恢复）
+// IsChannelTemporarilyDemoted 判断渠道是否处于短期故障后置期：
+// 爆红后隔离 60 秒，满 60 秒后仅放行 1 笔真实请求做金丝雀测活（并发安全半开态），成功立即全量恢复，失败则自动顺延 60 秒。
 func IsChannelTemporarilyDemoted(channelId int) bool {
 	if channelId <= 0 {
 		return false
@@ -607,16 +608,19 @@ func IsChannelTemporarilyDemoted(channelId int) bool {
 	now := time.Now().Unix()
 	channelRelayHealthMu.RLock()
 	st, ok := channelRelayHealthMap[channelId]
-	if !ok || st.demotedUntil <= now {
+	if !ok || st.demotedUntil <= 0 {
 		channelRelayHealthMu.RUnlock()
 		return false
 	}
-	needProbe := now-st.lastProbeAt >= 30
+	demotedUntil := st.demotedUntil
 	channelRelayHealthMu.RUnlock()
-	if needProbe {
+
+	if demotedUntil <= now {
 		channelRelayHealthMu.Lock()
 		st, ok = channelRelayHealthMap[channelId]
-		if ok && st.demotedUntil > now && now-st.lastProbeAt >= 30 {
+		if ok && st.demotedUntil > 0 && st.demotedUntil <= now {
+			// 半开金丝雀态：预占下一个 60 秒窗口，确保同一时刻只放行 1 笔真实请求测活
+			st.demotedUntil = now + 60
 			st.lastProbeAt = now
 			channelRelayHealthMu.Unlock()
 			return false
