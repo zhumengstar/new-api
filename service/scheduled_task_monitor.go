@@ -149,9 +149,12 @@ func RunAnomalyAndWebReverseMonitorOnce() (AnomalyMonitorDetail, error) {
 		mappedModel := r.ModelName
 		if ch, chErr := model.CacheGetChannel(r.ChannelId); chErr == nil && ch != nil {
 			chName = ch.Name
-			if m := ch.GetModelMapping(); len(m) > 0 {
-				if mapped, ok := m[r.ModelName]; ok && mapped != "" {
-					mappedModel = mapped
+			if rawMap := ch.GetModelMapping(); rawMap != "" {
+				var m map[string]string
+				if json.Unmarshal([]byte(rawMap), &m) == nil {
+					if mapped, ok := m[r.ModelName]; ok && mapped != "" {
+						mappedModel = mapped
+					}
 				}
 			}
 		}
