@@ -71,8 +71,14 @@ func TestFetchAndHostUpstreamImage(t *testing.T) {
 
 func TestEstimateImageOutputTokens(t *testing.T) {
 	require.Equal(t, 0, EstimateImageOutputTokens(0))
-	require.Equal(t, 256, EstimateImageOutputTokens(1024))
-	require.Equal(t, 1028, EstimateImageOutputTokens(375299))
-	require.Equal(t, 1681, EstimateImageOutputTokens(613683))
-	require.Equal(t, 2873, EstimateImageOutputTokens(1024*1024))
+	require.Equal(t, 500, EstimateImageOutputTokens(1024))
+	t176k := EstimateImageOutputTokens(176478)
+	t613k := EstimateImageOutputTokens(613683)
+	t4m := EstimateImageOutputTokens(3929022)
+	require.Greater(t, t176k, 800)
+	require.Less(t, t176k, 1200)
+	require.Greater(t, t613k, 1400)
+	require.Less(t, t613k, 1800)
+	require.Greater(t, t4m, 2500)
+	require.Less(t, t4m, 3200)
 }

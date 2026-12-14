@@ -287,16 +287,16 @@ func FetchAndHostUpstreamImage(c *gin.Context, info *relaycommon.RelayInfo, rawU
 	return hostedURL, imgBytes, mimeType, width, height, nil
 }
 
-// EstimateImageOutputTokens calculates output tokens continuously from the
-// actual image byte size (~1 token per 365 bytes, calibrated so ~600KB ≈ 1680 tokens,
-// matching native Gemini image channels without fixed buckets).
+// EstimateImageOutputTokens calculates output tokens smoothly from the actual
+// image byte size using a logarithmic curve calibrated to native Gemini image
+// channels (#444): ~950 tokens at 170KB, ~1560 at 600KB (2K), ~2780 at 4MB (4K).
 func EstimateImageOutputTokens(byteLen int) int {
 	if byteLen <= 0 {
 		return 0
 	}
-	tokens := int(math.Round(float64(byteLen) / 365.0))
-	if tokens < 256 {
-		return 256
+	tokens := int(math.Round(450.0 + 520.0*math.Log2(1.0+float64(byteLen)/(180.0*1024.0))))
+	if tokens < 500 {
+		return 500
 	}
 	return tokens
 }

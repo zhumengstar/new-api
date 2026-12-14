@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func buildUsageFromGeminiMetadata(metadata *dto.GeminiUsageMetadata, fallbackPromptTokens int) dto.Usage {
@@ -357,10 +358,56 @@ func ensureGeminiInlineImageUsageMetadata(response *dto.GeminiChatResponse) bool
 	return true
 }
 
+func estimateGeminiRequestPromptTokensFallback(c *gin.Context, info *relaycommon.RelayInfo) int {
+	if info != nil && info.GetEstimatePromptTokens() > 0 {
+		return info.GetEstimatePromptTokens()
+	}
+	if c == nil {
+		return 0
+	}
+	rawBody, err := common.GetRequestBody(c)
+	if err != nil || len(rawBody) == 0 {
+		return 0
+	}
+	var textBuf strings.Builder
+	imgCount := 0
+	for _, content := range gjson.GetBytes(rawBody, "contents").Array() {
+		for _, part := range content.Get("parts").Array() {
+			if txt := part.Get("text").String(); txt != "" {
+				if textBuf.Len() > 0 {
+					textBuf.WriteByte('\n')
+				}
+				textBuf.WriteString(txt)
+			}
+			if part.Get("inlineData").Exists() || part.Get("inline_data").Exists() || part.Get("fileData").Exists() {
+				imgCount++
+			}
+		}
+	}
+	if sysTxt := gjson.GetBytes(rawBody, "systemInstruction.parts.0.text").String(); sysTxt != "" {
+		textBuf.WriteByte('\n')
+		textBuf.WriteString(sysTxt)
+	}
+	tokens := 0
+	if textBuf.Len() > 0 {
+		modelName := ""
+		if info != nil {
+			modelName = info.UpstreamModelName
+		}
+		if t, tErr := service.CountTokenInput(textBuf.String(), modelName); tErr == nil && t > 0 {
+			tokens += t
+		} else {
+			tokens += len([]rune(textBuf.String()))/3 + 4
+		}
+	}
+	tokens += imgCount * 258
+	return tokens
+}
+
 // rewriteGeminiHostedImagesAndEstimateTokens normalizes generated images to either
 // Base64 inlineData (default) or our system's external URL (when requested via
-// response_format=url / image_format=url / return_url=true), and estimates image
-// output tokens from actual byte size when upstream omits them.
+// response_format=url / image_format=url / return_url=true), and fills missing
+// prompt/image output tokens when upstream omits UsageMetadata.
 func rewriteGeminiHostedImagesAndEstimateTokens(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) (bool, int) {
 	if response == nil {
 		return false, 0
@@ -429,8 +476,24 @@ func rewriteGeminiHostedImagesAndEstimateTokens(c *gin.Context, info *relaycommo
 			}
 		}
 	}
-	if extraImageTokens > 0 && response.UsageMetadata.CandidatesTokenCount < extraImageTokens {
-		response.UsageMetadata.CandidatesTokenCount += extraImageTokens
+	// 仅在自身完全未返回输出 Token（CandidatesTokenCount == 0，例如 #592）时估算补齐；
+	// 若上游（如 #444）已返回原生 CandidatesTokenCount，则绝不重复叠加。
+	if extraImageTokens > 0 && response.UsageMetadata.CandidatesTokenCount == 0 {
+		response.UsageMetadata.CandidatesTokenCount = extraImageTokens
+		response.HasUsageMetadata = true
+		changed = true
+	}
+	if response.UsageMetadata.PromptTokenCount <= 0 {
+		if estPrompt := estimateGeminiRequestPromptTokensFallback(c, info); estPrompt > 0 {
+			response.UsageMetadata.PromptTokenCount = estPrompt
+			if info != nil && info.GetEstimatePromptTokens() <= 0 {
+				info.SetEstimatePromptTokens(estPrompt)
+			}
+			response.HasUsageMetadata = true
+			changed = true
+		}
+	}
+	if changed {
 		total := response.UsageMetadata.PromptTokenCount +
 			response.UsageMetadata.ToolUsePromptTokenCount +
 			response.UsageMetadata.CandidatesTokenCount +
@@ -438,8 +501,6 @@ func rewriteGeminiHostedImagesAndEstimateTokens(c *gin.Context, info *relaycommo
 		if total > response.UsageMetadata.TotalTokenCount {
 			response.UsageMetadata.TotalTokenCount = total
 		}
-		response.HasUsageMetadata = true
-		changed = true
 	}
 	return changed, extraImageTokens
 }
