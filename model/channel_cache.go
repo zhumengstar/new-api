@@ -808,12 +808,22 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		return out
 	}
 
-	// 动态缓存感知：对未关闭缓存的模型，按用户近 5 分钟缓存命中率折算有效输入 token，防止高缓存请求走按次倒挂
-	effectiveInputForRouting := EffectiveInputTokensForCacheAwareRouting(userId, modelName, estimatedInputTokens)
+	// 第 1 层：一维卡尔曼滤波校准本地分词器与上游真实 Token 偏差
+	calibratedInputTokens := CalibrateEstimatedInputTokens(modelName, estimatedInputTokens)
+	// 第 2 层：EWMA 均值 + 波动率上界缓存折算
+	effectiveInputForRouting := EffectiveInputTokensForConservativeCacheRouting(userId, modelName, calibratedInputTokens)
 
-	// Gemini组 及所有其他 Gemini 分组统一启用实时最低美元成本路由器：把按次、按量与按倍率渠道统一折算为单笔预估成本，选成本最低者（失败重试时自动顺延次低成本）
+	// Gemini组 及所有其他 Gemini 分组统一启用实时风险调整期望利润路由器：
+	// 结合第 3 层（LogNormal 经验贝叶斯收缩 + Pinball 条件分位数）与第 4 层（Beta-Thompson 成功率 + CVaR 风险惩罚）
 	if IsGeminiPooledGroup(group) {
-		avgOut := conservativeOutputFloorForRouting(modelName, GetUserOrModelAvgOutputTokens(userId, modelName))
+		feat := RequestOutputFeatures{
+			HasTools:       true,
+			HasThinking:    strings.Contains(strings.ToLower(modelName), "thinking") || strings.Contains(strings.ToLower(modelName), "-high"),
+			IsStream:       true,
+			EstimatedInput: calibratedInputTokens,
+		}
+		conservativeFallbackOut := PredictConservativeOutputTokens(userId, modelName, feat)
+		meanOut := GetUserOrModelAvgOutputTokens(userId, modelName)
 		type costCandidate struct {
 			chId int
 			cost float64
@@ -826,8 +836,8 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			userPriceGroup = group
 		}
 		actualUserRatio := resolveActualUserGroupRatioForRouting(userId, userPriceGroup)
-		conservativeFallbackOut := ConservativeUserAvgOutForRevenue(avgOut)
 		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, actualUserRatio)
+		estMeanRev := estimateModelRatioCostUSD(modelName, EffectiveInputTokensForCacheAwareRouting(userId, modelName, calibratedInputTokens), meanOut, actualUserRatio)
 		userPerCallPrice, isUserPerCall := ResolveUserModelPerCallPrice(userId, userPriceGroup, modelName)
 
 		for _, chId := range channels {
@@ -877,14 +887,14 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 					}
 					estCost = rule.Price
 				case "per_token":
-					estCost = (float64(effectiveInputForRouting)*rule.InputPrice + float64(avgOut)*rule.OutputPrice) / 1_000_000.0
+					estCost = (float64(effectiveInputForRouting)*rule.InputPrice + float64(conservativeFallbackOut)*rule.OutputPrice) / 1_000_000.0
 				case "ratio":
-					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, rule.CostRatio)
+					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, rule.CostRatio)
 				default:
-					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, resolveChannelEffectiveCostRatio(ch, group))
+					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, resolveChannelEffectiveCostRatio(ch, group))
 				}
 			} else {
-				estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, avgOut, resolveChannelEffectiveCostRatio(ch, group))
+				estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, resolveChannelEffectiveCostRatio(ch, group))
 			}
 			// 按次付费用户硬性防亏损护栏（含 5% 安全垫）：任意渠道预估成本 >= 用户按次售价 * 0.95 时直接排除
 			// 效果：小请求自动走更便宜的按量渠道（利润最大化），大请求自动走更便宜的按次渠道（封顶防亏损）
@@ -946,11 +956,22 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			scored := make([]scoredCandidate, 0, len(poolToPick))
 			for _, item := range poolToPick {
 				withinBase := item.cost <= poolMinCost+0.0005
-				withinFastBand := item.cost <= poolMinCost+fastBandUSD && (isUserPerCall || estUserRev >= item.cost*1.15)
+				withinFastBand := item.cost <= poolMinCost+fastBandUSD && (isUserPerCall || estUserRev >= item.cost*1.03)
 				if withinBase || withinFastBand {
+					// 第 4 层：Beta 后验成功率 × (期望毛利 - CVaR 尾部风险惩罚) - 延迟惩罚
+					prob := ChannelSuccessProbabilityPosterior(item.chId, modelName)
+					expMargin := estMeanRev - item.cost
+					if isUserPerCall {
+						expMargin = userPerCallPrice - item.cost
+					}
+					cvarTailLoss := 0.0
+					if !isUserPerCall && item.cost > estUserRev {
+						cvarTailLoss = 0.35 * (item.cost - estUserRev)
+					}
+					utility := prob*(expMargin-cvarTailLoss) - GetChannelLatencyPenaltyUSD(item.chId)
 					scored = append(scored, scoredCandidate{
 						chId:  item.chId,
-						score: item.cost + GetChannelLatencyPenaltyUSD(item.chId),
+						score: -utility,
 					})
 				}
 			}

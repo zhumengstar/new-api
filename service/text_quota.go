@@ -530,6 +530,24 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if originUsage != nil {
 		ObserveChannelAffinityUsageCacheByRelayFormat(ctx, billingUsage, relayInfo.GetFinalRequestRelayFormat())
 	}
+	if relayInfo != nil && billingUsage != nil && billingUsage.PromptTokens > 0 {
+		// 实时在线学习闭环：反馈分词器校准（卡尔曼滤波）与条件输出分位数（LogNormal + Pinball）
+		model.ObserveTokenizerCalibration(relayInfo.GetOriginModelName(), relayInfo.GetUpstreamModelName(), relayInfo.GetEstimatePromptTokens(), billingUsage.PromptTokens)
+		if billingUsage.CompletionTokens > 0 {
+			maxTok := 0
+			if ctx != nil {
+				maxTok = common.GetContextKeyInt(ctx, "output_features_max_tokens")
+			}
+			feat := model.RequestOutputFeatures{
+				HasTools:       ctx != nil && common.GetContextKeyBool(ctx, "output_features_tools"),
+				HasThinking:    relayInfo.ReasoningEffort != "" || strings.Contains(strings.ToLower(relayInfo.GetOriginModelName()), "thinking"),
+				IsStream:       relayInfo.IsStream,
+				MaxTokens:      maxTok,
+				EstimatedInput: billingUsage.PromptTokens,
+			}
+			model.ObserveOutputTokensSample(relayInfo.UserId, relayInfo.GetOriginModelName(), billingUsage.CompletionTokens, feat)
+		}
+	}
 
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
 	if adminRejectReason == "" {

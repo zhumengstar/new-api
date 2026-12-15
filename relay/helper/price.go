@@ -588,11 +588,19 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 		if info.GetEstimatePromptTokens() > rawEstIn {
 			rawEstIn = info.GetEstimatePromptTokens()
 		}
-		// 与路由层（applyEstimatedInputTokensRouting）保持完全一致的保守口径：
-		// 1) 按用户近期缓存命中率折算有效输入 Token，防止高缓存大输入穿透按次成本；
-		// 2) 输出采用保守折算（用户/模型平均输出的 50%，限 [200, 2000]），防止高估输出放行亏本请求。
-		effectiveIn := model.EffectiveInputTokensForCacheAwareRouting(info.UserId, originModel, rawEstIn)
-		estOut := model.ConservativeUserAvgOutForRevenue(model.GetUserOrModelAvgOutputTokens(info.UserId, originModel))
+		// 统一接入 4 层数学预估引擎：
+		// 1) 卡尔曼滤波校准本地分词器偏差，获取输入置信下界；
+		// 2) EWMA 均值 + 波动率上界缓存折扣，防缓存骤升穿仓；
+		// 3) LogNormal 经验贝叶斯收缩 + Pinball 条件分位数（P25），实现千人千面、结构感知的输出保底。
+		calibratedIn := model.CalibrateEstimatedInputTokens(originModel, rawEstIn)
+		effectiveIn := model.EffectiveInputTokensForConservativeCacheRouting(info.UserId, originModel, calibratedIn)
+		feat := model.RequestOutputFeatures{
+			HasTools:       true,
+			HasThinking:    info.ReasoningEffort != "" || strings.Contains(strings.ToLower(originModel), "thinking") || strings.Contains(strings.ToLower(originModel), "-high"),
+			IsStream:       info.IsStream,
+			EstimatedInput: calibratedIn,
+		}
+		estOut := model.PredictConservativeOutputTokens(info.UserId, originModel, feat)
 		// 1. 按次付费用户：选定渠道预估成本 >= 用户售价时直接拦截切换下一渠道，绝不亏本
 		if userPrice, isPerCall := model.ResolveUserModelPerCallPrice(info.UserId, info.UsingGroup, originModel); isPerCall && userPrice > 0 {
 			estCost := model.EstimateChannelRequestCostUSD(channel, info.UsingGroup, originModel, effectiveIn, estOut)
@@ -623,8 +631,8 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 			} else {
 				// 3. 按量付费用户命中按次通道时：
 				//    - 极小请求（如测试探活 < 500 tokens）严禁打入按次成本 >= $0.005 的渠道
-				//    - 优先按 tiered_expr 真实表达式 + 缓存命中折算收入，其次按 ratio 估算
-				//    - 输出使用保守折算（上限 500 tokens），且要求至少 5% 正毛利安全垫
+				//    - 优先按 tiered_expr 真实表达式 + 保守缓存上界折算收入，其次按 ratio 估算
+				//    - 卡尔曼+P25 已吸收分词器与短输出方差，保底要求 3% 正毛利安全垫
 				if rawEstIn < 500 && rule.Price >= 0.005 {
 					return fmt.Errorf("极小输入请求 (%d tokens) 禁止调度到按次渠道 ($%.4f)，已拦截防亏本", rawEstIn, rule.Price)
 				}
@@ -633,9 +641,9 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 				if billing_setting.GetBillingMode(billingModel) == billing_setting.BillingModeTieredExpr {
 					if exprStr, ok := billing_setting.GetBillingExpr(billingModel); ok && exprStr != "" {
 						exprHash := billingexpr.ExprHashString(exprStr)
-						cacheRatio := model.GetUserModelRecentCacheRatio(info.UserId, originModel)
-						cachedIn := int(float64(rawEstIn) * cacheRatio)
-						uncachedIn := rawEstIn - cachedIn
+						cacheRatio := model.GetUserModelConservativeCacheRatio(info.UserId, originModel)
+						cachedIn := int(float64(calibratedIn) * cacheRatio)
+						uncachedIn := calibratedIn - cachedIn
 						if uncachedIn < 0 {
 							uncachedIn = 0
 						}
@@ -643,7 +651,7 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 							P:   float64(uncachedIn),
 							C:   float64(estOut),
 							CR:  float64(cachedIn),
-							Len: float64(rawEstIn),
+							Len: float64(calibratedIn),
 						}); err == nil && rawCost >= 0 {
 							estUserRev = (rawCost / 1_000_000.0) * gRatio
 							tieredResolved = true
@@ -661,8 +669,8 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 					}
 					estUserRev = ((float64(effectiveIn)*mRatio*2.0 + float64(estOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
 				}
-				if estUserRev < rule.Price*1.12 {
-					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次保底阈值 ($%.4f)，已拦截防亏本", estUserRev, rule.Price*1.12)
+				if estUserRev < rule.Price*1.03 {
+					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次保底阈值 ($%.4f)，已拦截防亏本", estUserRev, rule.Price*1.03)
 				}
 			}
 		}

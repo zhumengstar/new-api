@@ -316,6 +316,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 
 	relayInfo.SetEstimatePromptTokens(tokens)
+	if meta != nil {
+		common.SetContextKey(c, "output_features_tools", meta.ToolsCount > 0)
+		common.SetContextKey(c, "output_features_max_tokens", meta.MaxTokens)
+	}
 
 	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
 	if err != nil {
@@ -496,6 +500,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			relayInfo.LastError = nil
 			model.RecordChannelRelayOutcome(channel.Id, true)
+			model.ObserveChannelModelOutcome(channel.Id, relayInfo.GetOriginModelName(), true)
 			model.RecordChannelRelayLatency(channel.Id, attemptDurationMs, false)
 			model.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName(), relayInfo.GetUpstreamModelName())
 			service.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName())
@@ -1239,6 +1244,13 @@ func processChannelAttemptError(c *gin.Context, channelError types.ChannelError,
 		return
 	}
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.Error())))
+	if channelError.ChannelId > 0 {
+		mName := ""
+		if relayInfo != nil {
+			mName = relayInfo.GetOriginModelName()
+		}
+		model.ObserveChannelModelOutcome(channelError.ChannelId, mName, false)
+	}
 	if unsupported, immediate := isChannelModelUnsupportedError(err); unsupported && channelError.ChannelId > 0 {
 		originModel := ""
 		upstreamModel := ""
