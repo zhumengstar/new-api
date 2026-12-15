@@ -514,37 +514,53 @@ func resolveGemini4NeonFirstByteTimeout(c *gin.Context, info *common.RelayInfo) 
 	}
 	channelID := info.GetChannelID()
 	isRetryAttempt := false
+	elapsed := time.Duration(0)
 	if c != nil {
 		if rc, exists := c.Get("retry_count"); exists {
 			if n, ok := rc.(int); ok && n > 0 {
 				isRetryAttempt = true
 			}
 		}
+		if startedVal, exists := c.Get("relay_loop_started_at"); exists {
+			if startedAt, ok := startedVal.(time.Time); ok && !startedAt.IsZero() {
+				elapsed = time.Since(startedAt)
+			}
+		}
 	}
+
+	var candidateTimeout time.Duration
 	switch channelID {
 	case 578:
-		return 90 * time.Second, true
+		candidateTimeout = 90 * time.Second
 	case 585:
-		return 85 * time.Second, true
+		candidateTimeout = 85 * time.Second
 	case 588:
-		return 80 * time.Second, true
+		candidateTimeout = 80 * time.Second
 	case 574, 503:
 		if isRetryAttempt {
 			// 已进入按量兜底阶段时保留充足等待时间，确保尽量成功处理
-			return 120 * time.Second, true
+			return 0, false
 		}
-		return 45 * time.Second, true
+		candidateTimeout = 45 * time.Second
 	case 451:
 		if isRetryAttempt {
-			return 120 * time.Second, true
+			return 0, false
 		}
-		return 55 * time.Second, true
+		candidateTimeout = 55 * time.Second
 	default:
 		if isRetryAttempt {
-			return 120 * time.Second, true
+			return 0, false
 		}
-		return 65 * time.Second, true
+		candidateTimeout = 65 * time.Second
 	}
+
+	// 自动评估剩余时间预算（总预算 120s，至少预留 25s 给下一跳重试）：
+	// 若当前已耗时 + 首字等待时间 > 95s，说明超时后已没有时间再重试下一跳，直接不截断、继续等待到最后。
+	const maxElapsedWithNextRetryReserve = 95 * time.Second
+	if elapsed+candidateTimeout > maxElapsedWithNextRetryReserve {
+		return 0, false
+	}
+	return candidateTimeout, true
 }
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
