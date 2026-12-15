@@ -124,29 +124,81 @@ func (r *GeminiChatRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	}
 
 	var inputTexts []string
-	for _, content := range r.Contents {
-		for _, part := range content.Parts {
-			if part.Text != "" {
-				inputTexts = append(inputTexts, part.Text)
-			}
-			if source := part.InlineData.ToFileSource(); source != nil {
-				mimeType := part.InlineData.MimeType
-				var fileType types.FileType
-				if strings.HasPrefix(mimeType, "image/") {
-					fileType = types.FileTypeImage
-				} else if strings.HasPrefix(mimeType, "audio/") {
-					fileType = types.FileTypeAudio
-				} else if strings.HasPrefix(mimeType, "video/") {
-					fileType = types.FileTypeVideo
-				} else {
-					fileType = types.FileTypeFile
-				}
-				files = append(files, &types.FileMeta{
-					FileType: fileType,
-					Source:   source,
-				})
+	collectPart := func(part GeminiPart) {
+		if part.Text != "" {
+			inputTexts = append(inputTexts, part.Text)
+		}
+		if part.FunctionCall != nil {
+			if raw, err := json.Marshal(part.FunctionCall); err == nil && len(raw) > 0 {
+				inputTexts = append(inputTexts, string(raw))
 			}
 		}
+		if part.FunctionResponse != nil {
+			if raw, err := json.Marshal(part.FunctionResponse); err == nil && len(raw) > 0 {
+				inputTexts = append(inputTexts, string(raw))
+			}
+		}
+		if part.ExecutableCode != nil && part.ExecutableCode.Code != "" {
+			inputTexts = append(inputTexts, part.ExecutableCode.Code)
+		}
+		if part.CodeExecutionResult != nil && part.CodeExecutionResult.Output != "" {
+			inputTexts = append(inputTexts, part.CodeExecutionResult.Output)
+		}
+		if source := part.InlineData.ToFileSource(); source != nil {
+			mimeType := part.InlineData.MimeType
+			var fileType types.FileType
+			if strings.HasPrefix(mimeType, "image/") {
+				fileType = types.FileTypeImage
+			} else if strings.HasPrefix(mimeType, "audio/") {
+				fileType = types.FileTypeAudio
+			} else if strings.HasPrefix(mimeType, "video/") {
+				fileType = types.FileTypeVideo
+			} else {
+				fileType = types.FileTypeFile
+			}
+			files = append(files, &types.FileMeta{
+				FileType: fileType,
+				Source:   source,
+			})
+		} else if part.FileData != nil && strings.TrimSpace(part.FileData.FileUri) != "" {
+			mimeType := part.FileData.MimeType
+			fileType := types.FileTypeFile
+			if strings.HasPrefix(mimeType, "image/") {
+				fileType = types.FileTypeImage
+			} else if strings.HasPrefix(mimeType, "audio/") {
+				fileType = types.FileTypeAudio
+			} else if strings.HasPrefix(mimeType, "video/") {
+				fileType = types.FileTypeVideo
+			}
+			files = append(files, &types.FileMeta{
+				FileType: fileType,
+				MimeType: mimeType,
+			})
+		}
+	}
+
+	collectReq := func(req *GeminiChatRequest) {
+		if req == nil {
+			return
+		}
+		if req.SystemInstructions != nil {
+			for _, part := range req.SystemInstructions.Parts {
+				collectPart(part)
+			}
+		}
+		if len(req.Tools) > 0 {
+			inputTexts = append(inputTexts, string(req.Tools))
+		}
+		for _, content := range req.Contents {
+			for _, part := range content.Parts {
+				collectPart(part)
+			}
+		}
+	}
+
+	collectReq(r)
+	for i := range r.Requests {
+		collectReq(&r.Requests[i])
 	}
 
 	inputText := strings.Join(inputTexts, "\n")
