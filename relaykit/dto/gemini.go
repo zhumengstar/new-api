@@ -172,7 +172,6 @@ func (r *GeminiChatRequest) GetTokenCountMeta() *types.TokenCountMeta {
 			}
 			files = append(files, &types.FileMeta{
 				FileType: fileType,
-				MimeType: mimeType,
 			})
 		}
 	}
