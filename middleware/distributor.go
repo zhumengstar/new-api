@@ -144,6 +144,15 @@ func estimateRequestInputTokensFromContext(c *gin.Context) int {
 	return est
 }
 
+// isBlockedLiteModel 判断请求模型是否属于在源头禁止进入服务区的 lite 系列模型
+func isBlockedLiteModel(modelName string) bool {
+	low := strings.ToLower(strings.TrimSpace(modelName))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "-lite") || strings.Contains(low, "lite-") || strings.HasSuffix(low, "lite")
+}
+
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		if !c.GetBool("user_rpm_recorded") {
@@ -166,6 +175,10 @@ func Distribute() func(c *gin.Context) {
 			return
 		}
 		if modelRequest != nil && modelRequest.Model != "" {
+			if isBlockedLiteModel(modelRequest.Model) {
+				abortWithOpenAiMessage(c, http.StatusForbidden, "lite 模型已停用，禁止访问", types.ErrorCodeAccessDenied)
+				return
+			}
 			c.Set("original_model", modelRequest.Model)
 		}
 		if pin, found, overridden := constraints.ResolvedPin(); found {
