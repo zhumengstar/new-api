@@ -139,6 +139,7 @@ type RelayInfo struct {
 	ForcePreConsume bool
 	StreamContentSent    bool
 	DisarmFirstByteTimer func()
+	FirstByteTimedOut    bool
 	// Billing 是计费会话，封装了预扣费/结算/退款的统一生命周期。
 	// 初始免费组可为 nil；若 auto 重试切换到付费组，会在发送前创建。
 	Billing BillingSettler
@@ -250,6 +251,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.ReceivedResponseCount = 0
 	info.StreamContentSent = false
 	info.DisarmFirstByteTimer = nil
+	info.FirstByteTimedOut = false
 	info.ClaudeToChatStreamState = nil
 	info.ChatToGeminiStreamState = nil
 	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)

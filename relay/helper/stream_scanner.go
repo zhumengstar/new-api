@@ -321,6 +321,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		if err := scanner.Err(); err != nil {
 			if err != io.EOF {
 				if err == context.Canceled || strings.Contains(strings.ToLower(err.Error()), "context canceled") {
+					if info != nil && info.FirstByteTimedOut && (c == nil || c.Request == nil || c.Request.Context() == nil || c.Request.Context().Err() == nil) {
+						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, err)
+						return
+					}
 					info.StreamStatus.ForceEndReason(relaycommon.StreamEndReasonClientGone, err)
 					return
 				}

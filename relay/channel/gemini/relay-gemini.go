@@ -805,6 +805,11 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 		return usage, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
+	if info != nil && (info.FirstByteTimedOut || (info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonTimeout)) &&
+		!info.HasStreamContentSent() && !hasRealStreamOutput && responseText.Len() == 0 && imageCount == 0 {
+		info.ReceivedResponseCount = 0
+		return nil, types.NewOpenAIError(errors.New("upstream stream first-byte timeout"), types.ErrorCodeBadResponse, http.StatusGatewayTimeout)
+	}
 	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() {
 		logger.LogWarn(c, fmt.Sprintf("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
 	}

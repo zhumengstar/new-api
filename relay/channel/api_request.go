@@ -503,6 +503,50 @@ func getStreamingFirstByteTimeout(info *common.RelayInfo) time.Duration {
 	return service.GetDynamicFirstByteTimeoutWithContext(channelID, model, promptTokens, hasThinking)
 }
 
+func resolveGemini4NeonFirstByteTimeout(c *gin.Context, info *common.RelayInfo) (time.Duration, bool) {
+	if info == nil {
+		return 0, false
+	}
+	originLow := strings.ToLower(strings.TrimSpace(info.GetOriginModelName()))
+	upstreamLow := strings.ToLower(strings.TrimSpace(info.GetUpstreamModelName()))
+	if originLow != "gemini-4-neon" && !strings.Contains(upstreamLow, "gemini-4-neon") {
+		return 0, false
+	}
+	channelID := info.GetChannelID()
+	isRetryAttempt := false
+	if c != nil {
+		if rc, exists := c.Get("retry_count"); exists {
+			if n, ok := rc.(int); ok && n > 0 {
+				isRetryAttempt = true
+			}
+		}
+	}
+	switch channelID {
+	case 578:
+		return 90 * time.Second, true
+	case 585:
+		return 85 * time.Second, true
+	case 588:
+		return 80 * time.Second, true
+	case 574, 503:
+		if isRetryAttempt {
+			// 已进入按量兜底阶段时保留充足等待时间，确保尽量成功处理
+			return 120 * time.Second, true
+		}
+		return 45 * time.Second, true
+	case 451:
+		if isRetryAttempt {
+			return 120 * time.Second, true
+		}
+		return 55 * time.Second, true
+	default:
+		if isRetryAttempt {
+			return 120 * time.Second, true
+		}
+		return 65 * time.Second, true
+	}
+}
+
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	client, err := service.GetHttpClientWithProxySettingsAndStream(info.ChannelSetting.Proxy, info.ChannelSetting, info.IsStream)
 	if err != nil {
@@ -559,6 +603,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 
 		info.DisarmFirstByteTimer = disarmTimer
+		info.FirstByteTimedOut = false
 
 		// 默认关闭网关层首字/响应头截断定时器（根据用户要求关闭该功能，交由下游客户端自行控制超时）
 		enableFirstByteTimer := common2.GetEnvOrDefaultBool("ENABLE_STREAMING_FIRST_BYTE_TIMEOUT", false)
@@ -568,13 +613,23 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			}
 		}
 
+		neonTimeout, isNeonScoped := resolveGemini4NeonFirstByteTimeout(c, info)
+		if isNeonScoped {
+			enableFirstByteTimer = true
+		}
+
 		if enableFirstByteTimer {
-			firstByteTimeout = getStreamingFirstByteTimeout(info)
-			p95, p95Count := service.GetChannelModelP95(channelID, model)
-			if p95Count >= 5 {
-				logger.LogInfo(c, fmt.Sprintf("stream first-byte dynamic timeout armed for channel %d, model %s: %v (P95=%v, samples=%d)", channelID, model, firstByteTimeout, p95, p95Count))
+			if isNeonScoped {
+				firstByteTimeout = neonTimeout
+				logger.LogInfo(c, fmt.Sprintf("gemini-4-neon P90 first-byte timeout armed for channel %d, model %s: %v", channelID, model, firstByteTimeout))
 			} else {
-				logger.LogInfo(c, fmt.Sprintf("stream first-byte dynamic timeout armed for channel %d, model %s: %v (cold-start baseline)", channelID, model, firstByteTimeout))
+				firstByteTimeout = getStreamingFirstByteTimeout(info)
+				p95, p95Count := service.GetChannelModelP95(channelID, model)
+				if p95Count >= 5 {
+					logger.LogInfo(c, fmt.Sprintf("stream first-byte dynamic timeout armed for channel %d, model %s: %v (P95=%v, samples=%d)", channelID, model, firstByteTimeout, p95, p95Count))
+				} else {
+					logger.LogInfo(c, fmt.Sprintf("stream first-byte dynamic timeout armed for channel %d, model %s: %v (cold-start baseline)", channelID, model, firstByteTimeout))
+				}
 			}
 
 			firstByteTimer = time.AfterFunc(firstByteTimeout, func() {
@@ -583,6 +638,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 				if timerStopped {
 					return
 				}
+				info.FirstByteTimedOut = true
 				logger.LogWarn(c, fmt.Sprintf("upstream stream first-byte dynamic timeout after %v (channel %d, model %s), canceling attempt to trigger retry", firstByteTimeout, channelID, model))
 				cancelAttempt()
 			})

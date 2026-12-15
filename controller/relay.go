@@ -282,7 +282,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	if relayInfo != nil && !relayInfo.StartTime.IsZero() {
 		relayLoopStartedAt = relayInfo.StartTime
 	}
-	const maxRelayRetryElapsedBudget = 135 * time.Second
+	const maxRelayRetryElapsedBudget = 150 * time.Second
 
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		relayInfo.RetryIndex = retryParam.GetRetry()
