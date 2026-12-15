@@ -729,17 +729,17 @@ func resolveActualUserGroupRatioForRouting(userId int, group string) float64 {
 	return 0.30
 }
 
-// ConservativeUserAvgOutForRevenue 取用户真实平均输出的 50% 作为保守收入保底（限制在 [150, 500] 之间，防止靠高估输出放行低输入请求导致按次亏本）
+// ConservativeUserAvgOutForRevenue 取用户真实平均输出的 50% 作为保守收入保底（限制在 [150, 350] 之间，防止高估输出与分词器偏差导致按次亏本）
 func ConservativeUserAvgOutForRevenue(avgOut int) int {
 	if avgOut <= 0 {
-		return 200
+		return 150
 	}
 	v := avgOut / 2
 	if v < 150 {
 		return 150
 	}
-	if v > 500 {
-		return 500
+	if v > 350 {
+		return 350
 	}
 	return v
 }

@@ -661,8 +661,8 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 					}
 					estUserRev = ((float64(effectiveIn)*mRatio*2.0 + float64(estOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
 				}
-				if estUserRev < rule.Price*1.05 {
-					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次保底阈值 ($%.4f)，已拦截防亏本", estUserRev, rule.Price*1.05)
+				if estUserRev < rule.Price*1.12 {
+					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次保底阈值 ($%.4f)，已拦截防亏本", estUserRev, rule.Price*1.12)
 				}
 			}
 		}

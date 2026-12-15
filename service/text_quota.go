@@ -509,6 +509,22 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			logger.LogWarn(ctx, fmt.Sprintf("upstream usage missing or 0, fallback to estimate prompt tokens: %d, model: %s, userId: %d",
 				estimatePrompt, relayInfo.GetBillingModelName(), relayInfo.UserId))
 		}
+	} else if relayInfo != nil && billingUsage != nil {
+		// 场景 5b 保底：部分官逆/按次上游（如 Count-[官]）会漏报 tools/system/历史对话导致上游返回的 prompt_tokens 远低于本地真实估算（如 2.5万 -> 344），
+		// 若直接按上游漏报值结算会导致按量收 $0.0016 却付上游 $0.025 的严重倒挂；按本地估算的 90% 保底修正输入 Token。
+		estimatePrompt := relayInfo.GetEstimatePromptTokens()
+		upModel := strings.ToLower(relayInfo.GetUpstreamModelName())
+		isWebReverseUpstream := strings.Contains(upModel, "[官") || strings.Contains(upModel, "[vt") || strings.Contains(upModel, "count-[")
+		if estimatePrompt >= 1000 && billingUsage.PromptTokens > 0 && billingUsage.PromptTokens*2 < estimatePrompt && isWebReverseUpstream {
+			floorPrompt := int(float64(estimatePrompt) * 0.90)
+			if floorPrompt > billingUsage.PromptTokens {
+				logger.LogWarn(ctx, fmt.Sprintf("upstream prompt_tokens under-reported (%d < 50%% of est %d) on web-reverse %s, clamping billing prompt_tokens to %d (userId=%d)",
+					billingUsage.PromptTokens, estimatePrompt, relayInfo.GetUpstreamModelName(), floorPrompt, relayInfo.UserId))
+				billingUsage.PromptTokens = floorPrompt
+				billingUsage.TotalTokens = billingUsage.PromptTokens + billingUsage.CompletionTokens
+				extraContent = append(extraContent, fmt.Sprintf("上游漏报输入Token，按本地估算90%%(%d)保底计费", floorPrompt))
+			}
+		}
 	}
 
 	if originUsage != nil {
