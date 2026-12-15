@@ -517,11 +517,18 @@ func computeMultiStageThreshold(baseMinTokens int, minNormalRatio float64) int {
 }
 
 type channelRelayHealth struct {
-	consecutiveFails int
-	demotedUntil     int64
-	lastProbeAt      int64
-	emaLatencyMs     float64
-	slowTimeouts     int
+	consecutiveFails     int
+	demotedUntil         int64
+	lastProbeAt          int64
+	emaLatencyMs         float64
+	slowTimeouts         int
+	siteLimitActive      bool
+	siteLimitPausedUntil int64
+	siteLimitWindowStart int64
+	siteLimitWindowSent  int
+	siteLimitWindowOk    int
+	siteLimitWindowTotal int
+	siteLimitProbeBudget int
 }
 
 var (
@@ -530,7 +537,8 @@ var (
 )
 
 // RecordChannelSiteRateLimited 当上游返回整站总请求频次上限（如 "You have reached the total request limit: maximum 1200 requests in 1 minutes"）时，
-// 立即将该渠道整站临时降级 30 秒，避免所有模型继续往该渠道撞限流产生大量无效报错。
+// 启用 Beta-AIMD 多笔探测流控器：先静默 10s 让上游滑动窗口排水，随后每 15s 放行 K 笔（3~12 笔）探测请求，
+// 成功率 >=60% 时指数爬坡恢复，再次触发限流时乘性减半并冷却，平衡利用率与报错风暴。
 func RecordChannelSiteRateLimited(channelId int, errMsg string) bool {
 	if channelId <= 0 || errMsg == "" {
 		return false
@@ -550,11 +558,102 @@ func RecordChannelSiteRateLimited(channelId int, errMsg string) bool {
 		st = &channelRelayHealth{}
 		channelRelayHealthMap[channelId] = st
 	}
+	if !st.siteLimitActive {
+		st.siteLimitActive = true
+		st.siteLimitProbeBudget = 4
+		st.siteLimitPausedUntil = now + 10
+		st.siteLimitWindowStart = now + 10
+		st.siteLimitWindowSent = 0
+		st.siteLimitWindowOk = 0
+		st.siteLimitWindowTotal = 0
+	} else if now >= st.siteLimitPausedUntil {
+		// 乘性减半 (AIMD Multiplicative Decrease)，避免重新打爆限流窗口
+		nextK := st.siteLimitProbeBudget / 2
+		if nextK < 3 {
+			nextK = 3
+		}
+		st.siteLimitProbeBudget = nextK
+		st.siteLimitPausedUntil = now + 10
+		st.siteLimitWindowStart = now + 10
+		st.siteLimitWindowSent = 0
+		st.siteLimitWindowOk = 0
+		st.siteLimitWindowTotal = 0
+	}
 	if st.demotedUntil < now+30 {
 		st.demotedUntil = now + 30
 	}
 	st.lastProbeAt = now
 	channelRelayHealthMu.Unlock()
+	return true
+}
+
+// ShouldSkipSiteRateLimitedChannel 判断整站限流中的渠道在本 15s 窗口是否已耗尽多笔探测配额 K。
+func ShouldSkipSiteRateLimitedChannel(channelId int, modelName string) bool {
+	if channelId <= 0 {
+		return false
+	}
+	now := time.Now().Unix()
+	channelRelayHealthMu.RLock()
+	st, ok := channelRelayHealthMap[channelId]
+	if !ok || !st.siteLimitActive {
+		channelRelayHealthMu.RUnlock()
+		return false
+	}
+	pausedUntil := st.siteLimitPausedUntil
+	channelRelayHealthMu.RUnlock()
+
+	if now < pausedUntil {
+		return true
+	}
+
+	channelRelayHealthMu.Lock()
+	defer channelRelayHealthMu.Unlock()
+
+	st, ok = channelRelayHealthMap[channelId]
+	if !ok || !st.siteLimitActive {
+		return false
+	}
+	if now < st.siteLimitPausedUntil {
+		return true
+	}
+	if st.siteLimitWindowStart == 0 {
+		st.siteLimitWindowStart = now
+	}
+	if now-st.siteLimitWindowStart >= 15 {
+		// 结算上一 15s 探测窗口：若 >=3 笔样本且成功率 >=60%，AIMD 倍增配额直至彻底解除限流
+		if st.siteLimitWindowTotal >= 3 && float64(st.siteLimitWindowOk)/float64(st.siteLimitWindowTotal) >= 0.60 {
+			st.siteLimitProbeBudget *= 2
+			if st.siteLimitProbeBudget >= 64 {
+				st.siteLimitActive = false
+				st.demotedUntil = 0
+				st.siteLimitWindowSent = 0
+				st.siteLimitWindowOk = 0
+				st.siteLimitWindowTotal = 0
+				return false
+			}
+		} else {
+			// 按该渠道×模型的 Beta 后验成功率动态决定下轮探测数 K ∈ [3, 12]
+			p := ChannelSuccessProbabilityPosterior(channelId, modelName)
+			dynK := int(math.Round(3.0 + 9.0*p))
+			if dynK < 3 {
+				dynK = 3
+			} else if dynK > 12 {
+				dynK = 12
+			}
+			st.siteLimitProbeBudget = dynK
+		}
+		st.siteLimitWindowStart = now
+		st.siteLimitWindowSent = 0
+		st.siteLimitWindowOk = 0
+		st.siteLimitWindowTotal = 0
+	}
+	if st.siteLimitProbeBudget < 3 {
+		st.siteLimitProbeBudget = 3
+	}
+	if st.siteLimitWindowSent < st.siteLimitProbeBudget {
+		st.siteLimitWindowSent++
+		return false
+	}
 	return true
 }
 
@@ -574,9 +673,17 @@ func RecordChannelRelayOutcome(channelId int, success bool) {
 		st = &channelRelayHealth{}
 		channelRelayHealthMap[channelId] = st
 	}
+	if st.siteLimitActive {
+		st.siteLimitWindowTotal++
+		if success {
+			st.siteLimitWindowOk++
+		}
+	}
 	if success {
 		st.consecutiveFails = 0
-		st.demotedUntil = 0
+		if !st.siteLimitActive {
+			st.demotedUntil = 0
+		}
 		st.lastProbeAt = 0
 		return
 	}
@@ -917,6 +1024,9 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		for _, chId := range channels {
 			ch, ok := channelsIDM[chId]
 			if !ok {
+				continue
+			}
+			if ShouldSkipSiteRateLimitedChannel(chId, modelName) {
 				continue
 			}
 			discount := ResolveChannelCostDiscountScale(ch)

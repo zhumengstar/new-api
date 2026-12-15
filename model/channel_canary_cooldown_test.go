@@ -88,3 +88,61 @@ func TestChannelSiteRateLimitImmediateDemotion(t *testing.T) {
 		t.Fatalf("did not expect normal error to trigger site rate limit demotion")
 	}
 }
+
+func TestChannelSiteRateLimitAIMDMultiProbe(t *testing.T) {
+	const testChannelId = 999986
+	channelRelayHealthMu.Lock()
+	delete(channelRelayHealthMap, testChannelId)
+	channelRelayHealthMu.Unlock()
+	defer func() {
+		channelRelayHealthMu.Lock()
+		delete(channelRelayHealthMap, testChannelId)
+		channelRelayHealthMu.Unlock()
+	}()
+
+	if !RecordChannelSiteRateLimited(testChannelId, "maximum 1200 requests in 1 minutes, including failed attempts") {
+		t.Fatalf("expected site rate limit activation")
+	}
+	// 初始 10s 排水期内硬拦截
+	if !ShouldSkipSiteRateLimitedChannel(testChannelId, "gemini-3-flash-preview") {
+		t.Fatalf("expected skip during initial 10s drain")
+	}
+
+	// 模拟进入第一个 15s 探测窗口：允许放行 K=4 笔多样本探测，第 5 笔开始拦截
+	now := time.Now().Unix()
+	channelRelayHealthMu.Lock()
+	st := channelRelayHealthMap[testChannelId]
+	st.siteLimitPausedUntil = now - 1
+	st.siteLimitWindowStart = now
+	channelRelayHealthMu.Unlock()
+
+	released := 0
+	for i := 0; i < 10; i++ {
+		if !ShouldSkipSiteRateLimitedChannel(testChannelId, "gemini-3-flash-preview") {
+			released++
+		}
+	}
+	if released != 4 {
+		t.Fatalf("expected 4 probes released in first window, got %d", released)
+	}
+
+	// 模拟 4 笔探测里成功 3 笔 (75% >= 60%)，窗口结束应 AIMD 倍增配额至 8
+	for i := 0; i < 3; i++ {
+		RecordChannelRelayOutcome(testChannelId, true)
+	}
+	RecordChannelRelayOutcome(testChannelId, false)
+
+	channelRelayHealthMu.Lock()
+	st.siteLimitWindowStart = now - 16
+	channelRelayHealthMu.Unlock()
+
+	released2 := 0
+	for i := 0; i < 15; i++ {
+		if !ShouldSkipSiteRateLimitedChannel(testChannelId, "gemini-3-flash-preview") {
+			released2++
+		}
+	}
+	if released2 != 8 {
+		t.Fatalf("expected AIMD ramp-up to 8 probes in next window, got %d", released2)
+	}
+}
