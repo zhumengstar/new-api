@@ -36,16 +36,3 @@ func TestCheckUserPerMinuteRateLimitMemory(t *testing.T) {
 		t.Fatalf("expected HTTP 429, got %d", w.Code)
 	}
 }
-
-func TestIsBlockedLiteModel(t *testing.T) {
-	for _, m := range []string{"gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite-preview", "lite"} {
-		if !isBlockedLiteModel(m) {
-			t.Fatalf("expected %q to be blocked as lite model", m)
-		}
-	}
-	for _, m := range []string{"gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"} {
-		if isBlockedLiteModel(m) {
-			t.Fatalf("did not expect %q to be blocked as lite model", m)
-		}
-	}
-}

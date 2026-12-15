@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi, useNavigate } from '@tanstack/react-router'
-import { Bug, Eye, EyeOff, ShieldAlert } from 'lucide-react'
+import { Ban, Bug, Eye, EyeOff, ShieldAlert } from 'lucide-react'
 import { useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -128,6 +128,49 @@ function UsageLogsContent() {
       toast.error(err?.message || '切换报错日志开关失败')
     },
   })
+
+  const { data: liteBlockEnabled = true } = useQuery({
+    queryKey: ['option-lite-nginx-block-enabled'],
+    queryFn: async () => {
+      try {
+        const res = await api.get<{
+          success: boolean
+          data: Array<{ key: string; value: string }>
+        }>('/api/option/')
+        const options = requireServerSuccess(res.data).data || []
+        const item = options.find((o) => o.key === 'LiteModelNginxBlockEnabled')
+        return item ? item.value === 'true' : true
+      } catch {
+        return true
+      }
+    },
+    enabled: canManageScope,
+    staleTime: 30_000,
+  })
+
+  const toggleLiteBlockMutation = useMutation({
+    mutationFn: async (nextVal: boolean) => {
+      const res = await api.put<{ success: boolean; message?: string }>(
+        '/api/option/',
+        {
+          key: 'LiteModelNginxBlockEnabled',
+          value: String(nextVal),
+        }
+      )
+      return requireServerSuccess(res.data)
+    },
+    onSuccess: (_, nextVal) => {
+      queryClient.setQueryData(['option-lite-nginx-block-enabled'], nextVal)
+      toast.success(
+        nextVal
+          ? '已开启 Nginx 源头拦截 lite 模型（即时生效）'
+          : '已关闭 Nginx 源头拦截 lite 模型（即时生效）'
+      )
+    },
+    onError: (err: any) => {
+      toast.error(err?.message || '切换 lite 模型拦截开关失败')
+    },
+  })
   const tabNavGroups = useMemo<NavGroup[]>(
     () => [
       {
@@ -211,6 +254,21 @@ function UsageLogsContent() {
                 )}
                 {showErrorLogs ? '展示报错' : '不展示报错'}
               </Button>
+              <label
+                className='inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium whitespace-nowrap shadow-2xs hover:bg-muted/40 transition-colors select-none'
+                title='控制是否在 Nginx 源头直接拦截所有 lite 系列模型请求'
+              >
+                <Ban className='size-3.5 text-amber-500' />
+                <span>lite拦截</span>
+                <Switch
+                  checked={liteBlockEnabled}
+                  disabled={toggleLiteBlockMutation.isPending}
+                  onCheckedChange={(checked) =>
+                    toggleLiteBlockMutation.mutate(Boolean(checked))
+                  }
+                  className='scale-80'
+                />
+              </label>
               <label
                 className='inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-xs font-medium whitespace-nowrap shadow-2xs hover:bg-muted/40 transition-colors select-none'
                 title='控制是否记录并落库请求报错日志（type=5），关闭后不再写入错误日志'

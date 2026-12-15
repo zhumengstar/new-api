@@ -2,6 +2,8 @@ package model
 
 import (
 	"maps"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -189,6 +191,7 @@ func InitOptionMap() {
 	common.OptionMap["ExposeRatioEnabled"] = strconv.FormatBool(ratio_setting.IsExposeRatioEnabled())
 	common.OptionMap["UserOnlyViewTodayLogsEnabled"] = strconv.FormatBool(common.UserOnlyViewTodayLogsEnabled)
 	common.OptionMap["ErrorLogEnabled"] = strconv.FormatBool(constant.ErrorLogEnabled)
+	common.OptionMap["LiteModelNginxBlockEnabled"] = "true"
 
 	// 自动添加所有注册的模型配置
 	modelConfigs := config.GlobalConfig.ExportAllConfigs()
@@ -214,6 +217,26 @@ func loadOptionsFromDatabase() {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
+	common.OptionMapRWMutex.RLock()
+	liteBlock := common.OptionMap["LiteModelNginxBlockEnabled"] == "true"
+	common.OptionMapRWMutex.RUnlock()
+	syncLiteModelNginxBlockFlagFile(liteBlock)
+}
+
+const liteModelNginxFlagPath = "/data/nginx_lite_block.enabled"
+
+// syncLiteModelNginxBlockFlagFile 在容器挂载目录 /data 下同步 Nginx 拦截标志文件（宿主机 /opt/new-api/data/nginx_lite_block.enabled），
+// 使 Nginx 无需重载配置即可实时开启或关闭 lite 模型源头拦截。
+func syncLiteModelNginxBlockFlagFile(enabled bool) {
+	dir := filepath.Dir(liteModelNginxFlagPath)
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return
+	}
+	if enabled {
+		_ = os.WriteFile(liteModelNginxFlagPath, []byte("1\n"), 0644)
+	} else {
+		_ = os.Remove(liteModelNginxFlagPath)
+	}
 }
 
 func SyncOptions(frequency int) {
@@ -416,6 +439,8 @@ func updateOptionMap(key string, value string) (err error) {
 			setting.ChargeSensitiveWordsPromptEnabled = boolValue
 		case "ErrorLogEnabled":
 			constant.ErrorLogEnabled = boolValue
+		case "LiteModelNginxBlockEnabled":
+			syncLiteModelNginxBlockFlagFile(boolValue)
 		case "ModelRequestRateLimitEnabled":
 			setting.ModelRequestRateLimitEnabled = boolValue
 		case "StopOnSensitiveEnabled":
