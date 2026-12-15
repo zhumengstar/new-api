@@ -529,6 +529,35 @@ var (
 	channelRelayHealthMap = make(map[int]*channelRelayHealth)
 )
 
+// RecordChannelSiteRateLimited 当上游返回整站总请求频次上限（如 "You have reached the total request limit: maximum 1200 requests in 1 minutes"）时，
+// 立即将该渠道整站临时降级 30 秒，避免所有模型继续往该渠道撞限流产生大量无效报错。
+func RecordChannelSiteRateLimited(channelId int, errMsg string) bool {
+	if channelId <= 0 || errMsg == "" {
+		return false
+	}
+	low := strings.ToLower(errMsg)
+	isSiteLimit := strings.Contains(low, "reached the total request limit") ||
+		(strings.Contains(low, "maximum ") && strings.Contains(low, " requests in ")) ||
+		strings.Contains(low, "upstream rate limit exceeded") ||
+		strings.Contains(errMsg, "已达到总请求数限制")
+	if !isSiteLimit {
+		return false
+	}
+	now := time.Now().Unix()
+	channelRelayHealthMu.Lock()
+	st, ok := channelRelayHealthMap[channelId]
+	if !ok {
+		st = &channelRelayHealth{}
+		channelRelayHealthMap[channelId] = st
+	}
+	if st.demotedUntil < now+30 {
+		st.demotedUntil = now + 30
+	}
+	st.lastProbeAt = now
+	channelRelayHealthMu.Unlock()
+	return true
+}
+
 // RecordChannelRelayOutcome 记录渠道在内存中继成功/失败结果，连续失败5次后临时爆红后置60秒（每1分钟放行1次金丝雀测活），成功1次立即恢复
 func RecordChannelRelayOutcome(channelId int, success bool) {
 	if channelId <= 0 {

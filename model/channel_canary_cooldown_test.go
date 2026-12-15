@@ -66,3 +66,25 @@ func TestChannelRelayCanaryHalfOpenOneMinute(t *testing.T) {
 		t.Fatalf("should recover immediately after canary success")
 	}
 }
+
+func TestChannelSiteRateLimitImmediateDemotion(t *testing.T) {
+	const testChannelId = 999987
+	channelRelayHealthMu.Lock()
+	delete(channelRelayHealthMap, testChannelId)
+	channelRelayHealthMu.Unlock()
+	defer func() {
+		channelRelayHealthMu.Lock()
+		delete(channelRelayHealthMap, testChannelId)
+		channelRelayHealthMu.Unlock()
+	}()
+
+	if !RecordChannelSiteRateLimited(testChannelId, "status_code=503, You have reached the total request limit: maximum 1200 requests in 1 minutes") {
+		t.Fatalf("expected site rate limit message to trigger immediate demotion")
+	}
+	if !IsChannelTemporarilyDemoted(testChannelId) {
+		t.Fatalf("expected channel to be immediately demoted for 30s")
+	}
+	if RecordChannelSiteRateLimited(testChannelId, "status_code=500, normal transient error") {
+		t.Fatalf("did not expect normal error to trigger site rate limit demotion")
+	}
+}

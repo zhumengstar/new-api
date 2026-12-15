@@ -1252,6 +1252,7 @@ func processChannelAttemptError(c *gin.Context, channelError types.ChannelError,
 			mName = relayInfo.GetOriginModelName()
 		}
 		model.ObserveChannelModelOutcome(channelError.ChannelId, mName, false)
+		model.RecordChannelSiteRateLimited(channelError.ChannelId, err.Error())
 	}
 	if unsupported, immediate := isChannelModelUnsupportedError(err); unsupported && channelError.ChannelId > 0 {
 		originModel := ""
