@@ -203,7 +203,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 
 	needSensitiveCheck := setting.ShouldCheckPromptSensitiveForGroup(relayInfo.UsingGroup, relayInfo.TokenGroup, relayInfo.UserGroup)
-	needCountToken := constant.CountToken || helper.IsCCAntigravityPerCallGroup(relayInfo)
+	needCountToken := constant.CountToken || helper.IsCCAntigravityPerCallGroup(relayInfo) || service.IsGroupRequiringTokenCount(relayInfo)
 	// Avoid building huge CombineText (strings.Join) when token counting and sensitive check are both disabled.
 	var meta *types.TokenCountMeta
 	if needSensitiveCheck || needCountToken {

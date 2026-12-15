@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	constant2 "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -173,16 +174,21 @@ func getImageToken(c *gin.Context, fileMeta *types.FileMeta, model string, strea
 	return tiles*tileTokens + baseTokens, nil
 }
 
-func isGroupRequiringTokenCount(info *relaycommon.RelayInfo) bool {
+// IsGroupRequiringTokenCount 判断当前请求分组是否强制启用输入 Token 估算（用于按次成本护栏与按美元成本路由）
+func IsGroupRequiringTokenCount(info *relaycommon.RelayInfo) bool {
 	if info == nil {
 		return false
 	}
 	isMatch := func(g string) bool {
-		g = strings.ToLower(strings.TrimSpace(g))
-		if g == "cc反重力按次" || strings.Contains(g, "反重力按次") {
+		trimmed := strings.TrimSpace(g)
+		if model.IsGeminiPooledGroup(trimmed) {
 			return true
 		}
-		if strings.Contains(g, "按次") && (strings.Contains(g, "cc") || strings.Contains(g, "反重力") || strings.Contains(g, "opus") || strings.Contains(g, "claude") || strings.Contains(g, "anti")) {
+		gLower := strings.ToLower(trimmed)
+		if gLower == "cc反重力按次" || strings.Contains(gLower, "反重力按次") {
+			return true
+		}
+		if strings.Contains(gLower, "按次") && (strings.Contains(gLower, "cc") || strings.Contains(gLower, "反重力") || strings.Contains(gLower, "opus") || strings.Contains(gLower, "claude") || strings.Contains(gLower, "anti")) {
 			return true
 		}
 		return false
@@ -199,8 +205,8 @@ func isGroupRequiringTokenCount(info *relaycommon.RelayInfo) bool {
 }
 
 func EstimateRequestToken(c *gin.Context, meta *types.TokenCountMeta, info *relaycommon.RelayInfo) (int, error) {
-	// 是否统计token（特定按次限流分组强制统计）
-	if !constant.CountToken && !isGroupRequiringTokenCount(info) {
+	// 是否统计token（特定按次限流分组与 Gemini 池化分组强制统计）
+	if !constant.CountToken && !IsGroupRequiringTokenCount(info) {
 		return 0, nil
 	}
 	return CountRequestToken(c, meta, info)
