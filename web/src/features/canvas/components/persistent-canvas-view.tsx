@@ -26,7 +26,32 @@ import {
 } from '@/components/ui/popover'
 import { createApiKey, fetchTokenKey, getApiKeys } from '@/features/keys/api'
 import type { ApiKey } from '@/features/keys/types'
+import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
+
+const IMAGE_MODEL_KEYWORDS = [
+  'image',
+  'banana',
+  'dall',
+  'flux',
+  'imagen',
+  'midjourney',
+  'mj-',
+  'ideogram',
+  'recraft',
+  'seedream',
+  'kolors',
+  'cogview',
+  'wanx',
+  'sd-',
+  'gpt-image',
+]
+
+function isImageRelatedModel(modelName: string): boolean {
+  const lower = modelName.trim().toLowerCase()
+  if (!lower) return false
+  return IMAGE_MODEL_KEYWORDS.some((kw) => lower.includes(kw))
+}
 
 const CANVAS_EMBED_PATH = '/canvas-app/canvas'
 const CANVAS_STANDALONE_URL = '/canvas-app/canvas'
@@ -63,6 +88,7 @@ export function PersistentCanvasView({ isVisible }: PersistentCanvasViewProps) {
   const initialUrlSetRef = useRef(false)
 
   const [tokens, setTokens] = useState<ApiKey[]>([])
+  const [imageCapableGroups, setImageCapableGroups] = useState<Set<string> | null>(null)
   const [selectedTokenId, setSelectedTokenId] = useState<number | null>(() => {
     try {
       const stored = localStorage.getItem(SELECTED_TOKEN_ID_KEY)
@@ -72,7 +98,7 @@ export function PersistentCanvasView({ isVisible }: PersistentCanvasViewProps) {
     }
   })
   const [activeFullKey, setActiveFullKey] = useState<string>('')
-  const [initialIframeUrl, setInitialIframeUrl] = useState<string>('')
+  const [, setInitialIframeUrl] = useState<string>('')
   const [iframeKey, setIframeKey] = useState<number>(0)
   const [loading, setLoading] = useState(true)
   const [reloading, setReloading] = useState(false)
@@ -226,10 +252,48 @@ export function PersistentCanvasView({ isVisible }: PersistentCanvasViewProps) {
 
       setTokens(availableTokens)
 
-      // 确定选中的令牌
-      let chosenToken = availableTokens.find((item) => item.id === selectedTokenId)
+      // 并发探测每个分组是否包含图片相关模型，仅允许选择有图片模型的分组
+      const uniqueGroups = Array.from(
+        new Set(availableTokens.map((item) => (item.group || '').trim() || 'default'))
+      )
+      let allowedGroupSet: Set<string> | null = null
+      if (uniqueGroups.length > 0) {
+        try {
+          const checks = await Promise.all(
+            uniqueGroups.map(async (g) => {
+              try {
+                const mRes = await api.get('/api/user/models', {
+                  params: g === 'default' ? undefined : { group: g },
+                })
+                const list: string[] = Array.isArray(mRes?.data?.data)
+                  ? mRes.data.data
+                  : []
+                return { group: g, hasImage: list.some(isImageRelatedModel) }
+              } catch {
+                return { group: g, hasImage: false }
+              }
+            })
+          )
+          allowedGroupSet = new Set(
+            checks.filter((item) => item.hasImage).map((item) => item.group)
+          )
+          setImageCapableGroups(allowedGroupSet)
+        } catch {
+          setImageCapableGroups(null)
+        }
+      }
+
+      const candidateTokens =
+        allowedGroupSet && allowedGroupSet.size > 0
+          ? availableTokens.filter((item) =>
+              allowedGroupSet!.has((item.group || '').trim() || 'default')
+            )
+          : availableTokens
+
+      // 确定选中的令牌（优先选择含图片模型的分组）
+      let chosenToken = candidateTokens.find((item) => item.id === selectedTokenId)
       if (!chosenToken) {
-        chosenToken = availableTokens.find(
+        chosenToken = candidateTokens.find(
           (item) =>
             item.status === 1 &&
             (item.name.includes('无限画布') ||
@@ -238,8 +302,8 @@ export function PersistentCanvasView({ isVisible }: PersistentCanvasViewProps) {
       }
       if (!chosenToken) {
         chosenToken =
-          availableTokens.find((item) => item.status === 1) ||
-          availableTokens[0]
+          candidateTokens.find((item) => item.status === 1) ||
+          candidateTokens[0]
       }
 
       if (!chosenToken) {
@@ -327,11 +391,14 @@ export function PersistentCanvasView({ isVisible }: PersistentCanvasViewProps) {
     [tokens, selectedTokenId]
   )
 
-  // 将全部令牌按分组归并，仅显示分组名称
+  // 将全部令牌按分组归并，仅显示含图片相关模型的分组
   const groupOptions = useMemo(() => {
     const map = new Map<string, ApiKey>()
     for (const token of tokens) {
       const g = (token.group || '').trim() || 'default'
+      if (imageCapableGroups !== null && !imageCapableGroups.has(g)) {
+        continue
+      }
       const existing = map.get(g)
       if (!existing) {
         map.set(g, token)
@@ -356,7 +423,7 @@ export function PersistentCanvasView({ isVisible }: PersistentCanvasViewProps) {
       label: g === 'default' ? t('默认分组') : g,
       token,
     }))
-  }, [tokens, t])
+  }, [tokens, imageCapableGroups, t])
 
   // 当前激活的分组
   const currentGroup = useMemo(() => {
