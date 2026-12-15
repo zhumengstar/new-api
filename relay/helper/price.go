@@ -621,18 +621,48 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 					return fmt.Errorf("当前按次模型预估售价 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", fixedRev, rule.Price)
 				}
 			} else {
-				// 3. 按量付费用户命中按次通道时：结合缓存折算输入+保守输出核验实际预估营收 >= 通道成本
-				mRatio, _, _ := ratio_setting.GetModelRatio(originModel)
-				if mRatio <= 0 {
-					mRatio = 1.0
+				// 3. 按量付费用户命中按次通道时：
+				//    - 极小请求（如测试探活 < 500 tokens）严禁打入按次成本 >= $0.005 的渠道
+				//    - 优先按 tiered_expr 真实表达式 + 缓存命中折算收入，其次按 ratio 估算
+				//    - 输出使用保守折算（上限 500 tokens），且要求至少 5% 正毛利安全垫
+				if rawEstIn < 500 && rule.Price >= 0.005 {
+					return fmt.Errorf("极小输入请求 (%d tokens) 禁止调度到按次渠道 ($%.4f)，已拦截防亏本", rawEstIn, rule.Price)
 				}
-				compRatio := ratio_setting.GetCompletionRatio(originModel)
-				if compRatio <= 0 {
-					compRatio = 5.0
+				estUserRev := 0.0
+				tieredResolved := false
+				if billing_setting.GetBillingMode(billingModel) == billing_setting.BillingModeTieredExpr {
+					if exprStr, ok := billing_setting.GetBillingExpr(billingModel); ok && exprStr != "" {
+						exprHash := billingexpr.ExprHashString(exprStr)
+						cacheRatio := model.GetUserModelRecentCacheRatio(info.UserId, originModel)
+						cachedIn := int(float64(rawEstIn) * cacheRatio)
+						uncachedIn := rawEstIn - cachedIn
+						if uncachedIn < 0 {
+							uncachedIn = 0
+						}
+						if rawCost, _, err := billingexpr.RunExprByHash(exprStr, exprHash, billingexpr.TokenParams{
+							P:   float64(uncachedIn),
+							C:   float64(estOut),
+							CR:  float64(cachedIn),
+							Len: float64(rawEstIn),
+						}); err == nil && rawCost >= 0 {
+							estUserRev = (rawCost / 1_000_000.0) * gRatio
+							tieredResolved = true
+						}
+					}
 				}
-				estUserRev := ((float64(effectiveIn)*mRatio*2.0 + float64(estOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
-				if estUserRev < rule.Price*1.02 {
-					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", estUserRev, rule.Price)
+				if !tieredResolved {
+					mRatio, _, _ := ratio_setting.GetModelRatio(originModel)
+					if mRatio <= 0 {
+						mRatio = 1.0
+					}
+					compRatio := ratio_setting.GetCompletionRatio(originModel)
+					if compRatio <= 0 {
+						compRatio = 5.0
+					}
+					estUserRev = ((float64(effectiveIn)*mRatio*2.0 + float64(estOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
+				}
+				if estUserRev < rule.Price*1.05 {
+					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次保底阈值 ($%.4f)，已拦截防亏本", estUserRev, rule.Price*1.05)
 				}
 			}
 		}

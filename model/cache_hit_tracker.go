@@ -12,7 +12,7 @@ const (
 	userModelCacheTTL      = 5 * time.Minute
 	userModelCacheMaxItems = 4096
 	userModelCacheEMAAlpha = 0.6 // 新样本权重 0.6，快速响应缓存命中变化
-	cacheDiscountFactor    = 0.90
+	cacheDiscountFactor    = 0.95
 )
 
 type userModelCacheKey struct {

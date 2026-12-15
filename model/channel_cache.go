@@ -729,17 +729,17 @@ func resolveActualUserGroupRatioForRouting(userId int, group string) float64 {
 	return 0.30
 }
 
-// ConservativeUserAvgOutForRevenue 取用户真实平均输出的 50% 作为保守收入保底（限制在 [200, 2000] 之间）
+// ConservativeUserAvgOutForRevenue 取用户真实平均输出的 50% 作为保守收入保底（限制在 [150, 500] 之间，防止靠高估输出放行低输入请求导致按次亏本）
 func ConservativeUserAvgOutForRevenue(avgOut int) int {
 	if avgOut <= 0 {
-		return 250
-	}
-	v := avgOut / 2
-	if v < 200 {
 		return 200
 	}
-	if v > 2000 {
-		return 2000
+	v := avgOut / 2
+	if v < 150 {
+		return 150
+	}
+	if v > 500 {
+		return 500
 	}
 	return v
 }
@@ -871,8 +871,8 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 						}
 						continue
 					}
-					if !isUserPerCall && rule.Price > 0 && estUserRev < rule.Price*1.05 {
-						// 通用防亏兜底：即使用户未手动配置阈值或渠道未设严格阈值，按该请求实际倍率+缓存+平均输出算会亏本的按次渠道也不参与主路由
+					if !isUserPerCall && rule.Price > 0 && ((estimatedInputTokens < 500 && rule.Price >= 0.005) || estUserRev < rule.Price*1.05) {
+						// 通用防亏兜底：极小请求禁入按次渠道；按该请求实际倍率+缓存+保守输出算会亏本的按次渠道也不参与主路由
 						continue
 					}
 					estCost = rule.Price
