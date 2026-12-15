@@ -698,7 +698,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, meta, groupRatioInfo)
 	} else if !usePrice && isDefaultImageModel(billingModelName, info) {
 		if _, hasRatio, _ := ratio_setting.GetModelRatio(billingModelName); !hasRatio {
-			modelPrice = 0.01
+			modelPrice = 0.1
 			usePrice = true
 		}
 	}
