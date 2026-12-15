@@ -33,11 +33,9 @@ func TestWriteTinyPromptProbeResponseFormats(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
 		info := &relaycommon.RelayInfo{
-			RelayFormat: tc.format,
-			RequestMeta: relaycommon.RequestMeta{
-				OriginModelName: "gemini-4-neon",
-				IsStream:        tc.stream,
-			},
+			RelayFormat:     tc.format,
+			OriginModelName: "gemini-4-neon",
+			IsStream:        tc.stream,
 		}
 		usage := writeTinyPromptProbeResponse(c, info, 3)
 		if w.Code != http.StatusOK {
