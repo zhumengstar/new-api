@@ -31,7 +31,7 @@ func TestEstimateRequestTokenForGeminiGroupWhenCountTokenDisabled(t *testing.T) 
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Set(constant.ContextKeyOriginalModel, "gemini-4-neon")
+	c.Set(string(constant.ContextKeyOriginalModel), "gemini-4-neon")
 
 	longText := strings.Repeat("hello world context token test ", 500)
 	req := &dto.GeminiChatRequest{
