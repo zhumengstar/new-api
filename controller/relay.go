@@ -37,42 +37,138 @@ import (
 
 const (
 	tinyPromptProbeMaxTokens    = 10
-	tinyPromptProbeMaxPerMinute = 5
+	tinyPromptProbeMaxPerMinute = 1
+	tinyPromptProbeReplyText    = "当前服务运行正常，请勿高频探活。"
 )
 
-// checkTinyPromptProbeRateLimit blocks high-frequency health-check probes
-// (prompt_tokens <= 10, >10 req/min per non-admin user) before channel selection
-// so probe floods never hit upstream channels.
-func checkTinyPromptProbeRateLimit(c *gin.Context, relayInfo *relaycommon.RelayInfo, promptTokens int) *types.NewAPIError {
+// shouldShortCircuitTinyPromptProbe 判断极小输入高频探活请求是否需要本地直接返回并扣费：
+// 同一非管理员用户 1 分钟内最多真实放行 1 次到上游，其余探活直接本地返回提示并正常扣费，不消耗上游资源。
+func shouldShortCircuitTinyPromptProbe(c *gin.Context, relayInfo *relaycommon.RelayInfo, promptTokens int) bool {
 	if relayInfo == nil || relayInfo.UserId <= 0 || promptTokens <= 0 || promptTokens > tinyPromptProbeMaxTokens {
-		return nil
+		return false
 	}
 	if c.GetInt("role") >= common.RoleAdminUser {
-		return nil
+		return false
 	}
 	if !common.RedisEnabled || common.RDB == nil {
-		return nil
+		return false
 	}
 	ctx := c.Request.Context()
 	key := fmt.Sprintf("rateLimit:tinyProbe:%d", relayInfo.UserId)
 	cnt, err := common.RDB.Incr(ctx, key).Result()
 	if err != nil {
-		return nil
+		return false
 	}
 	if cnt == 1 {
 		common.RDB.Expire(ctx, key, time.Minute)
 	}
 	if cnt > tinyPromptProbeMaxPerMinute {
-		logger.LogWarn(c, fmt.Sprintf("TINY_PROMPT_PROBE_BLOCKED: user=%d model=%s prompt_tokens=%d rpm_1m=%d",
+		logger.LogWarn(c, fmt.Sprintf("TINY_PROMPT_PROBE_SHORT_CIRCUIT: user=%d model=%s prompt_tokens=%d rpm_1m=%d",
 			relayInfo.UserId, relayInfo.OriginModelName, promptTokens, cnt))
-		return types.NewError(
-			fmt.Errorf("高频探活请求已被拦截（极小输入 %d tokens，当前分钟已达 %d/%d 次）", promptTokens, cnt, tinyPromptProbeMaxPerMinute),
-			types.ErrorCode("rate_limit_exceeded"),
-			types.ErrOptionWithStatusCode(http.StatusTooManyRequests),
-			types.ErrOptionWithSkipRetry(),
-		)
+		return true
 	}
-	return nil
+	return false
+}
+
+// writeTinyPromptProbeResponse 按客户端请求协议（Gemini/Claude/OpenAI，流式/非流式）返回正常的礼貌文字响应
+func writeTinyPromptProbeResponse(c *gin.Context, relayInfo *relaycommon.RelayInfo, promptTokens int) *dto.Usage {
+	const completionTokens = 16
+	usage := &dto.Usage{
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      promptTokens + completionTokens,
+	}
+	modelName := relayInfo.OriginModelName
+	if modelName == "" {
+		modelName = "gemini-3-flash"
+	}
+
+	switch relayInfo.RelayFormat {
+	case types.RelayFormatGemini:
+		payload := map[string]any{
+			"candidates": []map[string]any{
+				{
+					"content": map[string]any{
+						"parts": []map[string]any{{"text": tinyPromptProbeReplyText}},
+						"role":  "model",
+					},
+					"finishReason": "STOP",
+					"index":        0,
+				},
+			},
+			"usageMetadata": map[string]any{
+				"promptTokenCount":     promptTokens,
+				"candidatesTokenCount": completionTokens,
+				"totalTokenCount":      promptTokens + completionTokens,
+			},
+			"modelVersion": modelName,
+		}
+		if relayInfo.IsStream {
+			helper.SetEventStreamHeaders(c)
+			raw, _ := json.Marshal(payload)
+			c.Status(http.StatusOK)
+			_, _ = c.Writer.WriteString("data: " + string(raw) + "\n\n")
+			c.Writer.Flush()
+		} else {
+			c.JSON(http.StatusOK, payload)
+		}
+	case types.RelayFormatClaude:
+		msgId := fmt.Sprintf("msg_%s", common.GetUUID())
+		if relayInfo.IsStream {
+			helper.SetEventStreamHeaders(c)
+			c.Status(http.StatusOK)
+			ev1, _ := json.Marshal(map[string]any{"type": "message_start", "message": map[string]any{"id": msgId, "type": "message", "role": "assistant", "model": modelName, "usage": map[string]any{"input_tokens": promptTokens, "output_tokens": 0}}})
+			ev2, _ := json.Marshal(map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}})
+			ev3, _ := json.Marshal(map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": tinyPromptProbeReplyText}})
+			ev4, _ := json.Marshal(map[string]any{"type": "content_block_stop", "index": 0})
+			ev5, _ := json.Marshal(map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": "end_turn"}, "usage": map[string]any{"output_tokens": completionTokens}})
+			_, _ = c.Writer.WriteString("event: message_start\ndata: " + string(ev1) + "\n\n" +
+				"event: content_block_start\ndata: " + string(ev2) + "\n\n" +
+				"event: content_block_delta\ndata: " + string(ev3) + "\n\n" +
+				"event: content_block_stop\ndata: " + string(ev4) + "\n\n" +
+				"event: message_delta\ndata: " + string(ev5) + "\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			c.Writer.Flush()
+		} else {
+			c.JSON(http.StatusOK, map[string]any{
+				"id":          msgId,
+				"type":        "message",
+				"role":        "assistant",
+				"model":       modelName,
+				"stop_reason": "end_turn",
+				"content":     []map[string]any{{"type": "text", "text": tinyPromptProbeReplyText}},
+				"usage": map[string]any{
+					"input_tokens":  promptTokens,
+					"output_tokens": completionTokens,
+				},
+			})
+		}
+	default:
+		reqId := fmt.Sprintf("chatcmpl-%s", common.GetUUID())
+		nowUnix := time.Now().Unix()
+		if relayInfo.IsStream {
+			helper.SetEventStreamHeaders(c)
+			c.Status(http.StatusOK)
+			chunk1, _ := json.Marshal(map[string]any{
+				"id": reqId, "object": "chat.completion.chunk", "created": nowUnix, "model": modelName,
+				"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "content": tinyPromptProbeReplyText}, "finish_reason": nil}},
+			})
+			chunk2, _ := json.Marshal(map[string]any{
+				"id": reqId, "object": "chat.completion.chunk", "created": nowUnix, "model": modelName,
+				"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": promptTokens, "completion_tokens": completionTokens, "total_tokens": promptTokens + completionTokens},
+			})
+			_, _ = c.Writer.WriteString("data: " + string(chunk1) + "\n\ndata: " + string(chunk2) + "\n\ndata: [DONE]\n\n")
+			c.Writer.Flush()
+		} else {
+			c.JSON(http.StatusOK, map[string]any{
+				"id": reqId, "object": "chat.completion", "created": nowUnix, "model": modelName,
+				"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": tinyPromptProbeReplyText}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": promptTokens, "completion_tokens": completionTokens, "total_tokens": promptTokens + completionTokens},
+			})
+		}
+	}
+	return usage
 }
 
 func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
@@ -220,11 +316,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	relayInfo.SetEstimatePromptTokens(tokens)
 
-	if probeErr := checkTinyPromptProbeRateLimit(c, relayInfo, tokens); probeErr != nil {
-		newAPIError = probeErr
-		return
-	}
-
 	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
 	if err != nil {
 		newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
@@ -240,6 +331,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			return
 		}
+	}
+
+	if shouldShortCircuitTinyPromptProbe(c, relayInfo, tokens) {
+		probeUsage := writeTinyPromptProbeResponse(c, relayInfo, tokens)
+		service.PostTextConsumeQuota(c, relayInfo, probeUsage, []string{"高频探活本地正常返回，1分钟限1次上游，请勿高频探活"})
+		return
 	}
 
 	defer func() {
