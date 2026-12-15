@@ -37,8 +37,7 @@ func TestResolveGemini4NeonFirstByteTimeout(t *testing.T) {
 		c.Set("retry_count", tc.retry)
 
 		info := &relaycommon.RelayInfo{
-			OriginModelName:   tc.model,
-			UpstreamModelName: tc.model,
+			OriginModelName: tc.model,
 			ChannelMeta: &relaycommon.ChannelMeta{
 				ChannelId: tc.chId,
 			},
