@@ -109,3 +109,48 @@ func TestChannelModelGranularLatencyPenalty(t *testing.T) {
 		t.Fatalf("expected >0.008 latency penalty for 82s neon model, got %.4f", penNeon)
 	}
 }
+
+func TestDynamicPolicyMetaControllerAdaptsToLossesAndBlocks(t *testing.T) {
+	resetAdaptiveEstimatorsForTest()
+
+	z0, m0, c0 := GetDynamicPolicyParams("gemini-4-argon")
+	// 注入亏损样本，二阶元控制器必须自动收紧分位数、抬高安全垫与 CVaR 权重
+	for i := 0; i < 8; i++ {
+		ObserveSettledProfitOutcome("gemini-4-argon", 0.015, 0.025)
+	}
+	zLoss, mLoss, cLoss := GetDynamicPolicyParams("gemini-4-argon")
+	if zLoss >= z0 {
+		t.Fatalf("expected tighter quantileZ after losses: z0=%.4f zLoss=%.4f", z0, zLoss)
+	}
+	if mLoss <= m0 || cLoss <= c0 {
+		t.Fatalf("expected higher margin & cvar after losses: m=(%.4f->%.4f) c=(%.4f->%.4f)", m0, mLoss, c0, cLoss)
+	}
+
+	// 零亏损且防亏拦截率高时，应适度放宽分位与安全垫以抢回利润单
+	resetAdaptiveEstimatorsForTest()
+	for i := 0; i < 20; i++ {
+		ObserveCostGuardBlock("gemini-4-neon")
+	}
+	zBlk, mBlk, _ := GetDynamicPolicyParams("gemini-4-neon")
+	if zBlk <= z0 || mBlk >= m0 {
+		t.Fatalf("expected relaxed params under zero loss + high block rate: z=(%.4f->%.4f) m=(%.4f->%.4f)", z0, zBlk, m0, mBlk)
+	}
+}
+
+func TestBetaPosteriorAdaptiveForgettingOnConsecutiveFails(t *testing.T) {
+	resetAdaptiveEstimatorsForTest()
+
+	for i := 0; i < 20; i++ {
+		ObserveChannelModelOutcome(588, "gemini-4-neon", true)
+	}
+	pHealthy := ChannelSuccessProbabilityPosterior(588, "gemini-4-neon")
+
+	// 突发连续 5 次失败触发加速遗忘 (gamma=0.880)，必须迅速拉低成功率后验
+	for i := 0; i < 5; i++ {
+		ObserveChannelModelOutcome(588, "gemini-4-neon", false)
+	}
+	pBurst := ChannelSuccessProbabilityPosterior(588, "gemini-4-neon")
+	if pBurst >= pHealthy-0.15 {
+		t.Fatalf("expected rapid posterior drop under consecutive fails: healthy=%.4f burst=%.4f", pHealthy, pBurst)
+	}
+}

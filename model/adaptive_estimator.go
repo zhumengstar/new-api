@@ -355,15 +355,16 @@ func PredictConservativeOutputTokens(userId int, modelName string, feat RequestO
 		w := nf / (nf + 5.0)
 		sigmaHat = math.Sqrt(w*obsVar + (1.0-w)*priorVar)
 	}
-	// LogNormal 第 25 百分位（z_0.25 = -0.6745）
-	ebLogQ25 := muHat - 0.6745*sigmaHat
+	// 动态分位数 z_p（由二阶元控制器按近期亏损率与拦截率自适应微调，默认 P25: -0.6745）
+	quantileZ, _, _ := GetDynamicPolicyParams(modelName)
+	ebLogQ := muHat + quantileZ*sigmaHat
 
 	// 融合 Pinball 条件分位数回归（根据 tools/thinking/stream/input 结构动态调节）
 	condWeight := 0.25
 	if pinballSamples >= 20 {
 		condWeight = 0.45
 	}
-	blendedLog := (1.0-condWeight)*ebLogQ25 + condWeight*pinballPred
+	blendedLog := (1.0-condWeight)*ebLogQ + condWeight*pinballPred
 	pred := int(math.Exp(blendedLog))
 
 	if feat.MaxTokens > 0 && pred > feat.MaxTokens {
@@ -382,9 +383,10 @@ func PredictConservativeOutputTokens(userId int, modelName string, feat RequestO
 // ============================================================================
 
 type betaHealthState struct {
-	alpha     float64
-	beta      float64
-	updatedAt int64
+	alpha            float64
+	beta             float64
+	consecutiveFails int
+	updatedAt        int64
 }
 
 type channelModelKey struct {
@@ -398,12 +400,13 @@ var (
 )
 
 const (
-	betaDecayGamma = 0.992
-	betaPriorAlpha = 4.0
-	betaPriorBeta  = 1.0
+	betaDecayNormalGamma = 0.992
+	betaDecayBurstGamma  = 0.880 // 连续报错 >=2 次时加速遗忘旧成功历史，秒级让出流量
+	betaPriorAlpha       = 4.0
+	betaPriorBeta        = 1.0
 )
 
-// ObserveChannelModelOutcome 记录 (channelId, modelName) 单次上游成败，衰减更新 Beta 后验。
+// ObserveChannelModelOutcome 记录 (channelId, modelName) 单次上游成败，采用自适应遗忘因子更新 Beta 后验。
 func ObserveChannelModelOutcome(channelId int, modelName string, success bool) {
 	if channelId <= 0 || modelName == "" {
 		return
@@ -420,8 +423,17 @@ func ObserveChannelModelOutcome(channelId int, modelName string, success bool) {
 		st = &betaHealthState{alpha: betaPriorAlpha, beta: betaPriorBeta}
 		betaHealthMap[key] = st
 	}
-	st.alpha *= betaDecayGamma
-	st.beta *= betaDecayGamma
+	if success {
+		st.consecutiveFails = 0
+	} else {
+		st.consecutiveFails++
+	}
+	gamma := betaDecayNormalGamma
+	if st.consecutiveFails >= 2 {
+		gamma = betaDecayBurstGamma
+	}
+	st.alpha *= gamma
+	st.beta *= gamma
 	if st.alpha < 0.5 {
 		st.alpha = 0.5
 	}
@@ -497,6 +509,114 @@ func resetAdaptiveEstimatorsForTest() {
 	chModelLatencyMu.Lock()
 	chModelLatencyMap = make(map[channelModelKey]*channelModelLatencyState)
 	chModelLatencyMu.Unlock()
+
+	policyMetaMu.Lock()
+	policyMetaMap = make(map[string]*policyMetaState)
+	policyMetaMu.Unlock()
+}
+
+// ============================================================================
+// 第 6 层：二阶自适应利润最大化元控制器（动态微调分位点 z、安全垫、CVaR 权重）
+// ============================================================================
+
+type policyMetaState struct {
+	ewmaLossRate  float64 // EWMA 亏损请求比例
+	ewmaBlockRate float64 // EWMA 防亏拦截比例
+	samples       int64
+	updatedAt     int64
+}
+
+var (
+	policyMetaMu  sync.RWMutex
+	policyMetaMap = make(map[string]*policyMetaState)
+)
+
+// ObserveSettledProfitOutcome 根据每笔真实结算的营收与成本，动态反馈调节该模型族的风险因子。
+func ObserveSettledProfitOutcome(modelName string, revUSD float64, costUSD float64) {
+	if modelName == "" || costUSD <= 0 {
+		return
+	}
+	family := normalizeModelFamily(modelName)
+	lossIndicator := 0.0
+	if revUSD < costUSD {
+		lossIndicator = 1.0
+	}
+	now := time.Now().Unix()
+
+	policyMetaMu.Lock()
+	defer policyMetaMu.Unlock()
+
+	st, ok := policyMetaMap[family]
+	if !ok {
+		st = &policyMetaState{}
+		policyMetaMap[family] = st
+	}
+	const alphaLoss = 0.06
+	st.ewmaLossRate = (1.0-alphaLoss)*st.ewmaLossRate + alphaLoss*lossIndicator
+	st.ewmaBlockRate = (1.0 - 0.03) * st.ewmaBlockRate
+	st.samples++
+	st.updatedAt = now
+}
+
+// ObserveCostGuardBlock 记录一次防亏拦截事件，用于评估门禁是否过紧。
+func ObserveCostGuardBlock(modelName string) {
+	if modelName == "" {
+		return
+	}
+	family := normalizeModelFamily(modelName)
+	now := time.Now().Unix()
+
+	policyMetaMu.Lock()
+	defer policyMetaMu.Unlock()
+
+	st, ok := policyMetaMap[family]
+	if !ok {
+		st = &policyMetaState{}
+		policyMetaMap[family] = st
+	}
+	st.ewmaBlockRate = (1.0-0.05)*st.ewmaBlockRate + 0.05*1.0
+	st.updatedAt = now
+}
+
+// GetDynamicPolicyParams 返回该模型族当前自适应调整后的 (quantileZ, safetyMargin, cvarWeight)：
+// - 近期出现亏损时自动收紧分位数（向 P10）、抬高安全垫与 CVaR 尾部惩罚；
+// - 零亏损且拦截率较高时适度放宽分位（最高 P33）与安全垫，释放更多利润订单。
+func GetDynamicPolicyParams(modelName string) (quantileZ float64, safetyMargin float64, cvarWeight float64) {
+	family := normalizeModelFamily(modelName)
+
+	policyMetaMu.RLock()
+	st, ok := policyMetaMap[family]
+	var lossRate, blockRate float64
+	if ok {
+		lossRate = st.ewmaLossRate
+		blockRate = st.ewmaBlockRate
+	}
+	policyMetaMu.RUnlock()
+
+	// 1. 输出分位点 z_p：默认 -0.6745 (P25)，亏损时收紧至 -1.2816 (P10)，零亏损高拦截时放宽至 -0.45 (P33)
+	quantileZ = -0.6745 - 12.0*lossRate + 0.35*math.Max(0, blockRate-0.10)*(1.0-math.Min(1.0, lossRate*50.0))
+	if quantileZ < -1.2816 {
+		quantileZ = -1.2816
+	} else if quantileZ > -0.45 {
+		quantileZ = -0.45
+	}
+
+	// 2. 正毛利安全垫：默认 1.03，亏损时最高升至 1.12，零亏损高拦截时最低放宽至 1.015
+	safetyMargin = 1.03 + 2.5*lossRate - 0.02*math.Max(0, blockRate-0.15)*(1.0-math.Min(1.0, lossRate*50.0))
+	if safetyMargin < 1.015 {
+		safetyMargin = 1.015
+	} else if safetyMargin > 1.12 {
+		safetyMargin = 1.12
+	}
+
+	// 3. CVaR 尾部风险权重：默认 0.35，亏损时最高升至 0.85
+	cvarWeight = 0.35 + 10.0*lossRate
+	if cvarWeight < 0.25 {
+		cvarWeight = 0.25
+	} else if cvarWeight > 0.85 {
+		cvarWeight = 0.85
+	}
+	return quantileZ, safetyMargin, cvarWeight
 }
 
 // ============================================================================

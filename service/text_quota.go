@@ -813,6 +813,12 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		}
 	}
 
+	if ch, chErr := model.CacheGetChannel(relayInfo.GetChannelID()); chErr == nil && ch != nil {
+		actualCostUSD := model.EstimateChannelRequestCostUSD(ch, relayInfo.UsingGroup, relayInfo.GetOriginModelName(), summary.PromptTokens, summary.CompletionTokens)
+		actualRevUSD := float64(summary.Quota) / common.QuotaPerUnit
+		model.ObserveSettledProfitOutcome(relayInfo.GetOriginModelName(), actualRevUSD, actualCostUSD)
+	}
+
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.GetChannelID(),
 		PromptTokens:     summary.PromptTokens,

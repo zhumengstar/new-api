@@ -882,6 +882,7 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 				estMeanRev = tieredMeanRev
 			}
 		}
+		_, dynSafetyMargin, dynCVaRWeight := GetDynamicPolicyParams(modelName)
 		userPerCallPrice, isUserPerCall := ResolveUserModelPerCallPrice(userId, userPriceGroup, modelName)
 
 		for _, chId := range channels {
@@ -916,19 +917,19 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 								allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
 								continue
 							}
-							if !isUserPerCall && effCallPrice > 0 && estUserRev >= effCallPrice*1.03 {
+							if !isUserPerCall && effCallPrice > 0 && estUserRev >= effCallPrice*dynSafetyMargin {
 								breakEvenPerCallFallback = append(breakEvenPerCallFallback, costCandidate{chId: chId, cost: effCallPrice})
 							}
 							continue
 						}
 					} else if hasUserThreshold && effectiveInputForRouting < effUserThresh {
-						if isUserPerCall || effCallPrice <= 0 || estUserRev >= effCallPrice*1.05 {
+						if isUserPerCall || effCallPrice <= 0 || estUserRev >= effCallPrice*dynSafetyMargin {
 							nonStrictPerCallFallback = append(nonStrictPerCallFallback, chId)
 						}
 						continue
 					}
-					if !isUserPerCall && effCallPrice > 0 && ((estimatedInputTokens < 500 && effCallPrice >= 0.005) || estUserRev < effCallPrice*1.05) {
-						// 通用防亏兜底：极小请求禁入按次渠道；按该请求实际倍率+缓存+保守输出算会亏本的按次渠道也不参与主路由
+					if !isUserPerCall && effCallPrice > 0 && ((estimatedInputTokens < 500 && effCallPrice >= 0.005) || estUserRev < effCallPrice*dynSafetyMargin) {
+						// 通用防亏兜底：极小请求禁入按次渠道；按该请求实际倍率+缓存+动态保守分位算会亏本的按次渠道也不参与主路由
 						continue
 					}
 					estCost = effCallPrice
@@ -997,7 +998,7 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 				}
 				cvarTailLoss := 0.0
 				if !isUserPerCall && item.cost > estUserRev {
-					cvarTailLoss = 0.35 * (item.cost - estUserRev)
+					cvarTailLoss = dynCVaRWeight * (item.cost - estUserRev)
 				}
 				retryAndDropOppCost := (1.0 - prob) * (0.002 + 0.15*math.Max(0, revForOpp))
 				latencyOppCost := GetChannelModelLatencyPenaltyUSD(item.chId, modelName)
