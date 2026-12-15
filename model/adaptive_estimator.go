@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// EstimateTieredUserRevenueUSDHook 由上层（relay/helper）在 init() 中注入，
+// 使路由层也能在不产生循环依赖的前提下直接调用 tiered_expr 精确计算用户营收。
+var EstimateTieredUserRevenueUSDHook func(modelName string, rawIn int, cacheRatio float64, outTokens int, groupRatio float64) (float64, bool)
+
 // RequestOutputFeatures 描述单次请求影响输出长度和成本的结构特征。
 type RequestOutputFeatures struct {
 	HasTools       bool
@@ -489,4 +493,187 @@ func resetAdaptiveEstimatorsForTest() {
 	betaHealthMu.Lock()
 	betaHealthMap = make(map[channelModelKey]*betaHealthState)
 	betaHealthMu.Unlock()
+
+	chModelLatencyMu.Lock()
+	chModelLatencyMap = make(map[channelModelKey]*channelModelLatencyState)
+	chModelLatencyMu.Unlock()
+}
+
+// ============================================================================
+// 第 5 层：(渠道, 模型) 粒度延迟分布 + 启动 DB 2 小时冷启动预热
+// ============================================================================
+
+type channelModelLatencyState struct {
+	emaMs        float64
+	samples      int64
+	slowTimeouts int
+	updatedAt    int64
+}
+
+var (
+	chModelLatencyMu  sync.RWMutex
+	chModelLatencyMap = make(map[channelModelKey]*channelModelLatencyState)
+)
+
+// ObserveChannelModelLatency 记录 (channelId, modelName) 粒度的实际耗时与慢超时事件。
+func ObserveChannelModelLatency(channelId int, modelName string, durationMs int64, isSlowTimeout bool) {
+	if channelId <= 0 || modelName == "" || durationMs <= 0 {
+		return
+	}
+	family := normalizeModelFamily(modelName)
+	key := channelModelKey{channelId: channelId, family: family}
+	now := time.Now().Unix()
+
+	chModelLatencyMu.Lock()
+	defer chModelLatencyMu.Unlock()
+
+	st, ok := chModelLatencyMap[key]
+	if !ok {
+		st = &channelModelLatencyState{emaMs: float64(durationMs)}
+		chModelLatencyMap[key] = st
+	} else {
+		st.emaMs = st.emaMs*0.80 + float64(durationMs)*0.20
+	}
+	st.samples++
+	if isSlowTimeout {
+		st.slowTimeouts++
+	} else if st.slowTimeouts > 0 && durationMs < 25000 {
+		st.slowTimeouts--
+	}
+	st.updatedAt = now
+}
+
+// GetChannelModelLatencyPenaltyUSD 返回 (channelId, modelName) 粒度的延迟机会成本（USD）：
+// 基准 12s 以内 0 惩罚；超过 12s 每慢 10s 惩罚 $0.0015（上限 $0.015），样本不足时回退渠道级延迟。
+func GetChannelModelLatencyPenaltyUSD(channelId int, modelName string) float64 {
+	if channelId <= 0 {
+		return 0
+	}
+	family := normalizeModelFamily(modelName)
+	key := channelModelKey{channelId: channelId, family: family}
+
+	chModelLatencyMu.RLock()
+	st, ok := chModelLatencyMap[key]
+	var emaMs float64
+	var samples int64
+	var timeouts int
+	if ok {
+		emaMs = st.emaMs
+		samples = st.samples
+		timeouts = st.slowTimeouts
+	}
+	chModelLatencyMu.RUnlock()
+
+	if !ok || samples < 3 {
+		return GetChannelLatencyPenaltyUSD(channelId)
+	}
+	penalty := 0.0
+	if emaMs > 12000 {
+		penalty = ((emaMs - 12000.0) / 10000.0) * 0.0015
+		if penalty > 0.015 {
+			penalty = 0.015
+		}
+	}
+	if timeouts > 0 {
+		penalty += float64(timeouts) * 0.0025
+		if penalty > 0.025 {
+			penalty = 0.025
+		}
+	}
+	return penalty
+}
+
+var warmupEstimatorsOnce sync.Once
+
+// WarmupAdaptiveEstimatorsFromDB 启动时异步从近 2 小时生产日志预热数学预估器，消除蓝绿发布后的冷启动盲区。
+func WarmupAdaptiveEstimatorsFromDB() {
+	if LOG_DB == nil {
+		return
+	}
+	warmupEstimatorsOnce.Do(func() {
+		go func() {
+			cutoff := time.Now().Unix() - 2*3600
+
+			// 1. 预热 (user, model) 与全局模型对数正态输出先验
+			type outRow struct {
+				UserId    int     `gorm:"column:user_id"`
+				ModelName string  `gorm:"column:model_name"`
+				Cnt       int64   `gorm:"column:cnt"`
+				LogMean   float64 `gorm:"column:log_mean"`
+			}
+			var outRows []outRow
+			_ = LOG_DB.Table("logs").
+				Select("user_id, model_name, COUNT(*) AS cnt, AVG(LN(GREATEST(completion_tokens, 1))) AS log_mean").
+				Where("type = ? AND completion_tokens > 0 AND created_at >= ?", LogTypeConsume, cutoff).
+				Group("user_id, model_name").
+				Having("COUNT(*) >= 3").
+				Scan(&outRows).Error
+			if len(outRows) > 0 {
+				now := time.Now().Unix()
+				outputPredictorMu.Lock()
+				for _, r := range outRows {
+					fam := normalizeModelFamily(r.ModelName)
+					uk := logOutKey{userId: r.UserId, family: fam}
+					if _, exists := userModelLogOutStats[uk]; !exists {
+						userModelLogOutStats[uk] = &userModelLogOutState{
+							logMean: r.LogMean, logVar: 0.55, samples: r.Cnt, updatedAt: now,
+						}
+					}
+					if _, exists := globalLogOutStats[fam]; !exists {
+						globalLogOutStats[fam] = &userModelLogOutState{
+							logMean: r.LogMean, logVar: 0.55, samples: r.Cnt, updatedAt: now,
+						}
+					}
+				}
+				outputPredictorMu.Unlock()
+			}
+
+			// 2. 预热 (channel, model) Beta 成功率后验与延迟均值
+			type chRow struct {
+				ChannelId int     `gorm:"column:channel_id"`
+				ModelName string  `gorm:"column:model_name"`
+				OkCnt     int64   `gorm:"column:ok_cnt"`
+				ErrCnt    int64   `gorm:"column:err_cnt"`
+				AvgSec    float64 `gorm:"column:avg_sec"`
+			}
+			var chRows []chRow
+			_ = LOG_DB.Table("logs").
+				Select("channel_id, model_name, "+
+					"SUM(CASE WHEN type = ? THEN 1 ELSE 0 END) AS ok_cnt, "+
+					"SUM(CASE WHEN type = ? THEN 1 ELSE 0 END) AS err_cnt, "+
+					"COALESCE(AVG(CASE WHEN type = ? AND use_time > 0 THEN use_time ELSE NULL END), 0) AS avg_sec",
+					LogTypeConsume, LogTypeError, LogTypeConsume).
+				Where("channel_id > 0 AND model_name != '' AND type IN (?) AND created_at >= ?", []int{LogTypeConsume, LogTypeError}, cutoff).
+				Group("channel_id, model_name").
+				Scan(&chRows).Error
+			if len(chRows) > 0 {
+				now := time.Now().Unix()
+				betaHealthMu.Lock()
+				chModelLatencyMu.Lock()
+				for _, r := range chRows {
+					fam := normalizeModelFamily(r.ModelName)
+					key := channelModelKey{channelId: r.ChannelId, family: fam}
+					tot := float64(r.OkCnt + r.ErrCnt)
+					scale := 1.0
+					if tot > 40.0 {
+						scale = 40.0 / tot
+					}
+					a := betaPriorAlpha + float64(r.OkCnt)*scale
+					b := betaPriorBeta + float64(r.ErrCnt)*scale
+					if _, exists := betaHealthMap[key]; !exists {
+						betaHealthMap[key] = &betaHealthState{alpha: a, beta: b, updatedAt: now}
+					}
+					if r.OkCnt > 0 && r.AvgSec > 0 {
+						if _, exists := chModelLatencyMap[key]; !exists {
+							chModelLatencyMap[key] = &channelModelLatencyState{
+								emaMs: r.AvgSec * 1000.0, samples: r.OkCnt, updatedAt: now,
+							}
+						}
+					}
+				}
+				chModelLatencyMu.Unlock()
+				betaHealthMu.Unlock()
+			}
+		}()
+	})
 }

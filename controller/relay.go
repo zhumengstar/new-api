@@ -502,6 +502,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			model.RecordChannelRelayOutcome(channel.Id, true)
 			model.ObserveChannelModelOutcome(channel.Id, relayInfo.GetOriginModelName(), true)
 			model.RecordChannelRelayLatency(channel.Id, attemptDurationMs, false)
+			model.ObserveChannelModelLatency(channel.Id, relayInfo.GetOriginModelName(), attemptDurationMs, false)
 			model.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName(), relayInfo.GetUpstreamModelName())
 			service.RecordChannelModelSuccess(channel.Id, relayInfo.GetOriginModelName())
 			service.RecordChannelControlRequestMetric(c.Request.Context(), relayInfo.TokenGroup, true, int64(len(c.GetStringSlice("use_channel"))))
@@ -555,6 +556,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		if attemptDurationMs >= 60000 && !relayInfo.StreamContentSent {
 			model.RecordChannelRelayLatency(channel.Id, attemptDurationMs, true)
+			model.ObserveChannelModelLatency(channel.Id, relayInfo.GetOriginModelName(), attemptDurationMs, true)
 		}
 		if elapsed := time.Since(relayLoopStartedAt); elapsed >= maxRelayRetryElapsedBudget {
 			logger.LogInfo(c, fmt.Sprintf("request elapsed %.1fs >= %.0fs; skip channel retry due to insufficient remaining time", elapsed.Seconds(), maxRelayRetryElapsedBudget.Seconds()))

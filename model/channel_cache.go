@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"sort"
 	"strings"
@@ -42,6 +43,7 @@ func InitChannelCache() {
 		rebuildTaskAliasView()
 		return
 	}
+	WarmupAdaptiveEstimatorsFromDB()
 	newChannelId2channel := make(map[int]*Channel)
 	newChannel2advancedCustomConfig := make(map[int]*kitdto.AdvancedCustomConfig)
 	var channels []*Channel
@@ -351,7 +353,38 @@ func ResolveChannelModelCostRule(ch *Channel, group string, modelName string) *S
 	if !found || len(prof.ModelCostRules) == 0 {
 		return nil
 	}
-	return matchSourceModelCostRule(prof.ModelCostRules, ch.Id, group, modelName)
+	if rule := matchSourceModelCostRule(prof.ModelCostRules, ch.Id, group, modelName); rule != nil {
+		return rule
+	}
+	// 若请求模型未命中规则，检查渠道模型映射（如 gemini-4-argon -> gemini-4-carbon）后的真实上游模型名
+	if mappingStr := strings.TrimSpace(ch.GetModelMapping()); mappingStr != "" && mappingStr != "{}" {
+		var mappingMap map[string]string
+		if err := common.Unmarshal([]byte(mappingStr), &mappingMap); err == nil {
+			if mapped, ok := mappingMap[modelName]; ok && strings.TrimSpace(mapped) != "" && mapped != modelName {
+				return matchSourceModelCostRule(prof.ModelCostRules, ch.Id, group, strings.TrimSpace(mapped))
+			}
+		}
+	}
+	return nil
+}
+
+// ResolveChannelCostDiscountScale 获取渠道对应的进货折扣系数（如 0.8 代表充值 8 折，默认 1.0）。
+func ResolveChannelCostDiscountScale(ch *Channel) float64 {
+	if ch == nil || ch.BaseURL == nil || strings.TrimSpace(*ch.BaseURL) == "" {
+		return 1.0
+	}
+	profiles := GetCachedUpstreamSourceProfiles()
+	if len(profiles) == 0 {
+		return 1.0
+	}
+	cu := strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(*ch.BaseURL)), "http://"), "https://"), "/")
+	for k, p := range profiles {
+		pk := strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(k)), "http://"), "https://"), "/")
+		if pk == cu && p.CostDiscountScale > 0 {
+			return p.CostDiscountScale
+		}
+	}
+	return 1.0
 }
 
 func ResolveChannelPerCallMinInputTokens(ch *Channel, group string, modelName string) (int, bool, bool) {
@@ -379,24 +412,25 @@ func estimateModelRatioCostUSD(modelName string, estIn int, avgOut int, costRati
 	return ((float64(estIn)*inPricePer1M + float64(avgOut)*outPricePer1M) / 1_000_000.0) * costRatio
 }
 
-// EstimateChannelRequestCostUSD 通用估算指定渠道承接单次请求的成本（USD）。
+// EstimateChannelRequestCostUSD 通用估算指定渠道承接单次请求的真实美元成本（含进货折扣与模型映射）。
 // 统一覆盖 per_call / per_token / ratio 与默认倍率渠道，供路由器与通用防亏本护栏共享。
 func EstimateChannelRequestCostUSD(ch *Channel, group string, modelName string, estIn int, estOut int) float64 {
 	if ch == nil {
 		return 0
 	}
+	discount := ResolveChannelCostDiscountScale(ch)
 	rule := ResolveChannelModelCostRule(ch, group, modelName)
 	if rule != nil {
 		switch rule.Mode {
 		case "per_call":
-			return rule.Price
+			return rule.Price * discount
 		case "per_token":
-			return (float64(estIn)*rule.InputPrice + float64(estOut)*rule.OutputPrice) / 1_000_000.0
+			return ((float64(estIn)*rule.InputPrice + float64(estOut)*rule.OutputPrice) / 1_000_000.0) * discount
 		case "ratio":
-			return estimateModelRatioCostUSD(modelName, estIn, estOut, rule.CostRatio)
+			return estimateModelRatioCostUSD(modelName, estIn, estOut, rule.CostRatio) * discount
 		}
 	}
-	return estimateModelRatioCostUSD(modelName, estIn, estOut, resolveChannelEffectiveCostRatio(ch, group))
+	return estimateModelRatioCostUSD(modelName, estIn, estOut, resolveChannelEffectiveCostRatio(ch, group)) * discount
 }
 
 func conservativeOutputFloorForRouting(modelName string, avgOut int) int {
@@ -837,7 +871,17 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 		}
 		actualUserRatio := resolveActualUserGroupRatioForRouting(userId, userPriceGroup)
 		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, actualUserRatio)
+		if EstimateTieredUserRevenueUSDHook != nil {
+			if tieredSafeRev, ok := EstimateTieredUserRevenueUSDHook(modelName, calibratedInputTokens, GetUserModelConservativeCacheRatio(userId, modelName), conservativeFallbackOut, actualUserRatio); ok {
+				estUserRev = tieredSafeRev
+			}
+		}
 		estMeanRev := estimateModelRatioCostUSD(modelName, EffectiveInputTokensForCacheAwareRouting(userId, modelName, calibratedInputTokens), meanOut, actualUserRatio)
+		if EstimateTieredUserRevenueUSDHook != nil {
+			if tieredMeanRev, ok := EstimateTieredUserRevenueUSDHook(modelName, calibratedInputTokens, GetUserModelRecentCacheRatio(userId, modelName), meanOut, actualUserRatio); ok {
+				estMeanRev = tieredMeanRev
+			}
+		}
 		userPerCallPrice, isUserPerCall := ResolveUserModelPerCallPrice(userId, userPriceGroup, modelName)
 
 		for _, chId := range channels {
@@ -845,11 +889,13 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			if !ok {
 				continue
 			}
+			discount := ResolveChannelCostDiscountScale(ch)
 			rule := ResolveChannelModelCostRule(ch, group, modelName)
 			var estCost float64
 			if rule != nil {
 				switch rule.Mode {
 				case "per_call":
+					effCallPrice := rule.Price * discount
 					effUserThresh := userThreshold
 					if hasUserThreshold && minNormalRatio >= 0 {
 						effUserThresh = computeMultiStageThreshold(userThreshold, minNormalRatio)
@@ -865,36 +911,36 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 						if effectiveInputForRouting < effThresh {
 							// 若用户本身是按次付费且渠道单价严格低于用户售价，仍允许按最低成本比价；
 							// 若用户是按量付费，仅在无可用按量渠道时作为不亏钱兜底
-							if isUserPerCall && rule.Price > 0 && rule.Price < userPerCallPrice {
-								estCost = rule.Price
+							if isUserPerCall && effCallPrice > 0 && effCallPrice < userPerCallPrice {
+								estCost = effCallPrice
 								allowed = append(allowed, costCandidate{chId: chId, cost: estCost})
 								continue
 							}
-							if !isUserPerCall && rule.Price > 0 && estUserRev >= rule.Price*1.02 {
-								breakEvenPerCallFallback = append(breakEvenPerCallFallback, costCandidate{chId: chId, cost: rule.Price})
+							if !isUserPerCall && effCallPrice > 0 && estUserRev >= effCallPrice*1.03 {
+								breakEvenPerCallFallback = append(breakEvenPerCallFallback, costCandidate{chId: chId, cost: effCallPrice})
 							}
 							continue
 						}
 					} else if hasUserThreshold && effectiveInputForRouting < effUserThresh {
-						if isUserPerCall || rule.Price <= 0 || estUserRev >= rule.Price*1.05 {
+						if isUserPerCall || effCallPrice <= 0 || estUserRev >= effCallPrice*1.05 {
 							nonStrictPerCallFallback = append(nonStrictPerCallFallback, chId)
 						}
 						continue
 					}
-					if !isUserPerCall && rule.Price > 0 && ((estimatedInputTokens < 500 && rule.Price >= 0.005) || estUserRev < rule.Price*1.05) {
+					if !isUserPerCall && effCallPrice > 0 && ((estimatedInputTokens < 500 && effCallPrice >= 0.005) || estUserRev < effCallPrice*1.05) {
 						// 通用防亏兜底：极小请求禁入按次渠道；按该请求实际倍率+缓存+保守输出算会亏本的按次渠道也不参与主路由
 						continue
 					}
-					estCost = rule.Price
+					estCost = effCallPrice
 				case "per_token":
-					estCost = (float64(effectiveInputForRouting)*rule.InputPrice + float64(conservativeFallbackOut)*rule.OutputPrice) / 1_000_000.0
+					estCost = ((float64(effectiveInputForRouting)*rule.InputPrice + float64(conservativeFallbackOut)*rule.OutputPrice) / 1_000_000.0) * discount
 				case "ratio":
-					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, rule.CostRatio)
+					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, rule.CostRatio) * discount
 				default:
-					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, resolveChannelEffectiveCostRatio(ch, group))
+					estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, resolveChannelEffectiveCostRatio(ch, group)) * discount
 				}
 			} else {
-				estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, resolveChannelEffectiveCostRatio(ch, group))
+				estCost = estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, resolveChannelEffectiveCostRatio(ch, group)) * discount
 			}
 			// 按次付费用户硬性防亏损护栏（含 5% 安全垫）：任意渠道预估成本 >= 用户按次售价 * 0.95 时直接排除
 			// 效果：小请求自动走更便宜的按量渠道（利润最大化），大请求自动走更便宜的按次渠道（封顶防亏损）
@@ -934,61 +980,42 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			if len(poolToPick) == 0 {
 				poolToPick = demotedWebReverse
 			}
-			poolMinCost := poolToPick[0].cost
-			for _, item := range poolToPick[1:] {
-				if item.cost < poolMinCost {
-					poolMinCost = item.cost
-				}
-			}
-			// 在保证盈利的前提下，结合渠道历史响应速度（GetChannelLatencyPenaltyUSD）综合评分，
-			// 允许成本略高但速度更快、仍保持 >=15% 毛利的渠道进入第一梯队并优先被选中。
-			fastBandUSD := 0.003
-			if poolMinCost*0.15 > fastBandUSD {
-				fastBandUSD = poolMinCost * 0.15
-				if fastBandUSD > 0.005 {
-					fastBandUSD = 0.005
-				}
-			}
 			type scoredCandidate struct {
 				chId  int
 				score float64
 			}
 			scored := make([]scoredCandidate, 0, len(poolToPick))
 			for _, item := range poolToPick {
-				withinBase := item.cost <= poolMinCost+0.0005
-				withinFastBand := item.cost <= poolMinCost+fastBandUSD && (isUserPerCall || estUserRev >= item.cost*1.03)
-				if withinBase || withinFastBand {
-					// 第 4 层：Beta 后验成功率 × (期望毛利 - CVaR 尾部风险惩罚) - 延迟惩罚
-					prob := ChannelSuccessProbabilityPosterior(item.chId, modelName)
-					expMargin := estMeanRev - item.cost
-					if isUserPerCall {
-						expMargin = userPerCallPrice - item.cost
-					}
-					cvarTailLoss := 0.0
-					if !isUserPerCall && item.cost > estUserRev {
-						cvarTailLoss = 0.35 * (item.cost - estUserRev)
-					}
-					utility := prob*(expMargin-cvarTailLoss) - GetChannelLatencyPenaltyUSD(item.chId)
-					scored = append(scored, scoredCandidate{
-						chId:  item.chId,
-						score: -utility,
-					})
+				// 结合进货折扣、Beta 后验成功率、期望毛利、失败重试/掉单机会成本、(渠道,模型)延迟机会成本与 CVaR 尾部惩罚，
+				// 对全池候选取全局单位时间期望净收益最优者。
+				prob := ChannelSuccessProbabilityPosterior(item.chId, modelName)
+				revForOpp := estMeanRev
+				expMargin := estMeanRev - item.cost
+				if isUserPerCall {
+					revForOpp = userPerCallPrice
+					expMargin = userPerCallPrice - item.cost
 				}
+				cvarTailLoss := 0.0
+				if !isUserPerCall && item.cost > estUserRev {
+					cvarTailLoss = 0.35 * (item.cost - estUserRev)
+				}
+				retryAndDropOppCost := (1.0 - prob) * (0.002 + 0.15*math.Max(0, revForOpp))
+				latencyOppCost := GetChannelModelLatencyPenaltyUSD(item.chId, modelName)
+				utility := prob*expMargin - retryAndDropOppCost - latencyOppCost - cvarTailLoss
+				scored = append(scored, scoredCandidate{
+					chId:  item.chId,
+					score: -utility,
+				})
 			}
 			if len(scored) > 0 {
 				sort.SliceStable(scored, func(i, j int) bool {
 					return scored[i].score < scored[j].score
 				})
-				minScore := scored[0].score
 				out := make([]int, 0, len(scored))
 				for _, item := range scored {
-					if item.score <= minScore+0.0015 {
-						out = append(out, item.chId)
-					}
+					out = append(out, item.chId)
 				}
-				if len(out) > 0 {
-					return out
-				}
+				return out
 			}
 		}
 		if len(breakEvenPerCallFallback) > 0 {

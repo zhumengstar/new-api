@@ -92,3 +92,20 @@ func TestBetaPosteriorChannelHealth(t *testing.T) {
 		t.Fatalf("expected posterior after 10 failures < 0.40, got %.4f", pBad)
 	}
 }
+
+func TestChannelModelGranularLatencyPenalty(t *testing.T) {
+	resetAdaptiveEstimatorsForTest()
+
+	for i := 0; i < 5; i++ {
+		ObserveChannelModelLatency(574, "gemini-3-flash-preview", 4000, false)
+		ObserveChannelModelLatency(574, "gemini-4-neon", 82000, false)
+	}
+	penFlash := GetChannelModelLatencyPenaltyUSD(574, "gemini-3-flash-preview")
+	penNeon := GetChannelModelLatencyPenaltyUSD(574, "gemini-4-neon")
+	if penFlash != 0 {
+		t.Fatalf("expected 0 latency penalty for fast flash model, got %.4f", penFlash)
+	}
+	if penNeon <= 0.008 {
+		t.Fatalf("expected >0.008 latency penalty for 82s neon model, got %.4f", penNeon)
+	}
+}

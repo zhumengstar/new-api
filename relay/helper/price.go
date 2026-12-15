@@ -23,6 +23,35 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func init() {
+	model.EstimateTieredUserRevenueUSDHook = func(modelName string, rawIn int, cacheRatio float64, outTokens int, groupRatio float64) (float64, bool) {
+		billingModel := resolveBillingModelName(modelName)
+		if billing_setting.GetBillingMode(billingModel) != billing_setting.BillingModeTieredExpr {
+			return 0, false
+		}
+		exprStr, ok := billing_setting.GetBillingExpr(billingModel)
+		if !ok || exprStr == "" {
+			return 0, false
+		}
+		exprHash := billingexpr.ExprHashString(exprStr)
+		cachedIn := int(float64(rawIn) * cacheRatio)
+		uncachedIn := rawIn - cachedIn
+		if uncachedIn < 0 {
+			uncachedIn = 0
+		}
+		rawCost, _, err := billingexpr.RunExprByHash(exprStr, exprHash, billingexpr.TokenParams{
+			P:   float64(uncachedIn),
+			C:   float64(outTokens),
+			CR:  float64(cachedIn),
+			Len: float64(rawIn),
+		})
+		if err != nil || rawCost < 0 {
+			return 0, false
+		}
+		return (rawCost / 1_000_000.0) * groupRatio, true
+	}
+}
+
 func modelPriceNotConfiguredError(modelName string, userId int) error {
 	if model.IsAdmin(userId) {
 		return fmt.Errorf(
@@ -620,21 +649,23 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 			if billingModel == "" {
 				billingModel = originModel
 			}
+			discountScale := model.ResolveChannelCostDiscountScale(channel)
+			effectiveRulePrice := rule.Price * discountScale
 			if modelPrice, useFixedPrice := ratio_setting.GetModelPrice(billingModel, false); useFixedPrice && modelPrice > 0 {
 				fixedRev := modelPrice * gRatio
 				if info.ImageQuotaBeforeGroup > 0 {
 					fixedRev = (info.ImageQuotaBeforeGroup / common.QuotaPerUnit) * gRatio
 				}
-				if fixedRev < rule.Price*0.98 {
-					return fmt.Errorf("当前按次模型预估售价 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", fixedRev, rule.Price)
+				if fixedRev < effectiveRulePrice*0.98 {
+					return fmt.Errorf("当前按次模型预估售价 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", fixedRev, effectiveRulePrice)
 				}
 			} else {
 				// 3. 按量付费用户命中按次通道时：
 				//    - 极小请求（如测试探活 < 500 tokens）严禁打入按次成本 >= $0.005 的渠道
 				//    - 优先按 tiered_expr 真实表达式 + 保守缓存上界折算收入，其次按 ratio 估算
 				//    - 卡尔曼+P25 已吸收分词器与短输出方差，保底要求 3% 正毛利安全垫
-				if rawEstIn < 500 && rule.Price >= 0.005 {
-					return fmt.Errorf("极小输入请求 (%d tokens) 禁止调度到按次渠道 ($%.4f)，已拦截防亏本", rawEstIn, rule.Price)
+				if rawEstIn < 500 && effectiveRulePrice >= 0.005 {
+					return fmt.Errorf("极小输入请求 (%d tokens) 禁止调度到按次渠道 ($%.4f)，已拦截防亏本", rawEstIn, effectiveRulePrice)
 				}
 				estUserRev := 0.0
 				tieredResolved := false
@@ -669,8 +700,8 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 					}
 					estUserRev = ((float64(effectiveIn)*mRatio*2.0 + float64(estOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
 				}
-				if estUserRev < rule.Price*1.03 {
-					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次保底阈值 ($%.4f)，已拦截防亏本", estUserRev, rule.Price*1.03)
+				if estUserRev < effectiveRulePrice*1.03 {
+					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次保底阈值 ($%.4f)，已拦截防亏本", estUserRev, effectiveRulePrice*1.03)
 				}
 			}
 		}
