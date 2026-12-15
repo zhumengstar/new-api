@@ -20,6 +20,7 @@ func TestCheckUserPerMinuteRateLimitMemory(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		if !checkUserPerMinuteRateLimit(c, testUserId, 3) {
 			t.Fatalf("request %d within 3 RPM limit should pass", i+1)
 		}
@@ -27,6 +28,7 @@ func TestCheckUserPerMinuteRateLimitMemory(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	if checkUserPerMinuteRateLimit(c, testUserId, 3) {
 		t.Fatalf("4th request exceeding 3 RPM limit should be blocked")
 	}
