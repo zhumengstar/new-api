@@ -729,11 +729,11 @@ func resolveActualUserGroupRatioForRouting(userId int, group string) float64 {
 	return 0.30
 }
 
-func conservativeUserAvgOutForRevenue(avgOut int) int {
+// ConservativeUserAvgOutForRevenue 取用户真实平均输出的 50% 作为保守收入保底（限制在 [200, 2000] 之间）
+func ConservativeUserAvgOutForRevenue(avgOut int) int {
 	if avgOut <= 0 {
 		return 250
 	}
-	// 取用户真实平均输出的 50% 作为保守收入保底，并限制在 [200, 2000] 之间
 	v := avgOut / 2
 	if v < 200 {
 		return 200
@@ -826,7 +826,7 @@ func applyEstimatedInputTokensRouting(channels []int, group string, modelName st
 			userPriceGroup = group
 		}
 		actualUserRatio := resolveActualUserGroupRatioForRouting(userId, userPriceGroup)
-		conservativeFallbackOut := conservativeUserAvgOutForRevenue(avgOut)
+		conservativeFallbackOut := ConservativeUserAvgOutForRevenue(avgOut)
 		estUserRev := estimateModelRatioCostUSD(modelName, effectiveInputForRouting, conservativeFallbackOut, actualUserRatio)
 		userPerCallPrice, isUserPerCall := ResolveUserModelPerCallPrice(userId, userPriceGroup, modelName)
 
@@ -1547,4 +1547,64 @@ func RecordChannelModelSuccess(channelId int, modelNames ...string) {
 // 单请求内由重试机制直接排除当前渠道并顺延后续渠道，长期不可用由 10 分钟全报错爆红 + 3 分钟测活机制统一管理。
 func RecordChannelModelUnsupportedFailure(channelId int, immediate bool, modelNames ...string) {
 	return
+}
+
+// RemoveChannelModelFromMemoryCache 仅在内存中即时摘除单个 (channelId, modelName) 路由绑定，避免持锁全表重建。
+func RemoveChannelModelFromMemoryCache(channelId int, modelName string) {
+	modelName = strings.TrimSpace(modelName)
+	if !common.MemoryCacheEnabled || channelId <= 0 || modelName == "" {
+		return
+	}
+	channelSyncLock.Lock()
+	defer channelSyncLock.Unlock()
+	for group, model2channels := range group2model2channels {
+		if chs, ok := model2channels[modelName]; ok && len(chs) > 0 {
+			filtered := make([]int, 0, len(chs))
+			for _, cid := range chs {
+				if cid != channelId {
+					filtered = append(filtered, cid)
+				}
+			}
+			group2model2channels[group][modelName] = filtered
+		}
+	}
+	for group, userMap := range group2userModel2channels {
+		for uid, model2channels := range userMap {
+			if chs, ok := model2channels[modelName]; ok && len(chs) > 0 {
+				filtered := make([]int, 0, len(chs))
+				for _, cid := range chs {
+					if cid != channelId {
+						filtered = append(filtered, cid)
+					}
+				}
+				group2userModel2channels[group][uid][modelName] = filtered
+			}
+		}
+	}
+}
+
+var (
+	debouncedCacheRefreshMu      sync.Mutex
+	debouncedCacheRefreshPending bool
+)
+
+// ScheduleInitChannelCacheRefresh 异步去抖刷新全量渠道缓存（1s 合并窗口），避免高并发爆红时反复全表重载。
+func ScheduleInitChannelCacheRefresh() {
+	if !common.MemoryCacheEnabled || DB == nil {
+		return
+	}
+	debouncedCacheRefreshMu.Lock()
+	if debouncedCacheRefreshPending {
+		debouncedCacheRefreshMu.Unlock()
+		return
+	}
+	debouncedCacheRefreshPending = true
+	debouncedCacheRefreshMu.Unlock()
+
+	time.AfterFunc(1*time.Second, func() {
+		debouncedCacheRefreshMu.Lock()
+		debouncedCacheRefreshPending = false
+		debouncedCacheRefreshMu.Unlock()
+		InitChannelCache()
+	})
 }

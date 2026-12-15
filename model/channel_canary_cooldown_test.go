@@ -18,6 +18,12 @@ func TestNextProbeCooldownCanaryOneMinute(t *testing.T) {
 	if got := NextProbeCooldown(1, false, "status_code=404, model_not_found"); got != 6*time.Hour {
 		t.Fatalf("normal 404 cooldown = %v, want 6h", got)
 	}
+	if got := NextProbeCooldown(1, true, `bad response status code 503, body: {"error":{"code":"model_not_found","message":"The model is temporarily overloaded or unavailable. Please try again later."}}`); got != 1*time.Minute {
+		t.Fatalf("503 temporarily overloaded with code model_not_found cooldown = %v, want 1m", got)
+	}
+	if got := NextProbeCooldown(1, false, `status_code=503, The model is temporarily overloaded or unavailable.`); got != 1*time.Minute {
+		t.Fatalf("503 unavailable cooldown = %v, want 1m", got)
+	}
 }
 
 func TestChannelRelayCanaryHalfOpenOneMinute(t *testing.T) {

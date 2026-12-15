@@ -45,10 +45,32 @@ func cooldownForModelStrike(strike int) time.Duration {
 
 func isPermanentModelMissingReason(reason string) bool {
 	lower := strings.ToLower(reason)
+	// 若明确带有临时过载、限流、超时、排队或 502/503/504/429 语义（如上游 503 返回 code="model_not_found" + "temporarily overloaded or unavailable"），
+	// 绝不能当成永久缺失模型，必须保留 1 分钟金丝雀测活能力。
+	for _, tempMarker := range []string{
+		"503",
+		"502",
+		"504",
+		"429",
+		"temporarily",
+		"overloaded",
+		"try again",
+		"high demand",
+		"exhausted",
+		"rate limit",
+		"service unavailable",
+		"排队",
+		"繁忙",
+	} {
+		if strings.Contains(lower, tempMarker) {
+			return false
+		}
+	}
 	return strings.Contains(lower, "404") ||
 		strings.Contains(lower, "model_not_found") ||
 		strings.Contains(lower, "is not supported") ||
-		strings.Contains(lower, "is not available")
+		strings.Contains(lower, "is not available") ||
+		strings.Contains(lower, "does not exist")
 }
 
 // NextProbeCooldown 根据连续失败次数、是否按次计费以及错误原因计算下一次测活退避时间。
@@ -122,8 +144,9 @@ func AutoDisableChannelModel(channelId int, modelName string, reason string) (ti
 		return 0, 0, false, err
 	}
 
-	// 3. 立即刷新渠道调度缓存
-	InitChannelCache()
+	// 3. 即时从内存路由切片摘除该 (channelId, modelName)，并异步去抖重建全量缓存，避免持锁阻塞高并发选路
+	RemoveChannelModelFromMemoryCache(channelId, modelName)
+	ScheduleInitChannelCacheRefresh()
 	common.SysLog(fmt.Sprintf("[ModelAutoDisable] 渠道 #%d 模型 %s 已模型级自动禁用 %v (strike=%d)，渠道其余模型不受影响；原因: %s",
 		channelId, modelName, cooldown, strike, shortReason))
 	return cooldown, strike, true, nil

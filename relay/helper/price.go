@@ -584,14 +584,18 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 	// 全平台通用防亏本硬护栏（覆盖所有分组、所有按次用户与无阈值按次通道，无任何特例）
 	if info != nil && channel != nil {
 		originModel := info.GetOriginModelName()
-		estIn := promptTokens
-		if info.GetEstimatePromptTokens() > estIn {
-			estIn = info.GetEstimatePromptTokens()
+		rawEstIn := promptTokens
+		if info.GetEstimatePromptTokens() > rawEstIn {
+			rawEstIn = info.GetEstimatePromptTokens()
 		}
+		// 与路由层（applyEstimatedInputTokensRouting）保持完全一致的保守口径：
+		// 1) 按用户近期缓存命中率折算有效输入 Token，防止高缓存大输入穿透按次成本；
+		// 2) 输出采用保守折算（用户/模型平均输出的 50%，限 [200, 2000]），防止高估输出放行亏本请求。
+		effectiveIn := model.EffectiveInputTokensForCacheAwareRouting(info.UserId, originModel, rawEstIn)
+		estOut := model.ConservativeUserAvgOutForRevenue(model.GetUserOrModelAvgOutputTokens(info.UserId, originModel))
 		// 1. 按次付费用户：选定渠道预估成本 >= 用户售价时直接拦截切换下一渠道，绝不亏本
 		if userPrice, isPerCall := model.ResolveUserModelPerCallPrice(info.UserId, info.UsingGroup, originModel); isPerCall && userPrice > 0 {
-			estOut := model.GetUserOrModelAvgOutputTokens(info.UserId, originModel)
-			estCost := model.EstimateChannelRequestCostUSD(channel, info.UsingGroup, originModel, estIn, estOut)
+			estCost := model.EstimateChannelRequestCostUSD(channel, info.UsingGroup, originModel, effectiveIn, estOut)
 			if estCost >= userPrice*0.98 {
 				return fmt.Errorf("通道 #%d 预估成本 ($%.4f) 接近或高于您的单次售价 ($%.4f)，已拦截防亏本", channel.Id, estCost, userPrice)
 			}
@@ -617,7 +621,7 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 					return fmt.Errorf("当前按次模型预估售价 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", fixedRev, rule.Price)
 				}
 			} else {
-				// 3. 按量付费用户命中按次通道时：结合输入+平均输出核验实际预估营收 >= 通道成本
+				// 3. 按量付费用户命中按次通道时：结合缓存折算输入+保守输出核验实际预估营收 >= 通道成本
 				mRatio, _, _ := ratio_setting.GetModelRatio(originModel)
 				if mRatio <= 0 {
 					mRatio = 1.0
@@ -626,9 +630,8 @@ func ValidateChannelCostLimit(info *relaycommon.RelayInfo, channel *model.Channe
 				if compRatio <= 0 {
 					compRatio = 5.0
 				}
-				avgOut := model.GetUserOrModelAvgOutputTokens(info.UserId, originModel)
-				estUserRev := ((float64(estIn)*mRatio*2.0 + float64(avgOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
-				if estUserRev < rule.Price {
+				estUserRev := ((float64(effectiveIn)*mRatio*2.0 + float64(estOut)*mRatio*compRatio*2.0) / 1_000_000.0) * gRatio
+				if estUserRev < rule.Price*1.02 {
 					return fmt.Errorf("当前请求预估费用 ($%.4f) 低于通道按次成本 ($%.4f)，已拦截防亏本", estUserRev, rule.Price)
 				}
 			}

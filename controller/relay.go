@@ -437,7 +437,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				relayInfo.LastError = cleanBusyErr
 			}
 			deficitSkips++
-			if deficitSkips <= 10 {
+			if deficitSkips <= 5 {
 				continue
 			}
 			newAPIError = preservePreviousRelayError(relayInfo.LastError, cleanBusyErr)
