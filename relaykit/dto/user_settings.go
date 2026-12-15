@@ -41,6 +41,7 @@ type UserSetting struct {
 	UserGroupChannels                map[string][]int           `json:"user_group_channels,omitempty"`                  // 用户按分组限定的渠道ID列表
 	UserChannelModelRules            []UserChannelModelRule     `json:"user_channel_model_rules,omitempty"`             // 用户在指定渠道上禁用的模型列表规则
 	UserPerCallThresholds            []UserPerCallThresholdRule `json:"user_per_call_thresholds,omitempty"`             // 用户按模型设置的按次渠道最小输入Token阈值
+	UserRpmLimit                     int                        `json:"user_rpm_limit,omitempty"`                       // 单用户每分钟最大请求数（RPM），0 表示不限制
 }
 
 var (

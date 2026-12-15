@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/common/limiter"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 
 	"github.com/gin-gonic/gin"
@@ -165,9 +166,49 @@ func memoryRateLimitHandler(duration int64, totalMaxCount, successMaxCount int) 
 	}
 }
 
+// checkUserPerMinuteRateLimit 检查单用户专属 RPM 限流（无论全局 ModelRequestRateLimitEnabled 是否开启均独立生效）
+func checkUserPerMinuteRateLimit(c *gin.Context, userId int, rpmLimit int) bool {
+	if userId <= 0 || rpmLimit <= 0 {
+		return true
+	}
+	if common.RedisEnabled && common.RDB != nil {
+		ctx := context.Background()
+		minuteBucket := time.Now().UTC().Unix() / 60
+		key := fmt.Sprintf("rateLimit:user_rpm:%d:%d", userId, minuteBucket)
+		cnt, err := common.RDB.Incr(ctx, key).Result()
+		if err == nil {
+			if cnt == 1 {
+				_ = common.RDB.Expire(ctx, key, 70*time.Second).Err()
+			}
+			if cnt > int64(rpmLimit) {
+				abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("您当前每分钟请求次数已达上限 (%d RPM)，请降低并发后重试", rpmLimit))
+				return false
+			}
+			return true
+		}
+	}
+	inMemoryRateLimiter.Init(2 * time.Minute)
+	memKey := fmt.Sprintf("USER_RPM_%d", userId)
+	if !inMemoryRateLimiter.Request(memKey, rpmLimit, 60) {
+		abortWithOpenAiMessage(c, http.StatusTooManyRequests, fmt.Sprintf("您当前每分钟请求次数已达上限 (%d RPM)，请降低并发后重试", rpmLimit))
+		return false
+	}
+	return true
+}
+
 // ModelRequestRateLimit 模型请求限流中间件
 func ModelRequestRateLimit() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		if userId := c.GetInt("id"); userId > 0 {
+			if u, err := model.GetUserCache(userId); err == nil && u != nil {
+				if rpmLimit := u.GetSetting().UserRpmLimit; rpmLimit > 0 {
+					if !checkUserPerMinuteRateLimit(c, userId, rpmLimit) {
+						return
+					}
+				}
+			}
+		}
+
 		// 在每个请求时检查是否启用限流
 		if !setting.ModelRequestRateLimitEnabled {
 			c.Next()

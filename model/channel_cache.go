@@ -544,7 +544,7 @@ func RecordChannelRelayLatency(channelId int, latencyMs int64, isSlowTimeout boo
 	}
 	if isSlowTimeout {
 		st.slowTimeouts++
-		if st.slowTimeouts >= 3 {
+		if st.slowTimeouts >= 2 {
 			st.demotedUntil = now + 60
 		}
 	} else if latencyMs < 60000 {
